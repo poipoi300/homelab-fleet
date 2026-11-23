@@ -2172,4 +2172,293 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() => expect(screen.queryByText("plan-fast-race-cccccccc")).toBeNull());
     expect(screen.getByRole("alert").textContent).toContain("changed after the last plan run");
   });
+
+  test("Round 11 fixes: multi-edit WS plan recovery, selective optimisticDrafts preservation, PlanView mismatch gate, and live OS theme tracking", async () => {
+    // 1. Live prefers-color-scheme tracking without localStorage override
+    window.localStorage.removeItem("homelab-fleet-theme");
+    let mediaListener: ((event: MediaQueryListEvent) => void) | null = null;
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: (_ev: string, fn: (event: MediaQueryListEvent) => void) => {
+        mediaListener = fn;
+      },
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => true,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      render(
+        <App
+          initialStates={SAMPLE_STATES}
+          initialDescriptors={SAMPLE_DESCRIPTORS}
+          initialConfigs={{}}
+          disableLiveFetch
+        />,
+      );
+      expect(document.documentElement.dataset.theme).toBe("dark");
+      act(() => {
+        mediaListener?.({ matches: true } as MediaQueryListEvent);
+      });
+      expect(document.documentElement.dataset.theme).toBe("light");
+      cleanup();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+
+    // 2. PlanView does NOT show approval-mismatch alert on a low-risk draft requiring no approval
+    const lowPlan = {
+      plan_id: "plan-low-1",
+      draft_id: "d-low",
+      base_revision: 1,
+      committed_revision: 1,
+      generated_at: 20,
+      topology_hash: "1".repeat(64),
+      blocked: false,
+      highest_risk: "low" as const,
+      cut_vertices: [],
+      diagnostics: [],
+      phases: [],
+    };
+    const critPlan = {
+      ...lowPlan,
+      plan_id: "plan-crit-1",
+      draft_id: "d-crit",
+      highest_risk: "control_plane_critical" as const,
+      topology_hash: "2".repeat(64),
+    };
+    render(
+      <PlanView
+        drafts={[
+          {
+            draft_id: "d-crit",
+            title: "Crit",
+            base_revision: 1,
+            source: "ui",
+            created_at: 1,
+            topology_hash: "2".repeat(64),
+            graph: {
+              schema_version: 1,
+              revision: 1,
+              racks: [],
+              nodes: SAMPLE_NODES as never,
+              edges: [],
+            },
+          },
+          {
+            draft_id: "d-low",
+            title: "Low",
+            base_revision: 1,
+            source: "ui",
+            created_at: 1,
+            topology_hash: "1".repeat(64),
+            graph: {
+              schema_version: 1,
+              revision: 1,
+              racks: [],
+              nodes: SAMPLE_NODES as never,
+              edges: [],
+            },
+          },
+        ]}
+        committedRevision={1}
+        lastPlan={null}
+        plansByDraft={{ "d-crit": critPlan, "d-low": lowPlan }}
+        onSimulate={async (id) => (id === "d-crit" ? critPlan : lowPlan)}
+        onMintApproval={async () => ({
+          approval_token: "apr_test",
+          plan_id: "plan-crit-1",
+          topology_hash: "2".repeat(64),
+          issued_by: "operator",
+          expires_at: 999999,
+        })}
+        onApply={async () => ({
+          new_revision: 2,
+          executed_steps: 1,
+          highest_risk: "low",
+          plan_id: "plan-low-1",
+          execution_mode: "desired_state_commit_only",
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(screen.getByText(/Human approval minted by/)).toBeTruthy());
+    // Switch to d-low (requires NO approval) -> must NOT render mismatch alert
+    const runButtons = screen.getAllByRole("button", { name: "Run fleet plan" });
+    const secondRun = runButtons[1];
+    expect(secondRun).toBeTruthy();
+    if (secondRun) fireEvent.click(secondRun);
+    await waitFor(() => expect(screen.getByText("plan-low-1")).toBeTruthy());
+    expect(screen.queryByText(/does not match the current plan/i)).toBeNull();
+    cleanup();
+
+    // 3. Neon Defect 2 Race A (out-of-order H1 then H2 recovers planV2) + Race B (unrelated WS patch keeps optimistic d2 in Canvas!)
+    let wsRace: {
+      onopen: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      readyState: number;
+      send: ReturnType<typeof mock>;
+      close: ReturnType<typeof mock>;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsR11 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {});
+      constructor() {
+        wsRace = this;
+      }
+    } as unknown as typeof WebSocket;
+
+    const h0 = "0".repeat(64);
+    const h1 = "1".repeat(64);
+    const h2 = "2".repeat(64);
+    const hd2 = "3".repeat(64);
+    const d1Base = {
+      draft_id: "d1",
+      title: "Draft 1",
+      base_revision: 1,
+      source: "ui",
+      created_at: 100,
+      topology_hash: h0,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: SAMPLE_NODES, edges: [] },
+    };
+    const d2Created = {
+      draft_id: "d2",
+      title: "Draft 2",
+      base_revision: 1,
+      source: "ui",
+      created_at: 200,
+      topology_hash: hd2,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: SAMPLE_NODES, edges: [] },
+    };
+    const planV2 = {
+      plan_id: `plan-d1-${h2}`,
+      draft_id: "d1",
+      base_revision: 1,
+      committed_revision: 1,
+      generated_at: 150,
+      topology_hash: h2,
+      diagnostics: [],
+      blocked: false,
+      cut_vertices: [],
+      highest_risk: "low",
+      phases: [],
+    };
+
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("/actions/simulate")) {
+        return new Response(JSON.stringify(planV2), { status: 200 });
+      }
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify(d2Created), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsRace).not.toBeNull());
+    act(() => {
+      wsRace?.onopen?.();
+      wsRace?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "drivers", rev: 1, state: SAMPLE_STATES.drivers?.state ?? { drivers: [] } },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 1,
+                  racks: [],
+                  nodes: SAMPLE_NODES,
+                  edges: [],
+                },
+                drafts: [d1Base],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            { service: "profiles", rev: 1, state: { profiles: [], mixins: [] } },
+          ],
+        }),
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByText(`plan-d1-${h2}`)).toBeTruthy());
+
+    // Race A: earlier in-flight WS rev 2 (H1) arrives first, THEN rev 3 (H2) arrives -> planV2 MUST recover!
+    act(() => {
+      wsRace?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "replace", path: "/drafts/0/topology_hash", value: h1 }],
+          },
+        }),
+      });
+    });
+    expect(screen.queryByText(`plan-d1-${h2}`)).toBeNull();
+    act(() => {
+      wsRace?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 3,
+            ops: [{ op: "replace", path: "/drafts/0/topology_hash", value: h2 }],
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText(`plan-d1-${h2}`)).toBeTruthy());
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Race B: Create draft d2 (optimistic), switch to Node Canvas on d2, then unrelated WS patch edits d1's title -> d2 stays active!
+    fireEvent.change(screen.getByLabelText("Draft ID"), { target: { value: "d2" } });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Draft 2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
+    await waitFor(() => expect(screen.getByText("Draft 2")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    const graphSel = screen.getByLabelText("Active graph source") as HTMLSelectElement;
+    fireEvent.change(graphSel, { target: { value: "d2" } });
+    expect(graphSel.value).toBe("d2");
+
+    // Unrelated WS topology rev 4 updates d1's title (d2 not yet in server drafts)
+    act(() => {
+      wsRace?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 4,
+            ops: [{ op: "replace", path: "/drafts/0/title", value: "Draft 1 Renamed" }],
+          },
+        }),
+      });
+    });
+    // NodeCanvasView MUST stay on d2 and NOT bounce back to "committed"!
+    expect((screen.getByLabelText("Active graph source") as HTMLSelectElement).value).toBe("d2");
+  });
 });

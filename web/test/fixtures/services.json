@@ -18496,7 +18496,7 @@
           "type": "string",
           "x-ui": {
             "format": "code",
-            "help": "SHA-256 fingerprint of the hub TLS certificate."
+            "help": "SHA-256 fingerprint of a presented hub TLS certificate (leaf, intermediate, or root CA) or its SPKI."
           }
         },
         "hub_url": {

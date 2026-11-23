@@ -33,6 +33,10 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
     ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
     ("op-service-token", re.compile(r"(?<![A-Za-z0-9])op_service_account_[A-Za-z0-9_-]{12,}")),
+    ("tailscale-auth-key", re.compile(r"(?<![A-Za-z0-9])tskey-(?:auth|api|client|ephemeral)-[A-Za-z0-9_-]{12,}")),
+    ("stripe-live-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,}")),
+    ("gitlab-pat", re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}")),
+    ("huggingface-token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}")),
     (
         "age-secret-key",
         re.compile(r"(?i)(?<![A-Za-z0-9])AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}(?![A-Za-z0-9])"),
@@ -81,11 +85,28 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("url-auth-param", re.compile(r"(?i)[?&#]auth=[^\s&#\"']+")),
     (
+        "url-encoded-secret",
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9])(?:password|passwd|passphrase|passcode|secret|token|api[_-]?key|auth[_-]?key|psk)"
+            r"%3d[^\s&#\"']+"
+        ),
+    ),
+    (
+        "env-secret-space",
+        re.compile(
+            r"(?:^|[\s{,])\\?[\"']?(?:[A-Z0-9]+_)?(?:POSTGRES|MYSQL|MARIADB|REDIS|MONGO|AUTHELIA|SMTP|BITWARDEN|"
+            r"TRUENAS|IPMI|PIHOLE|ADMIN|ROOT|DB|API|AUTH|JWT|SESSION|ENCRYPTION|SIGNING)_"
+            r"(?:PASSWORD|PASSWD|SECRET|TOKEN|KEY)\b\s+([^\s\"',}&;#\\]+)"
+        ),
+    ),
+    (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;#])\\?[\"']?([a-z0-9_.-]*?(?:password|passwd|passphrase|private[_-]?key|priv[_-]?key|"
-            r"preshared[_-]?key|api[_-]?key|token|secret|credentials?|bearer|master[_-]?key|webpassword|"
-            r"(?:^|[_.-])(?:pass|pwd|pw)))\\?[\"']?"
+            r"(?im)(?:^|[\s{,&?;#])\\?[\"']?([a-z0-9_.-]*?(?:password|passwd|passphrase|passcode|private[_-]?key|"
+            r"priv[_-]?key|preshared[_-]?key|psk|api[_-]?key|auth[_-]?key|wifi[_-]?key|totp[_-]?seed|"
+            r"recovery[_-]?codes?|signing[_-]?key|encryption[_-]?key|hmac[_-]?key|cookie|snmp[_-]?community|"
+            r"token|secret|credentials?|bearer|master[_-]?key|webpassword|"
+            r"(?:^|[_.-])(?:pass|pwd|pw|pin|community)))\\?[\"']?"
             r"\s*[:=]\s*\\?[\"']?([^\s\"',}&;#\\]+)",
         ),
     ),
@@ -99,12 +120,14 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
     "passphrase",
+    "passcode",
     "secret",
     "privatekey",
     "privkey",
     "presharedkey",
     "psk",
     "apikey",
+    "authkey",
     "apitoken",
     "authtoken",
     "accesstoken",
@@ -117,6 +140,9 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "hmackey",
     "masterkey",
     "snmpcommunity",
+    "totpseed",
+    "recoverycode",
+    "wifikey",
 )
 
 _SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "community"})
@@ -156,12 +182,21 @@ _SAFE_TOKEN_ID_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 _SECRET_REF_PROVIDERS: frozenset[str] = frozenset({"bitwarden", "onepassword", "keyring", "env"})
 
 
+def _fold_unicode(text: str) -> str:
+    """Apply NFKC compatibility folding and strip invisible Unicode format characters (e.g. ZWSP)."""
+    if text.isascii():
+        return text
+    nfkc = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+
+
 def _normalize_key(key: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", key.lower())
+    return re.sub(r"[^a-z0-9]", "", _fold_unicode(key).lower())
 
 
 def _key_segments(key: str) -> tuple[str, ...]:
-    split_camel = _CAMEL_BOUNDARY_RE.sub("_", key)
+    folded = _fold_unicode(key)
+    split_camel = _CAMEL_BOUNDARY_RE.sub("_", folded)
     return tuple(part.lower() for part in re.split(r"[^A-Za-z0-9]+", split_camel) if part)
 
 
@@ -266,19 +301,17 @@ def find_secret_violation(
     )
     if hit is not None:
         return hit
-    if not text.isascii():
-        nfkc = unicodedata.normalize("NFKC", text)
-        if nfkc != text:
-            return _find_secret_in_single_form(
-                nfkc,
-                allowed_norm=allowed_norm,
-                allow_public_key_value=allow_public_key_value,
-            )
+    folded = _fold_unicode(text)
+    if folded != text:
+        return _find_secret_in_single_form(
+            folded,
+            allowed_norm=allowed_norm,
+            allow_public_key_value=allow_public_key_value,
+        )
     return None
 
 
-def scrub_secrets_in_text(text: str) -> str:
-    """Replace any secret-shaped spans inside an error or log message with `[REDACTED]`."""
+def _scrub_single_form(text: str) -> str:
     cleaned = text
     for label, pattern in _SECRET_VALUE_PATTERNS:
         if label == "inline-secret-assignment":
@@ -307,6 +340,14 @@ def scrub_secrets_in_text(text: str) -> str:
             cleaned = pattern.sub(_sub_b64, cleaned)
         else:
             cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def scrub_secrets_in_text(text: str) -> str:
+    """Replace any secret-shaped spans (including NFKC/zero-width obfuscated forms) with `[REDACTED]`."""
+    cleaned = _scrub_single_form(text)
+    if not cleaned.isascii() and find_secret_violation(cleaned) is not None:
+        cleaned = _scrub_single_form(_fold_unicode(cleaned))
     return cleaned
 
 

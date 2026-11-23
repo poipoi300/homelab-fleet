@@ -2308,3 +2308,417 @@ def test_round10_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
             await rt1.stop()
 
     asyncio.run(verify_r10())
+
+
+def test_round11_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_path: Path) -> None:
+    """Verify all R11 blocking defects and non-blocking fixes end-to-end."""
+    import hashlib
+    import sqlite3
+    import threading
+
+    from pydantic import JsonValue
+    from starlette.websockets import WebSocketDisconnect
+
+    from homelab_fleet.cli import main as cli_main
+    from homelab_fleet.domain.topology import CaddyProxyConfig, HttpUpstreamEdgeData, TopologyEdge
+    from homelab_fleet.drivers.base import NodeObservation
+    from homelab_fleet.services.audit import AuditConfig, AuditService
+    from homelab_fleet.services.profiles import ProfilesConfig
+
+    # 1. HTTP 422 secret redaction + malformed X-Forwarded-Host (403) + decommissioned enroll & WG uniqueness
+    app_data = tmp_path / "api-r11"
+    app = build_app(paths=DataPaths(app_data), allowed_hosts=["127.0.0.1", "localhost"], trusted_proxies=["127.0.0.1"])
+    ts_key = "tskey-auth-kQ9xYz1CNTRL-AbCdEfGhIjKlMnOpQrSt"
+    fullwidth_pw = "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44"
+    proxied_headers = {"Remote-User": "operator", "Remote-Groups": "admins"}
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        # Neon Defect 4: malformed X-Forwarded-Host rejected with 403 on HTTP and 1008 on WS even when Origin matches
+        for bad_xfh in (
+            "127.0.0.1:80/evil",
+            "attacker@127.0.0.1:80",
+            "127.0.0.1/evil",
+            "127.0.0.1:",
+            "127.0.0.1:99999",
+        ):
+            r_xfh = client.get(
+                "/api/services",
+                headers={**proxied_headers, "Origin": "http://127.0.0.1", "X-Forwarded-Host": bad_xfh},
+            )
+            assert r_xfh.status_code == 403, f"expected 403 for XFH={bad_xfh!r}, got {r_xfh.status_code}"
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect(
+                "/api/events",
+                headers={**proxied_headers, "Origin": "http://127.0.0.1", "X-Forwarded-Host": "127.0.0.1:80/evil"},
+            ),
+        ):
+            pass
+
+        # Claude BD-1 & NB3: HTTP 422 rejects fullwidth key & Tailscale key and NEVER echoes raw secrets back
+        r_cd = client.post(
+            "/api/services/topology/actions/create-draft",
+            headers=proxied_headers,
+            json={"draft_id": "leak-r11", "title": "Leak test"},
+        )
+        assert r_cd.status_code == 200
+        topo_state = client.get("/api/services/topology/state", headers=proxied_headers).json()["state"]
+        bw_node = next(n for n in topo_state["committed"]["nodes"] if n["id"] == "bitwarden-app")
+        bad_node = dict(bw_node)
+        bad_node["overrides"] = {fullwidth_pw: "SuperHunter2Secret", "tailscale_authkey": ts_key}
+        r_leak = client.post(
+            "/api/services/topology/actions/upsert-node",
+            headers=proxied_headers,
+            json={"draft_id": "leak-r11", "node": bad_node},
+        )
+        assert r_leak.status_code == 422
+        assert "SuperHunter2Secret" not in r_leak.text
+        assert ts_key not in r_leak.text
+
+        # Configure real hub TLS pin, mint bundles for two planned blades, test WG global uniqueness & decommission
+        r_cfg = client.put(
+            "/api/services/profiles/config",
+            headers=proxied_headers,
+            json={
+                "hub_url": "https://192.168.2.2:8443",
+                "hub_cert_sha256": "b" * 64,
+                "enrollment_ttl_s": 3600,
+            },
+        )
+        assert r_cfg.status_code == 200
+        bundle_req: dict[str, JsonValue] = {
+            "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForHomelabFleetOnly operator@box"],
+            "arcus_sha256": "a" * 64,
+        }
+        b_c2 = client.post(
+            "/api/services/profiles/actions/build-usb-bundle",
+            headers=proxied_headers,
+            json={"node_id": "truenas-r1-c2", "bundle": bundle_req},
+        )
+        assert b_c2.status_code == 200
+        tok_c2 = json.loads(b_c2.json()["files"]["enrollment.json"])["one_time_token"]
+
+        b_r2c1 = client.post(
+            "/api/services/profiles/actions/build-usb-bundle",
+            headers=proxied_headers,
+            json={"node_id": "truenas-r2-c1", "bundle": bundle_req},
+        )
+        assert b_r2c1.status_code == 200
+        tok_r2c1 = json.loads(b_r2c1.json()["files"]["enrollment.json"])["one_time_token"]
+
+        b_r2c2 = client.post(
+            "/api/services/profiles/actions/build-usb-bundle",
+            headers=proxied_headers,
+            json={"node_id": "truenas-r2-c2", "bundle": bundle_req},
+        )
+        assert b_r2c2.status_code == 200
+        tok_r2c2 = json.loads(b_r2c2.json()["files"]["enrollment.json"])["one_time_token"]
+
+        # Enroll truenas-r1-c2 with WG key, then verify truenas-r2-c1 CANNOT bind the exact same WG key (409)
+        shared_wg = "W" * 43 + "="
+        enr1 = client.post(
+            "/api/enroll",
+            json={"node_id": "truenas-r1-c2", "one_time_token": tok_c2, "wireguard_public_key": shared_wg},
+        )
+        assert enr1.status_code == 200
+        enr_dup_wg = client.post(
+            "/api/enroll",
+            json={"node_id": "truenas-r2-c1", "one_time_token": tok_r2c1, "wireguard_public_key": shared_wg},
+        )
+        assert enr_dup_wg.status_code == 409
+
+        # Decommission truenas-r2-c2 -> active enrollment token is revoked AND /api/enroll is rejected!
+        client.post(
+            "/api/services/topology/actions/create-draft",
+            headers=proxied_headers,
+            json={"draft_id": "decom-r2c2", "title": "Decommission r2-c2"},
+        )
+        blade_r2c2 = next(n for n in topo_state["committed"]["nodes"] if n["id"] == "truenas-r2-c2")
+        blade_r2c2_decom = dict(blade_r2c2, lifecycle="decommissioned")
+        client.post(
+            "/api/services/topology/actions/upsert-node",
+            headers=proxied_headers,
+            json={"draft_id": "decom-r2c2", "node": blade_r2c2_decom},
+        )
+        sim_decom = client.post(
+            "/api/services/planner/actions/simulate",
+            headers=proxied_headers,
+            json={"draft_id": "decom-r2c2"},
+        ).json()
+        r_apply_decom = client.post(
+            "/api/services/planner/actions/apply",
+            headers=proxied_headers,
+            json={"draft_id": "decom-r2c2", "expected_topology_hash": sim_decom["topology_hash"]},
+        )
+        assert r_apply_decom.status_code == 200
+        enr_decom = client.post(
+            "/api/enroll",
+            json={"node_id": "truenas-r2-c2", "one_time_token": tok_r2c2, "wireguard_public_key": "Z" * 43 + "="},
+        )
+        assert enr_decom.status_code in {403, 409}
+
+        # Claude BD-2: MCP full_operator cannot demote live blade without approval OR mint bundle for enrolled node
+        # Verify via second runtime sharing app_data (tests cross-process sync in Runtime.invoke too!)
+
+    async def verify_async_r11() -> None:
+        # 2. Cross-process Runtime.invoke sync (Neon Defect 1) + MCP live-demote & enrolled-node guard (Claude BD-2)
+        rt_a = build_runtime(DataPaths(app_data))
+        rt_b = build_runtime(DataPaths(app_data))
+        await rt_a.start()
+        await rt_b.start()
+        # Cancel background poll loop on rt_a to prove Runtime.invoke syncs deterministically WITHOUT waiting 150ms!
+        assert rt_a._watch_task is not None
+        rt_a._watch_task.cancel()
+        try:
+            mcp_full = FleetMcpServer(rt_a, tier="full_operator", actor="ops-agent")
+            # Already-enrolled planned node truenas-r1-c2 CANNOT have a new bundle minted over MCP (403)
+            enrolled_res = await mcp_full.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "profiles__build_usb_bundle",
+                        "arguments": {"node_id": "truenas-r1-c2", "bundle": bundle_req},
+                    },
+                }
+            )
+            assert enrolled_res is not None and enrolled_res["result"]["isError"] is True
+            assert "403" in enrolled_res["result"]["content"][0]["text"]
+
+            # Live truenas-r1-c1 demote -> planned is high-risk, so MCP full_operator CANNOT apply without approval!
+            await mcp_full.call_tool("topology__create_draft", {"draft_id": "demote-r1c1", "title": "Demote"})
+            topo_a = rt_a.services["topology"]
+            assert isinstance(topo_a, TopologyService)
+            live_blade = topo_a.committed.node_map()["truenas-r1-c1"]
+            await mcp_full.call_tool(
+                "topology__upsert_node",
+                {
+                    "draft_id": "demote-r1c1",
+                    "node": live_blade.model_copy(update={"lifecycle": "planned"}).model_dump(mode="json"),
+                },
+            )
+            sim_demote = await mcp_full.call_tool("planner__simulate", {"draft_id": "demote-r1c1"})
+            assert sim_demote["highest_risk"] in {"high", "control_plane_critical"}
+            with pytest.raises(ActionError) as demote_denied:
+                await mcp_full.call_tool(
+                    "planner__apply",
+                    {"draft_id": "demote-r1c1", "expected_topology_hash": sim_demote["topology_hash"]},
+                )
+            assert demote_denied.value.status == 403
+
+            # Neon Defect 1a: Rotate hub_cert_sha256 on rt_b -> immediate build-usb-bundle on rt_a embeds NEW pin!
+            prof_b = rt_b.services["profiles"]
+            assert isinstance(prof_b, ProfilesService)
+            await prof_b.update_config(
+                ProfilesConfig(hub_url="https://192.168.2.2:8443", hub_cert_sha256="e" * 64, enrollment_ttl_s=3600)
+            )
+            bundle_fresh = await rt_a.invoke(
+                "profiles",
+                "build-usb-bundle",
+                {"node_id": "truenas-r2-c1", "bundle": bundle_req},
+                actor="operator",
+                channel="api",
+                tier="full_operator",
+            )
+            assert json.loads(bundle_fresh.model_dump()["files"]["enrollment.json"])["hub_cert_sha256"] == "e" * 64
+
+            # Neon Defect 1b: rt_b creates d2 & toggles service (bumps rev) -> rt_a upserts d1 -> snapshot keeps BOTH!
+            await rt_a.invoke("topology", "create-draft", {"draft_id": "sync-d1", "title": "D1"})
+            rt_a.states.flush()
+            await rt_b.invoke("topology", "create-draft", {"draft_id": "sync-d2", "title": "D2"})
+            await rt_b.invoke("dashboard", "toggle-service", {"node_id": "comfyui-app", "enabled": False})
+            st_node = topo_a.committed.node_map()["sillytavern-app"].model_copy(update={"label": "SillyTavern Sync"})
+            await rt_a.invoke(
+                "topology",
+                "upsert-node",
+                {"draft_id": "sync-d1", "node": st_node.model_dump(mode="json")},
+            )
+            rt_a.states.flush()
+            snap = rt_a.states.snapshot("topology").state
+            assert isinstance(snap, dict)
+            raw_drafts = snap["drafts"]
+            raw_committed = snap["committed"]
+            assert isinstance(raw_drafts, list) and isinstance(raw_committed, dict)
+            draft_ids = {d["draft_id"] for d in raw_drafts if isinstance(d, dict)}
+            assert {"sync-d1", "sync-d2"}.issubset(draft_ids)
+            rev_val = raw_committed["revision"]
+            assert isinstance(rev_val, int) and rev_val >= 3
+
+            # Neon NB4: AuditService.on_config_changed reloads recent rows when default_limit changes
+            audit_a = rt_a.services["audit"]
+            assert isinstance(audit_a, AuditService)
+            await audit_a.update_config(AuditConfig(default_limit=10))
+            assert len(audit_a.state.recent) <= 10
+            await audit_a.update_config(AuditConfig(default_limit=50))
+            assert len(audit_a.state.recent) > 10
+
+            # Grok Defect 2: Inventory import disambiguates scan-local slug collision against unrelated committed node
+            inv_root = tmp_path / "inv-collision"
+            ignored_git = inv_root / ".git"
+            ignored_git.mkdir(parents=True)
+            (ignored_git / "forge.project.toml").write_text("schema = 1\n[project]\nid = 'ignored'\n", encoding="utf-8")
+            for idx, (sub, port) in enumerate((("one", 9911), ("two", 9912)), start=1):
+                d = inv_root / "nest" / sub
+                d.mkdir(parents=True)
+                (d / "forge.project.toml").write_text(
+                    "schema = 1\n"
+                    f'[project]\nname = "Fresh {idx}"\nid = "fresh-svc"\nsummary = "S"\nkind = "app"\n'
+                    'languages = ["python"]\n[v1]\nsource = "github-milestone"\ngithub_milestone = "V1"\n'
+                    f'[[services]]\nid = "web"\nlabel = "Web {idx}"\nargv = ["python"]\n'
+                    f'port = {{ policy = "pinned", port = {port} }}\n'
+                    'ready = { kind = "http", path = "/health" }\nopen = "/"\n',
+                    encoding="utf-8",
+                )
+            # Commit an UNRELATED node named `fresh-svc-web-2` on port 19991 first
+            await rt_a.invoke("topology", "create-draft", {"draft_id": "seed-col", "title": "Seed collision"})
+            await rt_a.invoke(
+                "topology",
+                "upsert-node",
+                {
+                    "draft_id": "seed-col",
+                    "node": FleetNode(
+                        id="fresh-svc-web-2",
+                        label="Unrelated Existing",
+                        lifecycle="planned",
+                        config=AppServiceConfig(
+                            host_node_id="workstation-1",
+                            port=19991,
+                            launch_url="http://127.0.0.1:19991",
+                        ),
+                    ).model_dump(mode="json"),
+                },
+            )
+            sim_col = await rt_a.invoke("planner", "simulate", {"draft_id": "seed-col"})
+            await rt_a.invoke(
+                "planner",
+                "apply",
+                {"draft_id": "seed-col", "expected_topology_hash": sim_col.model_dump()["topology_hash"]},
+            )
+            inv_a = rt_a.services["inventory"]
+            assert isinstance(inv_a, InventoryService)
+            await inv_a.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(inv_root)]))
+            scanned = await inv_a.scan(NoInput())
+            assert [s.suggested_id for s in scanned.discovered_services] == ["fresh-svc-web", "fresh-svc-web-2"]
+            imported_draft = await inv_a.import_to_draft(ImportDiscoveredInput(draft_id="imp-col"))
+            imported_nodes = imported_draft.graph.node_map()
+            assert "fresh-svc-web" in imported_nodes
+            assert "fresh-svc-web-3" in imported_nodes
+            assert isinstance(imported_nodes["fresh-svc-web-3"].config, AppServiceConfig)
+            assert imported_nodes["fresh-svc-web-3"].config.port == 9912
+
+            # Grok NB1 & NB2 + Neon NB5: Authelia status honors listen port 9091 AND Caddy custom https_port 8443
+            dash_a = rt_a.services["dashboard"]
+            assert isinstance(dash_a, DashboardService)
+            dash_a._on_observation(
+                NodeObservation(node_id="brain-1", status="online", observed_at=1.0, listening_ports=[22, 443, 8222])
+            )
+            cards_no_9091 = {c.node_id: c for c in dash_a.state.cards}
+            assert cards_no_9091["authelia-1"].status == "degraded"
+            assert cards_no_9091["authelia-1"].port == 443
+            dash_a._on_observation(
+                NodeObservation(
+                    node_id="brain-1", status="online", observed_at=2.0, listening_ports=[22, 443, 8222, 9091]
+                )
+            )
+            cards_with_9091 = {c.node_id: c for c in dash_a.state.cards}
+            assert cards_with_9091["authelia-1"].status == "online"
+
+            # Custom Caddy https_port=8443 reflected on routed Authelia card URL and port
+            custom_graph = topo_a.committed.model_copy(
+                update={
+                    "nodes": [
+                        n.model_copy(update={"config": CaddyProxyConfig(host_node_id="brain-1", https_port=8443)})
+                        if n.id == "caddy-1"
+                        else n
+                        for n in topo_a.committed.nodes
+                    ],
+                    "edges": [
+                        *topo_a.committed.edges,
+                        TopologyEdge(
+                            id="http-auth-8443",
+                            source_node="caddy-1",
+                            source_socket="upstreams",
+                            target_node="authelia-1",
+                            target_socket="http-in",
+                            data=HttpUpstreamEdgeData(hostname="auth.home.arpa", upstream_port=9091),
+                        ),
+                    ],
+                }
+            )
+            dash_a._rebuild(custom_graph)
+            cards_8443 = {c.node_id: c for c in dash_a.state.cards}
+            assert cards_8443["authelia-1"].launch_url == "https://auth.home.arpa:8443"
+            assert cards_8443["authelia-1"].port == 8443
+        finally:
+            await rt_b.stop()
+            await rt_a.stop()
+
+    asyncio.run(verify_async_r11())
+
+    # 3. Grok Defect 1: Future topology schema_version=2 exits 1 cleanly without traceback or leaked aiosqlite threads
+    future_dir = tmp_path / "future-schema-r11"
+    assert cli_main(["--data-dir", str(future_dir), "plan"]) == 0
+    conn = sqlite3.connect(DataPaths(future_dir).database)
+    row = conn.execute("SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'").fetchone()
+    assert row is not None
+    doc = json.loads(row[0])
+    doc["schema_version"] = 2
+    conn.execute(
+        "UPDATE kv SET value = ? WHERE namespace = 'topology' AND key = 'committed'",
+        (json.dumps(doc),),
+    )
+    conn.commit()
+    conn.close()
+
+    threads_before = {t.ident for t in threading.enumerate()}
+    rc_plan = cli_main(["--data-dir", str(future_dir), "plan"])
+    rc_mcp = cli_main(["--data-dir", str(future_dir), "mcp"])
+    assert rc_plan == 1 and rc_mcp == 1
+    leaked_sqlite_threads = [
+        t for t in threading.enumerate() if t.ident not in threads_before and "connection_worker" in t.name
+    ]
+    assert leaked_sqlite_threads == []
+
+    # Also verify TopologyService rejects corrupt stored topology & future draft schema cleanly
+    with pytest.raises(RuntimeError, match="failed validation"):
+        TopologyService._validate_stored_graph({"schema_version": 1, "revision": "not-an-int"})
+    with pytest.raises(RuntimeError, match="unsupported draft topology schema_version"):
+        TopologyService._validate_stored_draft({"draft_id": "d", "graph": {"schema_version": 2}})
+    with pytest.raises(RuntimeError, match="failed validation"):
+        TopologyService._validate_stored_draft({"draft_id": "d", "graph": {"schema_version": 1}})
+
+    # Also verify direct DB + ProfilesService decommissioned enrollment guard (even if an unrevoked token row existed)
+    async def verify_unrevoked_decom_guard() -> None:
+        from homelab_fleet.core.db import EnrollmentError
+        from homelab_fleet.services.profiles import RedeemEnrollmentInput
+
+        rt = build_runtime(DataPaths(app_data))
+        await rt.start()
+        try:
+            prof = rt.services["profiles"]
+            assert isinstance(prof, ProfilesService)
+            raw_tok = "direct-unrevoked-decom-token"
+            tok_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+            await rt.db.execute(
+                "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("enr-direct-decom", "truenas-r2-c2", tok_hash, 1.0, 9999999999.0),
+            )
+            with pytest.raises(ActionError) as prof_decom_err:
+                await prof.redeem_enrollment_token(
+                    RedeemEnrollmentInput(node_id="truenas-r2-c2", one_time_token=raw_tok)
+                )
+            assert prof_decom_err.value.status == 409
+            with pytest.raises(EnrollmentError) as db_decom_err:
+                await rt.db.consume_enrollment_atomic(
+                    token_hash=tok_hash,
+                    node_id="truenas-r2-c2",
+                    now=2.0,
+                    wireguard_public_key=None,
+                )
+            assert db_decom_err.value.status == 409
+        finally:
+            await rt.stop()
+
+    asyncio.run(verify_unrevoked_decom_guard())

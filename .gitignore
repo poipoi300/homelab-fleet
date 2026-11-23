@@ -32,3 +32,5 @@ logs/
 Thumbs.db
 .idea/
 .vscode/
+.zed/
+runs/

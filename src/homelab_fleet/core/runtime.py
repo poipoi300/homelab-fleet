@@ -18,7 +18,7 @@ from homelab_fleet.core.db import AuditEntry, Database
 from homelab_fleet.core.events import Event, EventBus, EventEnvelope, Severity
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, CapabilityTier, Service
-from homelab_fleet.domain.secrets import redact_sensitive
+from homelab_fleet.domain.secrets import redact_sensitive, scrub_secrets_in_text
 
 
 class ConfigReloaded(Event):
@@ -187,13 +187,17 @@ class Runtime:
     async def start(self) -> None:
         if self._db is None:
             await self.open()
-        for service in self.services.values():
-            await service.load_config()
-        for service in self.services.values():
-            await service.start()
-        self.states.flush()
-        self._last_data_version = await self.db.data_version()
-        self._watch_task = asyncio.create_task(self._watch_db_loop())
+        try:
+            for service in self.services.values():
+                await service.load_config()
+            for service in self.services.values():
+                await service.start()
+            self.states.flush()
+            self._last_data_version = await self.db.data_version()
+            self._watch_task = asyncio.create_task(self._watch_db_loop())
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._watch_task is not None:
@@ -311,8 +315,12 @@ class Runtime:
                     summary=f"Validation error on {bound.meta.title}",
                     outcome="error:422",
                 )
-            raise ActionError(f"invalid input for {service_id}.{action_id}: {error}", status=422) from error
+            raise ActionError(
+                f"invalid input for {service_id}.{action_id}: {scrub_secrets_in_text(str(error))}",
+                status=422,
+            ) from error
 
+        await self.sync_external_changes()
         token = _INVOCATION_CTX.set(InvocationContext(actor=actor, channel=channel, tier=tier))
         try:
             result = await bound.call(request)

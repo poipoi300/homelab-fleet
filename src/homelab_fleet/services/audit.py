@@ -56,6 +56,11 @@ class AuditService(Service[AuditConfig, AuditState]):
             self.set_state(AuditState(recent=list(self._recent)))
 
     @override
+    async def on_config_changed(self, previous: AuditConfig) -> None:
+        del previous
+        await self.reload_from_db()
+
+    @override
     async def start(self) -> None:
         self._recent = await self.runtime.db.list_audit(self.config.default_limit)
         self.runtime.db.on_audit(self._on_entry)

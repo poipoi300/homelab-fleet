@@ -239,9 +239,10 @@ def _format_url_host(raw_host: str) -> str:
 
 
 def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "workstation-1") -> list[DiscoveredService]:
-    """Scan directories (up to depth 2) for `forge.project.toml` manifests and extract services."""
+    """Scan directories (up to depth 3) for `forge.project.toml` manifests and extract services."""
     discovered: list[DiscoveredService] = []
     seen_ids: set[str] = set()
+    skip_dirs = {".git", ".venv", "venv", "node_modules", "dist", "target", "__pycache__"}
 
     for root in roots:
         if not root.is_dir():
@@ -252,7 +253,11 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
             root / "forge.project.toml",
             *sorted(root.glob("*/forge.project.toml")),
             *sorted(root.glob("*/*/forge.project.toml")),
+            *sorted(root.glob("*/*/*/forge.project.toml")),
         ):
+            rel_parts = path.relative_to(root).parts[:-1]
+            if any(part in skip_dirs for part in rel_parts):
+                continue
             if path not in seen_paths:
                 seen_paths.add(path)
                 candidates.append(path)

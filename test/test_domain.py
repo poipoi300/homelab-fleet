@@ -2576,3 +2576,85 @@ def test_round10_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -
     # 4. AuthPolicyEdgeData trailing dot normalization and CIDATA \012 unescaping
     assert AuthPolicyEdgeData(domain_pattern="vault.home.arpa.").domain_pattern == "vault.home.arpa"
     assert "\\012" in _cidata_copy_script("/target")
+
+
+def test_round11_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> None:
+    """Verify R11 fixes: Unicode/ZWSP dict keys, Tailscale/provider tokens, live-node demotion risk, 256-bit plan_id."""
+    from pydantic import JsonValue
+
+    from homelab_fleet.domain.secrets import (
+        assert_no_inline_secrets,
+        find_secret_violation,
+        redact_sensitive,
+        scrub_secrets_in_text,
+    )
+
+    ts_key = "tskey-auth-kQ9xYz1CNTRL-AbCdEfGhIjKlMnOpQrSt"
+    fullwidth_pw = "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44"
+    fullwidth_tok = "\uff41\uff50\uff49_\uff54\uff4f\uff4b\uff45\uff4e"
+    zwsp_pw = "pass\u200bword"
+
+    bad_dicts: tuple[JsonValue, ...] = (
+        {fullwidth_pw: "hunter2"},
+        {fullwidth_tok: "abc123def456ghi"},
+        {zwsp_pw: "hunter2"},
+        {"auth_key": "abcdef0123456789"},
+        {"tailscale_authkey": ts_key},
+        {"note": ts_key},
+        {"passcode": "948271"},
+        {"totp_seed": "JBSWY3DPEHPK3PXP"},
+        {"recovery_codes": "AAAA-BBBB-CCCC"},
+        {"wifi_key": "MyHomeWifiPass"},
+    )
+    for payload in bad_dicts:
+        with pytest.raises(ValueError):
+            assert_no_inline_secrets(payload, "overrides")
+        redacted = redact_sensitive(payload)
+        assert "hunter2" not in str(redacted)
+        assert ts_key not in str(redacted)
+        assert "abcdef0123456789" not in str(redacted)
+
+    for sample in (
+        ts_key,
+        "sk_live_1234567890abcdef1234",
+        "glpat-1234567890abcdefghij",
+        "hf_abcdefghijklmnopqrstuvwxyz1234",
+        "https://host/login?password%3Dhunter2",
+        "POSTGRES_PASSWORD hunter2",
+        f"{zwsp_pw}=hunter2",
+    ):
+        assert find_secret_violation(sample) is not None, f"missed R11 secret sample: {sample!r}"
+
+    scrubbed = scrub_secrets_in_text(f"bad psk=TopSecretPsk cookie=sess123 {fullwidth_pw}=hunter2 {ts_key}")
+    assert "TopSecretPsk" not in scrubbed
+    assert "sess123" not in scrubbed
+    assert "hunter2" not in scrubbed
+    assert ts_key not in scrubbed
+
+    # Live-node demotion (live -> planned or decommissioned) MUST classify at least `high` (requires approval)
+    base = default_topology()
+    blade_live = base.node_map()["truenas-r1-c1"]
+    for target_lifecycle in ("planned", "decommissioned"):
+        demoted = blade_live.model_copy(update={"lifecycle": target_lifecycle})
+        draft_graph = TopologyGraph(
+            racks=base.racks,
+            nodes=[demoted if n.id == "truenas-r1-c1" else n for n in base.nodes],
+            edges=base.edges,
+        )
+        plan = build_plan(
+            base,
+            Draft(
+                draft_id=f"demote-{target_lifecycle}",
+                title=f"Demote blade to {target_lifecycle}",
+                base_revision=base.revision,
+                source="ui",
+                created_at=1.0,
+                graph=draft_graph,
+            ),
+            profiles=default_profiles(),
+            mixins=default_mixins(),
+        )
+        assert plan.highest_risk in {"high", "control_plane_critical"}
+        # Full 256-bit (64 hex chars) digest suffix on plan_id
+        suffix = plan.plan_id.removeprefix(f"plan-demote-{target_lifecycle}-")
+        assert len(suffix) == 64 and all(c in "0123456789abcdef" for c in suffix)

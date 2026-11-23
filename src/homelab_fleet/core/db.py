@@ -474,6 +474,24 @@ class Database:
                     "value = excluded.value, updated_at = excluded.updated_at",
                     (next_graph_json, now),
                 )
+                # Revoke any active enrollment tokens for nodes deleted or transitioned to decommissioned.
+                prev_nodes = json.loads(row["value"]).get("nodes", []) if row is not None else []
+                next_nodes = json.loads(next_graph_json).get("nodes", [])
+                prev_ids = {str(n["id"]) for n in prev_nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
+                next_lifecycles = {
+                    str(n["id"]): str(n.get("lifecycle", ""))
+                    for n in next_nodes
+                    if isinstance(n, dict) and isinstance(n.get("id"), str)
+                }
+                revoke_node_ids = (prev_ids - set(next_lifecycles)) | {
+                    nid for nid, lifecycle in next_lifecycles.items() if lifecycle == "decommissioned"
+                }
+                for revoke_id in sorted(revoke_node_ids):
+                    await self._connection.execute(
+                        "UPDATE enrollment_tokens SET revoked_at = ? "
+                        "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                        (now, revoke_id),
+                    )
                 if draft_id is not None:
                     await self._connection.execute(
                         "DELETE FROM kv WHERE namespace = 'drafts' AND key = ?",
@@ -556,6 +574,50 @@ class Database:
                     raise EnrollmentError("enrollment token has already been used", status=403)
                 if float(row["expires_at"]) < now:
                     raise EnrollmentError("enrollment token has expired", status=403)
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as topo_cursor:
+                    topo_row = await topo_cursor.fetchone()
+                if topo_row is not None:
+                    committed_doc = json.loads(topo_row["value"])
+                    committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
+                    target_node = next(
+                        (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
+                        None,
+                    )
+                    if target_node is None:
+                        raise EnrollmentError(f"cannot enroll unknown or deleted node {node_id!r}", status=404)
+                    if target_node.get("lifecycle") == "decommissioned":
+                        raise EnrollmentError(
+                            f"cannot redeem enrollment token for decommissioned node {node_id!r}",
+                            status=409,
+                        )
+                token_id = str(row["token_id"])
+                stored_wg = False
+                if wireguard_public_key is not None:
+                    async with self._connection.execute(
+                        "SELECT key, value FROM kv WHERE namespace = 'enrolled_nodes'"
+                    ) as existing_wg_cursor:
+                        enrolled_rows = await existing_wg_cursor.fetchall()
+                    for enrolled_row in enrolled_rows:
+                        existing_doc = json.loads(enrolled_row["value"])
+                        existing_key = (
+                            existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
+                        )
+                        if not isinstance(existing_key, str):
+                            continue
+                        enrolled_node_id = str(enrolled_row["key"])
+                        if enrolled_node_id == node_id and existing_key != wireguard_public_key:
+                            raise EnrollmentError(
+                                f"node {node_id!r} already has a bound WireGuard identity and cannot be "
+                                "silently re-bound by enrollment",
+                                status=409,
+                            )
+                        if enrolled_node_id != node_id and existing_key == wireguard_public_key:
+                            raise EnrollmentError(
+                                f"WireGuard public key is already bound to node {enrolled_node_id!r}",
+                                status=409,
+                            )
                 update_cursor = await self._connection.execute(
                     "UPDATE enrollment_tokens SET consumed_at = ? "
                     "WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL",
@@ -563,25 +625,7 @@ class Database:
                 )
                 if int(update_cursor.rowcount) != 1:
                     raise EnrollmentError("enrollment token has already been consumed", status=403)
-                token_id = str(row["token_id"])
-                stored_wg = False
                 if wireguard_public_key is not None:
-                    async with self._connection.execute(
-                        "SELECT value FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
-                        (node_id,),
-                    ) as existing_wg_cursor:
-                        existing_wg_row = await existing_wg_cursor.fetchone()
-                    if existing_wg_row is not None:
-                        existing_doc = json.loads(existing_wg_row["value"])
-                        existing_key = (
-                            existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
-                        )
-                        if isinstance(existing_key, str) and existing_key != wireguard_public_key:
-                            raise EnrollmentError(
-                                f"node {node_id!r} already has a bound WireGuard identity and cannot be "
-                                "silently re-bound by enrollment",
-                                status=409,
-                            )
                     record = json.dumps(
                         {
                             "node_id": node_id,

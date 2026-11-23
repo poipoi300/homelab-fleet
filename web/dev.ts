@@ -92,13 +92,15 @@ const server = Bun.serve<Upstream>({
       upstream.onerror = () => socket.close();
       upstream.onclose = (event) => {
         const code =
-          event.code >= 1000 && event.code !== 1005 && event.code !== 1006 ? event.code : 1000;
+          event.code >= 1000 && event.code !== 1005 && event.code !== 1006 && event.code !== 1015
+            ? event.code
+            : 1000;
         socket.close(code, event.reason);
       };
     },
     message(socket, message) {
       const upstream = socket.data.upstream;
-      const payload = message instanceof Uint8Array ? message : String(message);
+      const payload = message instanceof Uint8Array ? new Uint8Array(message) : String(message);
       if (upstream?.readyState === WebSocket.OPEN) upstream.send(payload);
       else socket.data.pending.push(payload);
     },

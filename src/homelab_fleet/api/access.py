@@ -106,6 +106,22 @@ def _scope_peer_ip(scope: Scope) -> str | None:
     return None
 
 
+def _parse_host_header(raw: str) -> tuple[str, int | None] | None:
+    """Strictly parse a Host / X-Forwarded-Host header (`host` or `host:port`), rejecting URL/injection syntax."""
+    if not raw or any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in "/?#@\\" for ch in raw):
+        return None
+    if raw.endswith(":"):
+        return None
+    try:
+        parts = urlsplit(f"http://{raw}")
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.hostname is None or (port is not None and not 1 <= port <= 65535):
+        return None
+    return parts.hostname, port
+
+
 def _request_effective_scheme_and_port(
     scope: Scope,
     headers: Headers,
@@ -122,18 +138,16 @@ def _request_effective_scheme_and_port(
     expected_scheme = "https" if raw_scheme in ("https", "wss") else "http"
     default_port = 443 if expected_scheme == "https" else 80
 
-    host_header = ""
-    if is_proxied:
-        host_header = headers.get("x-forwarded-host", "").split(",")[0].strip()
+    host_header = headers.get("x-forwarded-host", "").split(",")[0].strip() if is_proxied else ""
     if not host_header:
         host_header = headers.get("host", "").strip()
     if host_header:
-        try:
-            parts = urlsplit(f"http://{host_header}")
-            if parts.port is not None:
-                return expected_scheme, parts.port
-        except ValueError:
+        parsed_host = _parse_host_header(host_header)
+        if parsed_host is None:
             return expected_scheme, None
+        _hostname, parsed_port = parsed_host
+        if parsed_port is not None:
+            return expected_scheme, parsed_port
         if is_proxied:
             x_port = headers.get("x-forwarded-port", "").split(",")[0].strip()
             if x_port.isdigit():
@@ -270,6 +284,15 @@ class OriginGuard:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
             headers = Headers(scope=scope)
+            peer = _scope_peer_ip(scope)
+            if _is_trusted_proxy_peer(peer, self.trusted_proxies) and "x-forwarded-host" in headers:
+                xfh = headers.get("x-forwarded-host", "").split(",")[0].strip()
+                if not xfh or _parse_host_header(xfh) is None:
+                    if scope["type"] == "websocket":
+                        await send({"type": "websocket.close", "code": 1008})
+                        return
+                    await PlainTextResponse("Malformed X-Forwarded-Host", status_code=403)(scope, receive, send)
+                    return
             origin = headers.get("origin")
             if origin is not None:
                 parsed = origin_scheme_host_port(origin)

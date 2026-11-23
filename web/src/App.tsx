@@ -78,6 +78,18 @@ export interface AppProps {
   disableLiveFetch?: boolean;
 }
 
+interface CachedDraftPlan {
+  plan: ExecutionPlan;
+  profilesSig: string;
+  topologyRevAtSimulate: number;
+  dirtyLocally: boolean;
+}
+
+interface OptimisticDraftEntry {
+  draft: Draft;
+  prevHash: string | null;
+}
+
 export function App({
   initialStates = {},
   initialDescriptors = [],
@@ -91,12 +103,10 @@ export function App({
   const [states, setStates] = useState<FleetStates>(initialStates);
   const statesRef = useRef<FleetStates>(initialStates);
   // Render-only optimistic draft overlay — NEVER mutates statesRef.current so WS RFC 6902 patches stay exact.
-  const [optimisticDrafts, setOptimisticDrafts] = useState<Record<string, Draft>>({});
-  const [plansByDraft, setPlansByDraft] = useState<Record<string, ExecutionPlan>>({});
-  const plansByDraftRef = useRef<Record<string, ExecutionPlan>>({});
-  const [staleDraftIds, setStaleDraftIds] = useState<string[]>([]);
-  const draftSignaturesRef = useRef<Record<string, string>>({});
-  const profilesSignatureRef = useRef<string | null>(null);
+  const [optimisticDrafts, setOptimisticDrafts] = useState<Record<string, OptimisticDraftEntry>>(
+    {},
+  );
+  const [cachedPlans, setCachedPlans] = useState<Record<string, CachedDraftPlan>>({});
   const [descriptors, setDescriptors] = useState<ServiceDescriptor[]>(initialDescriptors);
   const descriptorsRef = useRef<ServiceDescriptor[]>(initialDescriptors);
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>(initialConfigs);
@@ -107,94 +117,44 @@ export function App({
   }, [descriptors]);
 
   useEffect(() => {
-    plansByDraftRef.current = plansByDraft;
-  }, [plansByDraft]);
-
-  useEffect(() => {
     statesRef.current = states;
     const topo = states.topology?.state as Partial<TopologyState> | undefined;
-    const rawDrafts = topo?.drafts ?? [];
-    const committedRevision = topo?.committed?.revision ?? 0;
-    const profilesSig = JSON.stringify(states.profiles?.state ?? null);
-    const profilesChanged =
-      profilesSignatureRef.current !== null && profilesSignatureRef.current !== profilesSig;
-    profilesSignatureRef.current = profilesSig;
-
-    const draftsById: Record<string, Draft> = {};
-    const nextSigs: Record<string, string> = {};
-    const changed: string[] = [];
-    for (const draft of rawDrafts) {
-      draftsById[draft.draft_id] = draft;
-      const sig = JSON.stringify({
-        committed_revision: committedRevision,
-        base_revision: draft.base_revision,
-        topology_hash: draft.topology_hash,
-        graph: draft.graph,
-      });
-      nextSigs[draft.draft_id] = sig;
-      const prevSig = draftSignaturesRef.current[draft.draft_id];
-      if (profilesChanged || (prevSig !== undefined && prevSig !== sig)) {
-        changed.push(draft.draft_id);
+    const liveIds = new Set((topo?.drafts ?? []).map((draft) => draft.draft_id));
+    for (const optId of Object.keys(optimisticDrafts)) liveIds.add(optId);
+    setCachedPlans((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => liveIds.has(id))) return prev;
+      const next: Record<string, CachedDraftPlan> = {};
+      for (const id of keys) {
+        const entry = prev[id];
+        if (entry && liveIds.has(id)) next[id] = entry;
       }
-    }
-    for (const oldId of Object.keys(draftSignaturesRef.current)) {
-      if (!(oldId in nextSigs)) {
-        changed.push(oldId);
-      }
-    }
-    draftSignaturesRef.current = nextSigs;
-    if (changed.length > 0) {
-      const staleIds: string[] = [];
-      const removedIds: string[] = [];
-      const invalidateIds: string[] = [];
-      for (const id of changed) {
-        const incoming = draftsById[id];
-        if (!incoming) {
-          removedIds.push(id);
-          invalidateIds.push(id);
-          continue;
-        }
-        const existingPlan = plansByDraftRef.current[id];
-        const planAlreadyMatches =
-          !profilesChanged &&
-          existingPlan !== undefined &&
-          existingPlan.base_revision === incoming.base_revision &&
-          existingPlan.committed_revision === committedRevision &&
-          Boolean(incoming.topology_hash) &&
-          existingPlan.topology_hash === incoming.topology_hash;
-        if (!planAlreadyMatches) {
-          invalidateIds.push(id);
-          staleIds.push(id);
-        }
-      }
-      if (invalidateIds.length > 0) {
-        setPlansByDraft((prev) => {
-          let mutated = false;
-          const next = { ...prev };
-          for (const id of invalidateIds) {
-            if (id in next) {
-              delete next[id];
-              mutated = true;
-            }
-          }
-          if (mutated) plansByDraftRef.current = next;
-          return mutated ? next : prev;
-        });
-      }
-      if (staleIds.length > 0 || removedIds.length > 0) {
-        setStaleDraftIds((prev) => {
-          const next = new Set(prev);
-          for (const id of staleIds) next.add(id);
-          for (const id of removedIds) next.delete(id);
-          return Array.from(next);
-        });
-      }
-    }
-  }, [states]);
+      return next;
+    });
+  }, [states, optimisticDrafts]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = (event: MediaQueryListEvent) => {
+      try {
+        const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (saved === "light" || saved === "dark") return;
+      } catch {
+        // Ignore storage access errors in restricted browser contexts.
+      }
+      setTheme(event.matches ? "light" : "dark");
+    };
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -265,7 +225,33 @@ export function App({
           message.kind === "hello" ||
           (message.kind === "state" && message.patch.service === "topology")
         ) {
-          setOptimisticDrafts({});
+          const topoAfter = result.states.topology?.state as Partial<TopologyState> | undefined;
+          const incomingById = new Map(
+            (topoAfter?.drafts ?? []).map((draft) => [draft.draft_id, draft]),
+          );
+          setOptimisticDrafts((prev) => {
+            const entries = Object.entries(prev);
+            if (entries.length === 0) return prev;
+            let mutated = false;
+            const next: Record<string, OptimisticDraftEntry> = {};
+            for (const [id, entry] of entries) {
+              const incoming = incomingById.get(id);
+              if (incoming === undefined) {
+                next[id] = entry;
+                continue;
+              }
+              const stillPreEdit =
+                entry.prevHash !== null &&
+                incoming.topology_hash === entry.prevHash &&
+                incoming.topology_hash !== entry.draft.topology_hash;
+              if (message.kind !== "hello" && stillPreEdit) {
+                next[id] = entry;
+                continue;
+              }
+              mutated = true;
+            }
+            return mutated ? next : prev;
+          });
         }
         if (message.kind === "event" && message.event.type === "service.config_reloaded") {
           const svcId = message.event.service;
@@ -300,7 +286,13 @@ export function App({
 
   const stageOptimisticDraft = (updatedDraft: Draft) => {
     if (!updatedDraft?.draft_id || !updatedDraft.graph) return;
-    setOptimisticDrafts((prev) => ({ ...prev, [updatedDraft.draft_id]: updatedDraft }));
+    const topo = statesRef.current.topology?.state as Partial<TopologyState> | undefined;
+    const existing = (topo?.drafts ?? []).find((d) => d.draft_id === updatedDraft.draft_id);
+    const prevHash = existing?.topology_hash ?? null;
+    setOptimisticDrafts((prev) => ({
+      ...prev,
+      [updatedDraft.draft_id]: { draft: updatedDraft, prevHash },
+    }));
   };
 
   const clearOptimisticDraft = (draftId: string) => {
@@ -316,17 +308,16 @@ export function App({
     draftId: string,
     { markStale = true }: { markStale?: boolean } = {},
   ) => {
-    setPlansByDraft((prev) => {
-      if (!(draftId in prev)) return prev;
-      const next = { ...prev };
-      delete next[draftId];
-      return next;
+    setCachedPlans((prev) => {
+      const existing = prev[draftId];
+      if (!existing) return prev;
+      if (!markStale) {
+        const next = { ...prev };
+        delete next[draftId];
+        return next;
+      }
+      return { ...prev, [draftId]: { ...existing, dirtyLocally: true } };
     });
-    if (markStale) {
-      setStaleDraftIds((prev) => (prev.includes(draftId) ? prev : [...prev, draftId]));
-    } else {
-      setStaleDraftIds((prev) => prev.filter((id) => id !== draftId));
-    }
   };
 
   const dashboardState = (states.dashboard?.state ?? {}) as Partial<DashboardState>;
@@ -337,13 +328,46 @@ export function App({
   const topologyState = (states.topology?.state ?? {}) as Partial<TopologyState>;
   const displayDrafts: Draft[] = (() => {
     const serverDrafts = topologyState.drafts ?? [];
-    const optimisticList = Object.values(optimisticDrafts);
-    if (optimisticList.length === 0) return serverDrafts;
-    const merged = serverDrafts.map((draft) => optimisticDrafts[draft.draft_id] ?? draft);
+    const optimisticEntries = Object.values(optimisticDrafts);
+    if (optimisticEntries.length === 0) return serverDrafts;
+    const merged = serverDrafts.map((draft) => optimisticDrafts[draft.draft_id]?.draft ?? draft);
     const seenIds = new Set(serverDrafts.map((draft) => draft.draft_id));
-    const additions = optimisticList.filter((draft) => !seenIds.has(draft.draft_id));
+    const additions = optimisticEntries
+      .map((entry) => entry.draft)
+      .filter((draft) => !seenIds.has(draft.draft_id));
     return [...additions, ...merged];
   })();
+  const currentProfilesSig = JSON.stringify(states.profiles?.state ?? null);
+  const currentTopologyRev = states.topology?.rev ?? 0;
+  const committedRevision = topologyState.committed?.revision ?? 0;
+  const plansByDraft: Record<string, ExecutionPlan> = {};
+  const staleDraftIds: string[] = [];
+  for (const draft of displayDrafts) {
+    const cached = cachedPlans[draft.draft_id];
+    if (!cached) continue;
+    const profilesMatch = cached.profilesSig === currentProfilesSig;
+    const baseAndCommittedMatch =
+      cached.plan.base_revision === draft.base_revision &&
+      cached.plan.committed_revision === committedRevision;
+    const hashMatches =
+      Boolean(draft.topology_hash) && cached.plan.topology_hash === draft.topology_hash;
+    const awaitingInitialWsCatchup =
+      !cached.dirtyLocally &&
+      currentTopologyRev === cached.topologyRevAtSimulate &&
+      baseAndCommittedMatch &&
+      profilesMatch &&
+      !(draft.draft_id in optimisticDrafts);
+    const isFresh =
+      !cached.dirtyLocally &&
+      profilesMatch &&
+      baseAndCommittedMatch &&
+      (hashMatches || awaitingInitialWsCatchup);
+    if (isFresh) {
+      plansByDraft[draft.draft_id] = cached.plan;
+    } else {
+      staleDraftIds.push(draft.draft_id);
+    }
+  }
   const driversState = (states.drivers?.state ?? {}) as { drivers?: DriverDescriptor[] };
   const plannerState = (states.planner?.state ?? {}) as { last_plan?: ExecutionPlan | null };
   const profilesState = (states.profiles?.state ?? {}) as {
@@ -548,12 +572,17 @@ export function App({
                 const plan = await callServiceAction<ExecutionPlan>("planner", "simulate", {
                   draft_id: draftId,
                 });
-                setPlansByDraft((prev) => {
-                  const next = { ...prev, [draftId]: plan };
-                  plansByDraftRef.current = next;
-                  return next;
-                });
-                setStaleDraftIds((prev) => prev.filter((id) => id !== draftId));
+                const profilesSig = JSON.stringify(statesRef.current.profiles?.state ?? null);
+                const topologyRevAtSimulate = statesRef.current.topology?.rev ?? 0;
+                setCachedPlans((prev) => ({
+                  ...prev,
+                  [draftId]: {
+                    plan,
+                    profilesSig,
+                    topologyRevAtSimulate,
+                    dirtyLocally: false,
+                  },
+                }));
                 return plan;
               }}
               onMintApproval={async (draftId, expectedTopologyHash, expectedPlanId) => {

@@ -13,6 +13,7 @@ from homelab_fleet.domain.planner import build_plan
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
+    CaddyProxyConfig,
     Draft,
     PiholeDnsConfig,
     TopologyGraph,
@@ -241,10 +242,10 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 )
             elif isinstance(cfg, AutheliaAuthConfig):
                 host = nodes.get(cfg.host_node_id)
-                status, source = self._infra_status(cfg.host_node_id, node.lifecycle)
-                auth_route = next(
+                status, source = self._app_status(cfg.host_node_id, cfg.port, node.lifecycle, True)
+                auth_edge_pair = next(
                     (
-                        edge.data.hostname
+                        (edge.data.hostname, src)
                         for edge in graph.edges
                         if edge.target_node == node.id
                         and edge.data.kind == "http_upstream"
@@ -264,8 +265,13 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     if active_piholes and isinstance(active_piholes[0].config, PiholeDnsConfig)
                     else "home.arpa"
                 )
-                auth_url = f"https://{auth_route}" if auth_route else f"https://auth.{local_domain}"
-                auth_port = _url_port(auth_url, default=443) if auth_route else cfg.port
+                if auth_edge_pair is not None:
+                    auth_host, src_proxy = auth_edge_pair
+                    proxy_port = src_proxy.config.https_port if isinstance(src_proxy.config, CaddyProxyConfig) else 443
+                    auth_url = f"https://{auth_host}" if proxy_port == 443 else f"https://{auth_host}:{proxy_port}"
+                else:
+                    auth_url = f"https://auth.{local_domain}"
+                auth_port = _url_port(auth_url, default=443)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,

@@ -116,16 +116,33 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         committed = self._topology.committed
         existing = committed.node_map()
         selected = set(request.service_ids)
+
+        def _is_already_represented(item: DiscoveredService) -> bool:
+            for existing_node in existing.values():
+                if not isinstance(existing_node.config, AppServiceConfig):
+                    continue
+                if (
+                    existing_node.config.host_node_id == item.host_node_id
+                    and existing_node.config.port == item.port
+                    and (
+                        existing_node.id == item.suggested_id
+                        or existing_node.config.forge_project_id == item.forge_project_id
+                    )
+                ):
+                    return True
+            return False
+
         candidates = [
             item
             for item in self.state.discovered_services
-            if (not selected or item.suggested_id in selected) and item.suggested_id not in existing
+            if (not selected or item.suggested_id in selected) and not _is_already_represented(item)
         ]
         if not candidates:
             raise ActionError("no new discovered services available to import", status=400)
 
         nodes = list(committed.nodes)
         edges = list(committed.edges)
+        allocated_node_ids = set(existing)
         existing_edge_ids = {edge.id for edge in edges}
         # Place imported apps in column 6 (x=1540) below existing apps with 220px stride so cards never overlap.
         app_col_x = 1540.0
@@ -137,9 +154,18 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         next_y = (max(col_ys) + 220.0) if col_ys else 40.0
         try:
             for idx, item in enumerate(candidates):
+                target_id = item.suggested_id
+                if target_id in allocated_node_ids:
+                    head, sep, tail = item.suggested_id.rpartition("-")
+                    base_slug = head if sep and tail.isdigit() else item.suggested_id
+                    suffix_num = int(tail) + 1 if sep and tail.isdigit() else 2
+                    while target_id in allocated_node_ids:
+                        target_id = bounded_slug("", base_slug, f"-{suffix_num}")
+                        suffix_num += 1
+                allocated_node_ids.add(target_id)
                 nodes.append(
                     FleetNode(
-                        id=item.suggested_id,
+                        id=target_id,
                         label=item.label,
                         lifecycle="live",
                         config=AppServiceConfig(
@@ -158,22 +184,22 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 )
                 has_host_edge = any(
                     edge.source_node == item.host_node_id
-                    and edge.target_node == item.suggested_id
+                    and edge.target_node == target_id
                     and edge.data.kind == "hosts_workload"
                     for edge in edges
                 )
                 if item.host_node_id in existing and not has_host_edge:
-                    edge_id = bounded_slug("host-", item.suggested_id)
+                    edge_id = bounded_slug("host-", target_id)
                     suffix_idx = 2
                     while edge_id in existing_edge_ids:
-                        edge_id = bounded_slug("host-", item.suggested_id, f"-{suffix_idx}")
+                        edge_id = bounded_slug("host-", target_id, f"-{suffix_idx}")
                         suffix_idx += 1
                     edges.append(
                         TopologyEdge(
                             id=edge_id,
                             source_node=item.host_node_id,
                             source_socket="workloads",
-                            target_node=item.suggested_id,
+                            target_node=target_id,
                             target_socket="hosted-on",
                             data=HostsWorkloadEdgeData(isolation="native"),
                         )

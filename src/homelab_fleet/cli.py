@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import uvicorn
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from homelab_fleet.api.access import LOOPBACK_HOSTS
 from homelab_fleet.core.descriptors import describe
@@ -64,8 +64,8 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     try:
-        await runtime.start()
         try:
+            await runtime.start()
             topology = runtime.services["topology"]
             profiles = runtime.services["profiles"]
             assert isinstance(topology, TopologyService)
@@ -91,7 +91,7 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
     except ActionError as error:
         print(f"error ({error.status}): {error.message}")
         return 1
-    except RuntimeError as error:
+    except (RuntimeError, ValidationError) as error:
         print(f"error (500): {error}")
         return 1
 
@@ -100,8 +100,8 @@ async def _run_approve(draft_id: str, topology_hash: str, data_dir: Path | None)
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     try:
-        await runtime.start()
         try:
+            await runtime.start()
             actor = getpass.getuser()
             receipt = await runtime.invoke(
                 "planner",
@@ -118,7 +118,7 @@ async def _run_approve(draft_id: str, topology_hash: str, data_dir: Path | None)
     except ActionError as error:
         print(f"error ({error.status}): {error.message}")
         return 1
-    except RuntimeError as error:
+    except (RuntimeError, ValidationError) as error:
         print(f"error (500): {error}")
         return 1
 
@@ -132,8 +132,8 @@ async def _run_apply(
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     try:
-        await runtime.start()
         try:
+            await runtime.start()
             actor = getpass.getuser()
             payload: dict[str, JsonValue] = {"draft_id": draft_id, "expected_topology_hash": topology_hash}
             if approval_token is not None:
@@ -153,7 +153,7 @@ async def _run_apply(
     except ActionError as error:
         print(f"error ({error.status}): {error.message}")
         return 1
-    except RuntimeError as error:
+    except (RuntimeError, ValidationError) as error:
         print(f"error (500): {error}")
         return 1
 
@@ -162,16 +162,16 @@ async def _run_mcp(tier: CapabilityTier, actor: str, data_dir: Path | None) -> i
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     try:
-        await runtime.start()
-    except RuntimeError as error:
+        try:
+            await runtime.start()
+            server = FleetMcpServer(runtime, tier=tier, actor=actor)
+            await server.serve_stdio()
+            return 0
+        finally:
+            await runtime.stop()
+    except (RuntimeError, ValidationError) as error:
         print(f"error (500): {error}", file=sys.stderr)
         return 1
-    try:
-        server = FleetMcpServer(runtime, tier=tier, actor=actor)
-        await server.serve_stdio()
-        return 0
-    finally:
-        await runtime.stop()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

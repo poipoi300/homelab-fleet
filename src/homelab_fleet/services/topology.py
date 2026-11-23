@@ -150,18 +150,42 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             self._publish()
         return self._committed
 
+    @staticmethod
+    def _validate_stored_graph(raw: JsonValue) -> TopologyGraph:
+        if isinstance(raw, dict):
+            sv = raw.get("schema_version", 1)
+            if sv != 1:
+                raise RuntimeError(f"unsupported topology schema_version {sv!r}; supported version is 1")
+        try:
+            return TopologyGraph.model_validate(raw)
+        except ValidationError as error:
+            raise RuntimeError(f"stored topology failed validation: {error}") from error
+
+    @staticmethod
+    def _validate_stored_draft(raw: JsonValue) -> Draft:
+        if isinstance(raw, dict):
+            graph_dict = raw.get("graph")
+            if isinstance(graph_dict, dict):
+                sv = graph_dict.get("schema_version", 1)
+                if sv != 1:
+                    raise RuntimeError(f"unsupported draft topology schema_version {sv!r}; supported version is 1")
+        try:
+            return Draft.model_validate(raw)
+        except ValidationError as error:
+            raise RuntimeError(f"stored draft failed validation: {error}") from error
+
     async def reload_from_db(self) -> TopologyGraph:
         """Reload committed topology and drafts from SQLite at one consistent WAL snapshot."""
         stored, raw_drafts, _profiles, _mixins, _ver = await self.runtime.db.read_planning_snapshot()
-        next_committed = TopologyGraph.model_validate(stored) if stored is not None else self._committed
-        next_drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
+        next_committed = self._validate_stored_graph(stored) if stored is not None else self._committed
+        next_drafts = {key: self._validate_stored_draft(value) for key, value in raw_drafts.items()}
         return self.apply_snapshot(next_committed, next_drafts)
 
     @override
     async def start(self) -> None:
         stored = await self.runtime.db.kv_get("topology", "committed")
         if stored is not None:
-            self._committed = TopologyGraph.model_validate(stored)
+            self._committed = self._validate_stored_graph(stored)
         elif self.config.auto_seed_default_network:
             self._committed = default_topology()
             await self.runtime.db.kv_put("topology", "committed", self._committed.model_dump(mode="json"))
@@ -169,7 +193,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             self._committed = TopologyGraph()
 
         raw_drafts = await self.runtime.db.kv_all("drafts")
-        self._drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
+        self._drafts = {key: self._validate_stored_draft(value) for key, value in raw_drafts.items()}
         self._publish()
 
     async def save_draft(self, draft: Draft, *, update_only: bool = False, create_only: bool = False) -> Draft:
@@ -212,9 +236,8 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             status = 404 if draft_id not in self._drafts else 409
             raise ActionError(str(error), status=status) from error
         updated_draft = Draft.model_validate(updated_raw)
-        self._drafts[draft_id] = updated_draft
-        self._publish()
-        return updated_draft
+        await self.reload_from_db()
+        return self._drafts.get(draft_id, updated_draft)
 
     async def commit_draft(
         self,

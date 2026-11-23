@@ -896,6 +896,9 @@ def _classify_risk(
     if _is_pure_controllable_toggle(before, after, operation, changes):
         return "low"
     levels = [_classify_single(node, operation, cut_vertices) for node in candidates]
+    # Demoting or decommissioning any live node removes it from live production governance and requires approval.
+    if before is not None and after is not None and before.lifecycle == "live" and after.lifecycle != "live":
+        levels.append("high")
     return max(levels, key=lambda level: _RISK_RANK[level])
 
 
@@ -1370,9 +1373,9 @@ def build_plan(
                 if mixin_obj is not None:
                     ref_mixins[mid] = mixin_obj.model_dump(mode="json")
         prof_blob = json.dumps({"profiles": ref_profiles, "mixins": ref_mixins}, sort_keys=True, separators=(",", ":"))
-        plan_digest = hashlib.sha256(f"{topo_hash}:{prof_blob}".encode()).hexdigest()[:8]
+        plan_digest = hashlib.sha256(f"{topo_hash}:{prof_blob}".encode()).hexdigest()
     else:
-        plan_digest = topo_hash[:8]
+        plan_digest = topo_hash
     plan_id = f"plan-{draft.draft_id}-{plan_digest}"
     blocked = any(diag.severity == "error" for diag in diagnostics)
 

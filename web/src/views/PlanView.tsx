@@ -63,9 +63,10 @@ export function PlanView({
     (committedRevision === undefined || lastPlan.committed_revision === committedRevision) &&
     lastPlan.generated_at >= selectedDraft.created_at &&
     (!selectedDraft.topology_hash || lastPlan.topology_hash === selectedDraft.topology_hash);
-  const activePlan = activeDraftId
-    ? (plansByDraft[activeDraftId] ?? (lastPlanMatchesSelected ? lastPlan : null))
-    : null;
+  const activePlan =
+    activeDraftId && !selectedIsStale
+      ? (plansByDraft[activeDraftId] ?? (lastPlanMatchesSelected ? lastPlan : null))
+      : null;
 
   const needsApproval =
     activePlan !== null &&
@@ -75,7 +76,8 @@ export function PlanView({
     activePlan !== null &&
     receipt.plan_id === activePlan.plan_id &&
     receipt.topology_hash === activePlan.topology_hash;
-  const tokenMismatchesPlan = receipt !== null && activePlan !== null && !tokenMatchesPlan;
+  const tokenMismatchesPlan =
+    needsApproval && receipt !== null && activePlan !== null && !tokenMatchesPlan;
 
   return (
     <section className="mx-auto flex w-full max-w-5xl flex-col gap-6">
@@ -137,7 +139,7 @@ export function PlanView({
       {planError ? (
         <div
           role="alert"
-          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
+          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs break-words [overflow-wrap:anywhere] text-[var(--fleet-bad-text)]"
         >
           {planError}
         </div>
@@ -146,7 +148,7 @@ export function PlanView({
       {applyBanner ? (
         <div
           role="status"
-          className="rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs text-[var(--fleet-good-text)]"
+          className="rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs break-words [overflow-wrap:anywhere] text-[var(--fleet-good-text)]"
         >
           {applyBanner}
         </div>
@@ -216,8 +218,8 @@ export function PlanView({
       {activePlan ? (
         <div className="flex flex-col gap-4 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-mono text-sm font-semibold text-[var(--fleet-text)]">
+            <div className="min-w-0">
+              <h2 className="break-all font-mono text-sm font-semibold text-[var(--fleet-text)]">
                 {activePlan.plan_id}
               </h2>
               <p className="text-xs text-[var(--fleet-muted)]">
@@ -281,22 +283,22 @@ export function PlanView({
           </div>
 
           {tokenMatchesPlan && receipt ? (
-            <div className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs text-[var(--fleet-warn-text)]">
-              Human approval minted by <code className="font-mono">{receipt.issued_by}</code> for
-              topology hash <code className="font-mono">{receipt.topology_hash}</code>. Ready to
-              apply.
+            <div className="border-l-2 border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs break-words text-[var(--fleet-warn-text)]">
+              Human approval minted by{" "}
+              <code className="break-all font-mono">{receipt.issued_by}</code> for topology hash{" "}
+              <code className="break-all font-mono">{receipt.topology_hash}</code>. Ready to apply.
             </div>
           ) : null}
 
           {tokenMismatchesPlan && receipt ? (
             <div
               role="alert"
-              className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs text-[var(--fleet-warn-text)]"
+              className="border-l-2 border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs break-words text-[var(--fleet-warn-text)]"
             >
-              Minted approval token (<code className="font-mono">{receipt.plan_id}</code>) does not
-              match the currently reviewed plan (
-              <code className="font-mono">{activePlan.plan_id}</code>). Mint a fresh approval token
-              for this plan before applying.
+              Minted approval token (<code className="break-all font-mono">{receipt.plan_id}</code>)
+              does not match the currently reviewed plan (
+              <code className="break-all font-mono">{activePlan.plan_id}</code>). Mint a fresh
+              approval token for this plan before applying.
             </div>
           ) : null}
 
