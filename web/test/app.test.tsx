@@ -1728,7 +1728,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() => expect(screen.getByText("2500")).toBeTruthy());
   });
 
-  test("Round 8 fixes: dev Host guard, mobile drawer, profile-change plan invalidation, socket-filtered edges, required numeric inputs", async () => {
+  test("dev Host guard, mobile drawer, profile-change plan invalidation, socket-filtered edges, and required numeric inputs", async () => {
     // 1. buildAllowedDevHosts / isAllowedDevHost blocks DNS rebinding Host headers
     const allowedHosts = buildAllowedDevHosts("127.0.0.1", 5180);
     expect(isAllowedDevHost("127.0.0.1:5180", allowedHosts)).toBe(true);
@@ -2031,7 +2031,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(onArrayChange).toHaveBeenCalledWith({ vlans: [1, 10, 20], weights: [1.5, 2.5] });
   });
 
-  test("Round 10 fixes: delayed 50ms WS topology patch preserves matching simulated plan and theme does not self-persist on mount", async () => {
+  test("delayed 50ms WS topology patch preserves matching simulated plan and theme does not self-persist on mount", async () => {
     // 1. Theme does not self-persist to localStorage on initial mount until user toggles
     window.localStorage.removeItem("homelab-fleet-theme");
     render(
@@ -2176,7 +2176,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.getByRole("alert").textContent).toContain("changed after the last plan run");
   });
 
-  test("Round 11 fixes: multi-edit WS plan recovery, selective optimisticDrafts preservation, PlanView mismatch gate, and live OS theme tracking", async () => {
+  test("multi-edit WS plan recovery, selective optimisticDrafts preservation, PlanView mismatch gate, and live OS theme tracking", async () => {
     // 1. Live prefers-color-scheme tracking without localStorage override
     window.localStorage.removeItem("homelab-fleet-theme");
     let mediaListener: ((event: MediaQueryListEvent) => void) | null = null;
@@ -2465,7 +2465,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect((screen.getByLabelText("Active graph source") as HTMLSelectElement).value).toBe("d2");
   });
 
-  test("Round 12 fixes: FastAPI 422 array errors format cleanly, hello clears ghost drafts, and rapid edits survive stale WS patches", async () => {
+  test("FastAPI 422 array errors format cleanly, hello clears ghost drafts, and rapid edits survive stale WS patches", async () => {
     // 1. Neon Defect 2: HTTP 422 array detail formats into readable text (NEVER "[object Object]")
     globalThis.fetch = mock(async () => {
       return new Response(
@@ -2656,7 +2656,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     );
   });
 
-  test("Round 13 fixes: ProfilesView grid-cols-1/min-w-0, external delete clears ghost draft, in-flight edits survive save, SchemaForm groups, port-80 dev origin, and persisted approval receipt", async () => {
+  test("ProfilesView grid-cols-1/min-w-0, external delete clears ghost draft, in-flight edits survive save, SchemaForm groups, port-80 dev origin, and persisted approval receipt", async () => {
     // 1. Neon NB2: buildAllowedDevOrigins includes bare port-80 origins symmetrically with hosts
     const origins80 = buildAllowedDevOrigins("127.0.0.1", 80);
     expect(origins80.has("http://127.0.0.1")).toBe(true);
@@ -2919,5 +2919,294 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       false,
     );
     serverDrafts = [];
+  });
+
+  test("out-of-order concurrent saves never wedge optimisticDrafts, RackMapView wraps responsively, PlanView isolates approval receipts per draft, and SchemaView honors visible_if", async () => {
+    // 1. Neon NB3: SchemaView honors x-ui.visible_if symmetrically with SchemaForm
+    render(
+      <SchemaView
+        schema={{
+          type: "object",
+          properties: {
+            mode: { type: "string" },
+            secret_path: {
+              type: "string",
+              "x-ui": { visible_if: { field: "mode", equals: "tls" } },
+            },
+          },
+        }}
+        value={{ mode: "plain", secret_path: "/etc/hidden" }}
+      />,
+    );
+    expect(screen.queryByText("/etc/hidden")).toBeNull();
+    cleanup();
+
+    // 2. Neon B2: RackMapView blade grid stacks on mobile (< sm) and wraps cell headers
+    const { container: rackContainer } = render(
+      <App
+        initialStates={SAMPLE_STATES}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        disableLiveFetch
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Rack Map" }));
+    const bladeUl = rackContainer.querySelector('ul[aria-label^="Blade chassis"]');
+    expect(bladeUl?.className).toContain("grid-cols-1");
+    expect(bladeUl?.querySelector("li")?.className).toContain("min-w-0");
+    expect(bladeUl?.querySelector("li > div")?.className).toContain("flex-wrap");
+    cleanup();
+
+    // 3. Neon B3: PlanView NEVER leaks a minted approval receipt from draft-alpha onto draft-beta
+    const sampleFleetNodes = SAMPLE_NODES as unknown as FleetNode[];
+    const hAlpha = "1".repeat(64);
+    const hBeta = "2".repeat(64);
+    const draftAlpha: Draft = {
+      draft_id: "draft-alpha",
+      title: "Alpha edit",
+      base_revision: 1,
+      source: "ui",
+      created_at: 1,
+      topology_hash: hAlpha,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: sampleFleetNodes, edges: [] },
+    };
+    const draftBeta: Draft = {
+      draft_id: "draft-beta",
+      title: "Beta edit",
+      base_revision: 1,
+      source: "ui",
+      created_at: 2,
+      topology_hash: hBeta,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: sampleFleetNodes, edges: [] },
+    };
+    const planAlpha = {
+      plan_id: `plan-draft-alpha-${hAlpha}`,
+      draft_id: "draft-alpha",
+      base_revision: 1,
+      committed_revision: 1,
+      generated_at: 5,
+      topology_hash: hAlpha,
+      blocked: false,
+      highest_risk: "high" as const,
+      cut_vertices: [],
+      diagnostics: [],
+      phases: [],
+    };
+    const planBeta = {
+      plan_id: `plan-draft-beta-${hBeta}`,
+      draft_id: "draft-beta",
+      base_revision: 1,
+      committed_revision: 1,
+      generated_at: 6,
+      topology_hash: hBeta,
+      blocked: false,
+      highest_risk: "high" as const,
+      cut_vertices: [],
+      diagnostics: [],
+      phases: [],
+    };
+    render(
+      <PlanView
+        drafts={[draftAlpha, draftBeta]}
+        committedRevision={1}
+        lastPlan={null}
+        plansByDraft={{ "draft-alpha": planAlpha, "draft-beta": planBeta }}
+        receiptsByDraft={{
+          "draft-alpha": {
+            approval_token: "apr_alpha_only",
+            plan_id: planAlpha.plan_id,
+            topology_hash: hAlpha,
+            issued_by: "operator",
+            expires_at: 9999999999,
+          },
+        }}
+        onSimulate={async (id) => (id === "draft-alpha" ? planAlpha : planBeta)}
+        onMintApproval={async () => ({
+          approval_token: "apr_alpha_only",
+          plan_id: planAlpha.plan_id,
+          topology_hash: hAlpha,
+          issued_by: "operator",
+          expires_at: 9999999999,
+        })}
+        onApply={async () => ({
+          plan_id: planAlpha.plan_id,
+          new_revision: 2,
+          executed_steps: 1,
+          highest_risk: "high",
+          execution_mode: "desired_state_commit_only",
+        })}
+      />,
+    );
+    // Mint on draft-alpha, then select draft-beta -> MUST NOT show a false mismatch alert!
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(screen.getByText(/Ready to apply/i)).toBeTruthy());
+    const simButtons = screen.getAllByRole("button", { name: "Run fleet plan" });
+    fireEvent.click(simButtons[1] as HTMLElement);
+    await waitFor(() => expect(screen.getByText(planBeta.plan_id)).toBeTruthy());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((screen.getByRole("button", { name: "Apply Plan" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    cleanup();
+
+    // 4. Neon B1 + NB4: Out-of-order HTTP responses (Save #2 H2 resolves BEFORE Save #1 H1) NEVER wedge optimisticDrafts
+    let wsOoo: {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      send: (data: string) => void;
+      close: () => void;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsOoo {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = () => {};
+      close = () => {};
+      constructor(_url: string) {
+        wsOoo = this;
+      }
+    } as unknown as typeof WebSocket;
+
+    const h0 = "0".repeat(64);
+    const h1 = "1".repeat(64);
+    const h2 = "2".repeat(64);
+    const makeNodeWithIp = (ip: string): FleetNode =>
+      ({
+        ...sampleFleetNodes[0],
+        config: { ...(sampleFleetNodes[0]?.config ?? {}), management_ip: ip },
+      }) as FleetNode;
+    const makeDraftWithIp = (hash: string, ip: string): Draft => ({
+      draft_id: "ooo-draft",
+      title: "OOO Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 10,
+      topology_hash: hash,
+      graph: {
+        schema_version: 1,
+        revision: 1,
+        racks: [],
+        nodes: [makeNodeWithIp(ip), ...sampleFleetNodes.slice(1)],
+        edges: [],
+      },
+    });
+    let resolveSave1: ((resp: Response) => void) | null = null;
+    let resolveSave2: ((resp: Response) => void) | null = null;
+    let upsertIndex = 0;
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.endsWith("/api/services/topology/state")) {
+        return new Response(
+          JSON.stringify({
+            rev: 2,
+            state: {
+              committed: {
+                schema_version: 1,
+                revision: 1,
+                racks: [],
+                nodes: sampleFleetNodes,
+                edges: [],
+              },
+              drafts: [makeDraftWithIp(h2, "192.168.2.42")],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/config")) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("/actions/upsert-node")) {
+        upsertIndex += 1;
+        if (upsertIndex === 1) {
+          return await new Promise<Response>((resolve) => {
+            resolveSave1 = resolve;
+          });
+        }
+        return await new Promise<Response>((resolve) => {
+          resolveSave2 = resolve;
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsOoo).not.toBeNull());
+    act(() => {
+      wsOoo?.onopen?.();
+      wsOoo?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "drivers", rev: 1, state: SAMPLE_STATES.drivers?.state ?? { drivers: [] } },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 1,
+                  racks: [],
+                  nodes: sampleFleetNodes,
+                  edges: [],
+                },
+                drafts: [makeDraftWithIp(h0, "192.168.2.2")],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            { service: "profiles", rev: 1, state: { profiles: [], mixins: [] } },
+          ],
+        }),
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "ooo-draft" },
+    });
+    const ipField = screen.getByLabelText("Management ip") as HTMLInputElement;
+    // Dispatch Save #1 (192.168.2.41), then Save #2 (192.168.2.42) concurrently
+    fireEvent.change(ipField, { target: { value: "192.168.2.41" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() => expect(resolveSave1).not.toBeNull());
+
+    fireEvent.change(ipField, { target: { value: "192.168.2.42" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() => expect(resolveSave2).not.toBeNull());
+
+    // Resolve Save #2 (H2) FIRST, then stale Save #1 (H1) SECOND!
+    await act(async () => {
+      resolveSave2?.(
+        new Response(JSON.stringify(makeDraftWithIp(h2, "192.168.2.42")), { status: 200 }),
+      );
+      await Bun.sleep(20);
+    });
+    await act(async () => {
+      resolveSave1?.(
+        new Response(JSON.stringify(makeDraftWithIp(h1, "192.168.2.41")), { status: 200 }),
+      );
+      await Bun.sleep(20);
+    });
+    // Authoritative WS patch delivers H2 -> UI MUST hold 192.168.2.42, NEVER revert to stale 192.168.2.41!
+    act(() => {
+      wsOoo?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "replace", path: "/drafts/0", value: makeDraftWithIp(h2, "192.168.2.42") }],
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(ipField.value).toBe("192.168.2.42"));
   });
 });

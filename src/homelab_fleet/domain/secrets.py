@@ -21,6 +21,12 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|(?:\r?\n[A-Za-z0-9+/=]{16,})*)"
         ),
     ),
+    (
+        "putty-private-key",
+        re.compile(r"(?im)^(?:PuTTY-User-Key-File-\d+:|Private-Lines:\s*\d+)"),
+    ),
+    ("fleet-approval-token", re.compile(r"(?<![A-Za-z0-9])apr_[A-Za-z0-9_-]{24,}")),
+    ("fleet-enrollment-token", re.compile(r"(?<![A-Za-z0-9])enr_tok_[A-Za-z0-9_-]{24,}")),
     ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
     ("wireguard-preshared-key", re.compile(r"(?im)^\s*PresharedKey\s*=\s*\S+")),
     ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@")),
@@ -114,12 +120,12 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "inline-secret-assignment",
         re.compile(
             r"(?im)(?:^|[\s{,&?;#])\\?[\"']?("
-            r"[a-z0-9_.-]*?(?:password|passwd|passphrase|passcode|pincode|private[_-]?key|"
+            r"[a-z0-9_.-]*?(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|private[_-]?key|"
             r"priv[_-]?key|preshared[_-]?key|psk|api[_-]?key|auth[_-]?key|wifi[_-]?key|totp(?:[_-]?seed)?|"
             r"mfa[_-]?seed|recovery[_-]?(?:codes?|key)|luks[_-]?key|unlock[_-]?key|mot[_-]?de[_-]?passe|kennwort|"
             r"signing[_-]?key|encryption[_-]?key|hmac[_-]?key|cookie|snmp[_-]?community|"
             r"tokens?|secret|credentials?|bearer|master[_-]?key|webpassword)"
-            r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|community)"
+            r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
             r")\\?[\"']?"
             r"\s*[:=]\s*\\?[\"']?([^\s\"',}&;#\\]+)",
         ),
@@ -132,10 +138,12 @@ _NON_SECRET_ASSIGNMENT_LITERALS: frozenset[str] = frozenset(
 
 _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
+    "passwort",
     "passwd",
     "passphrase",
     "passcode",
     "pincode",
+    "contrasena",
     "secret",
     "privatekey",
     "privkey",
@@ -166,7 +174,7 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "kennwort",
 )
 
-_SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "community"})
+_SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "mdp", "community"})
 _PUBLIC_OR_META_KEY_SEGMENTS: frozenset[str] = frozenset(
     {
         "pub",
@@ -345,6 +353,8 @@ def _find_secret_in_single_form(
     allow_public_key_value: bool,
 ) -> str | None:
     for label, pattern in _SECRET_VALUE_PATTERNS:
+        if label == "fleet-enrollment-token" and "onetimetoken" in allowed_norm:
+            continue
         for match in pattern.finditer(text):
             if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
                 continue
@@ -386,8 +396,17 @@ def find_secret_violation(
         return hit
     folded = _fold_unicode(text)
     if folded != text:
-        return _find_secret_in_single_form(
+        hit = _find_secret_in_single_form(
             folded,
+            allowed_norm=allowed_norm,
+            allow_public_key_value=allow_public_key_value,
+        )
+        if hit is not None:
+            return hit
+    shadow, _spans = _build_shadow_view(text)
+    if shadow != text and shadow != folded:
+        return _find_secret_in_single_form(
+            shadow,
             allowed_norm=allowed_norm,
             allow_public_key_value=allow_public_key_value,
         )

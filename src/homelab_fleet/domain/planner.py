@@ -892,12 +892,24 @@ def _classify_risk(
     if _is_pure_controllable_toggle(before, after, operation, changes):
         return "low"
     levels = [_classify_single(node, operation, cut_vertices) for node in candidates]
-    # Changing a node's kind replaces the resource class (equivalent to delete+create) and demoting
-    # a live node removes it from live production governance; both require human approval.
+    # Changing a node's kind replaces the resource class (equivalent to delete+create), demoting a
+    # live node removes it from live governance, and removing/relaxing a workstation's manual_only
+    # T3 load-balancing policy overrides an explicit human scheduling constraint; all require approval.
     if (
         before is not None
         and after is not None
         and (before.kind != after.kind or (before.lifecycle == "live" and after.lifecycle != "live"))
+    ):
+        levels.append("high")
+    if (
+        before is not None
+        and isinstance(before.config, T3EnvironmentConfig)
+        and before.config.balance_weight == "manual_only"
+        and (
+            after is None
+            or not isinstance(after.config, T3EnvironmentConfig)
+            or after.config.balance_weight != "manual_only"
+        )
     ):
         levels.append("high")
     return max(levels, key=lambda level: _RISK_RANK[level])

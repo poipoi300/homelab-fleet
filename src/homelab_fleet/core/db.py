@@ -565,8 +565,11 @@ class Database:
         created_at: float,
         expires_at: float,
         forbid_live_or_enrolled: bool = False,
+        expected_node_kind: str | None = None,
+        expected_topology_revision: int | None = None,
+        expected_profile_version: int | None = None,
     ) -> None:
-        """Atomically verify node existence/lifecycle/enrolled status and persist a single-use enrollment token."""
+        """Atomically verify node existence/lifecycle/kind/CAS state and persist a single-use enrollment token."""
         async with self._writing:
             await self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -576,6 +579,13 @@ class Database:
                     topo_row = await topo_cursor.fetchone()
                 if topo_row is not None:
                     committed_doc = json.loads(topo_row["value"])
+                    stored_rev = int(committed_doc.get("revision", 0)) if isinstance(committed_doc, dict) else 0
+                    if expected_topology_revision is not None and stored_rev != expected_topology_revision:
+                        raise EnrollmentError(
+                            f"committed topology changed concurrently during USB bundle mint "
+                            f"(expected revision {expected_topology_revision}, found {stored_rev}); retry",
+                            status=409,
+                        )
                     committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
                     target_node = next(
                         (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
@@ -583,6 +593,14 @@ class Database:
                     )
                     if target_node is None:
                         raise EnrollmentError(f"unknown node {node_id!r}", status=404)
+                    if expected_node_kind is not None:
+                        actual_kind = (target_node.get("config") or {}).get("kind")
+                        if actual_kind != expected_node_kind:
+                            raise EnrollmentError(
+                                f"node {node_id!r} kind changed concurrently from {expected_node_kind!r} "
+                                f"to {actual_kind!r}; rebuild USB bundle",
+                                status=409,
+                            )
                     lifecycle = target_node.get("lifecycle")
                     if lifecycle == "decommissioned":
                         raise EnrollmentError(
@@ -594,6 +612,18 @@ class Database:
                             f"cannot mint USB enrollment bundle for live node {node_id!r} over MCP; "
                             "use interactive UI/CLI or target a planned node",
                             status=403,
+                        )
+                if expected_profile_version is not None:
+                    async with self._connection.execute(
+                        "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+                    ) as prof_cursor:
+                        prof_row = await prof_cursor.fetchone()
+                    stored_prof_ver = int(json.loads(prof_row["value"])) if prof_row is not None else 0
+                    if stored_prof_ver != expected_profile_version:
+                        raise EnrollmentError(
+                            f"profiles/mixins changed concurrently during USB bundle mint "
+                            f"(expected version {expected_profile_version}, found {stored_prof_ver}); retry",
+                            status=409,
                         )
                 if forbid_live_or_enrolled:
                     async with self._connection.execute(

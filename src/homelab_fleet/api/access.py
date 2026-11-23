@@ -289,6 +289,7 @@ class OriginGuard:
         if scope["type"] in ("http", "websocket"):
             headers = Headers(scope=scope)
             peer = _scope_peer_ip(scope)
+            proxied_host: str | None = None
             if _is_trusted_proxy_peer(peer, self.trusted_proxies) and "x-forwarded-host" in headers:
                 xfh_headers = headers.getlist("x-forwarded-host")
                 xfh_tokens = [part.strip() for header in xfh_headers for part in header.split(",")]
@@ -296,9 +297,8 @@ class OriginGuard:
                 first_entry = parsed_entries[0] if parsed_entries else None
                 if (
                     not parsed_entries
-                    or any(entry is None for entry in parsed_entries)
+                    or any(entry is None or entry[0] not in self.allowed_hosts for entry in parsed_entries)
                     or first_entry is None
-                    or first_entry[0] not in self.allowed_hosts
                 ):
                     if scope["type"] == "websocket":
                         await send({"type": "websocket.close", "code": 1008})
@@ -307,6 +307,7 @@ class OriginGuard:
                         scope, receive, send
                     )
                     return
+                proxied_host = first_entry[0]
             origins = headers.getlist("origin")
             if len(origins) > 1:
                 if scope["type"] == "websocket":
@@ -320,10 +321,15 @@ class OriginGuard:
                 expected_scheme, expected_port = _request_effective_scheme_and_port(
                     scope, headers, self.trusted_proxies
                 )
+                host_ok = (
+                    parsed is not None
+                    and parsed[1] in self.allowed_hosts
+                    and (proxied_host is None or parsed[1] == proxied_host)
+                )
                 if (
                     parsed is None
                     or parsed[0] != expected_scheme
-                    or parsed[1] not in self.allowed_hosts
+                    or not host_ok
                     or expected_port is None
                     or parsed[2] != expected_port
                 ):

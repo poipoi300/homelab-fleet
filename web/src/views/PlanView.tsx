@@ -47,7 +47,7 @@ export function PlanView({
   const [selectedDraftId, setSelectedDraftId] = useState<string | null>(
     lastPlan?.draft_id ?? drafts[0]?.draft_id ?? null,
   );
-  const [localReceipt, setLocalReceipt] = useState<ApprovalReceipt | null>(null);
+  const [localReceipts, setLocalReceipts] = useState<Record<string, ApprovalReceipt>>({});
   const [applyBanner, setApplyBanner] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
@@ -55,10 +55,11 @@ export function PlanView({
     ? (drafts.find((draft) => draft.draft_id === selectedDraftId) ?? null)
     : null;
   const activeDraftId = selectedDraft?.draft_id ?? null;
-  const receipt =
-    activeDraftId && receiptsByDraft !== undefined
-      ? (receiptsByDraft[activeDraftId] ?? localReceipt)
-      : localReceipt;
+  const receipt = activeDraftId
+    ? receiptsByDraft !== undefined
+      ? (receiptsByDraft[activeDraftId] ?? null)
+      : (localReceipts[activeDraftId] ?? null)
+    : null;
   const selectedIsStale = activeDraftId !== null && staleDraftIds.includes(activeDraftId);
   const lastPlanMatchesSelected =
     selectedDraft !== null &&
@@ -251,7 +252,12 @@ export function PlanView({
                       activePlan.topology_hash,
                       activePlan.plan_id,
                     )
-                      .then((minted) => setLocalReceipt(minted))
+                      .then((minted) => {
+                        if (receiptsByDraft === undefined) {
+                          const mintedDraftId = activePlan.draft_id;
+                          setLocalReceipts((prev) => ({ ...prev, [mintedDraftId]: minted }));
+                        }
+                      })
                       .catch((err: unknown) => setPlanError(String(err)));
                   }}
                   className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-1 text-xs font-medium text-[var(--fleet-warn-text)] hover:brightness-95"
@@ -265,14 +271,20 @@ export function PlanView({
                   disabled={needsApproval && !tokenMatchesPlan}
                   onClick={() => {
                     setPlanError(null);
+                    const appliedDraftId = activePlan.draft_id;
                     void onApply(
-                      activePlan.draft_id,
+                      appliedDraftId,
                       activePlan.topology_hash,
                       activePlan.plan_id,
                       tokenMatchesPlan ? receipt?.approval_token : undefined,
                     )
                       .then((result) => {
-                        setLocalReceipt(null);
+                        setLocalReceipts((prev) => {
+                          if (!(appliedDraftId in prev)) return prev;
+                          const next = { ...prev };
+                          delete next[appliedDraftId];
+                          return next;
+                        });
                         setSelectedDraftId(null);
                         setApplyBanner(
                           `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`,

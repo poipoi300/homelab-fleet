@@ -239,7 +239,13 @@ def _format_url_host(raw_host: str) -> str:
     return host
 
 
-def _walk_forge_manifests(root: Path, *, skip_dirs: frozenset[str], max_depth: int = 3) -> list[Path]:
+def _walk_forge_manifests(
+    root: Path,
+    *,
+    skip_dirs: frozenset[str],
+    max_depth: int = 3,
+    warnings: list[str] | None = None,
+) -> list[Path]:
     """Walk `root` up to `max_depth` without following directory symlinks or entering skipped directories."""
     resolved_root = root.resolve()
     found: list[Path] = []
@@ -261,6 +267,15 @@ def _walk_forge_manifests(root: Path, *, skip_dirs: frozenset[str], max_depth: i
                 found.append(manifest)
 
         if depth >= max_depth:
+            if warnings is not None:
+                for entry in sorted(os.scandir(current), key=lambda e: e.name):
+                    if entry.name in skip_dirs or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    deeper_manifest = Path(entry.path) / "forge.project.toml"
+                    if deeper_manifest.is_file() and not deeper_manifest.is_symlink():
+                        warnings.append(
+                            f"skipped manifest beyond max depth {max_depth}: {_sanitize_source_path(deeper_manifest)}"
+                        )
             continue
         for entry in sorted(os.scandir(current), key=lambda e: e.name):
             if entry.name in skip_dirs:
@@ -270,7 +285,12 @@ def _walk_forge_manifests(root: Path, *, skip_dirs: frozenset[str], max_depth: i
     return found
 
 
-def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "workstation-1") -> list[DiscoveredService]:
+def discover_forge_projects(
+    roots: Iterable[Path],
+    *,
+    host_node_id: str = "workstation-1",
+    warnings: list[str] | None = None,
+) -> list[DiscoveredService]:
     """Scan directories (up to depth 3) for `forge.project.toml` manifests and extract services."""
     discovered: list[DiscoveredService] = []
     seen_ids: set[str] = set()
@@ -280,14 +300,19 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
     for root in roots:
         if not root.is_dir():
             continue
-        for manifest_path in _walk_forge_manifests(root, skip_dirs=skip_dirs, max_depth=3):
+        for manifest_path in _walk_forge_manifests(root, skip_dirs=skip_dirs, max_depth=3, warnings=warnings):
             real_manifest = manifest_path.resolve()
             if real_manifest in seen_manifests:
                 continue
             seen_manifests.add(real_manifest)
             try:
                 data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+                if warnings is not None:
+                    warnings.append(
+                        f"skipped unreadable or invalid manifest {_sanitize_source_path(manifest_path)}: "
+                        f"{type(error).__name__}"
+                    )
                 continue
             project = data.get("project")
             if not isinstance(project, dict) or not isinstance(project.get("id"), str):

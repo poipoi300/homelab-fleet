@@ -53,6 +53,7 @@ class InventoryConfig(BaseModel):
 class InventoryState(BaseModel):
     local_observation: NodeObservation | None = None
     discovered_services: list[DiscoveredService] = Field(default_factory=list)
+    scan_warnings: list[str] = Field(default_factory=list)
     last_scanned_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
 
 
@@ -100,11 +101,22 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     async def scan(self, _request: NoInput) -> InventoryState:
         """Observe local host telemetry and scan configured directories for forge.project.toml services."""
         roots = [Path(raw).expanduser() for raw in self.config.forge_scan_roots]
+        scan_warnings: list[str] = []
         obs, found = await asyncio.gather(
             asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
-            asyncio.to_thread(discover_forge_projects, roots, host_node_id=self.config.local_host_node_id),
+            asyncio.to_thread(
+                discover_forge_projects,
+                roots,
+                host_node_id=self.config.local_host_node_id,
+                warnings=scan_warnings,
+            ),
         )
-        state = InventoryState(local_observation=obs, discovered_services=found, last_scanned_at=time.time())
+        state = InventoryState(
+            local_observation=obs,
+            discovered_services=found,
+            scan_warnings=scan_warnings,
+            last_scanned_at=time.time(),
+        )
         self.set_state(state)
         self._notify(obs)
         return state

@@ -1714,6 +1714,8 @@ export interface components {
             /** Last Scanned At */
             last_scanned_at: number | null;
             local_observation: components["schemas"]["NodeObservation"] | null;
+            /** Scan Warnings */
+            scan_warnings: string[];
         };
         /** InventoryStateSnapshot */
         InventoryStateSnapshot: {

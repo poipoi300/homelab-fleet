@@ -67,15 +67,16 @@ class FleetMcpServer:
         if name == "fleet_state":
             service_id = arguments.get("service_id")
             if not isinstance(service_id, str) or service_id not in self.runtime.services:
+                safe_sid = scrub_secrets_in_text(repr(service_id))
                 await self.runtime.record_audit(
                     actor=self.actor,
                     channel="mcp",
                     tier=self.tier,
                     action="fleet.state",
-                    summary=f"Unknown service_id {service_id!r}",
+                    summary=f"Unknown service_id {safe_sid}",
                     outcome="error:404",
                 )
-                raise ActionError(f"unknown service_id {service_id!r}", status=404)
+                raise ActionError(f"unknown service_id {safe_sid}", status=404)
             await self.runtime.sync_external_changes()
             self.runtime.states.flush()
             snap = self.runtime.states.snapshot(service_id).model_dump(mode="json")
@@ -223,7 +224,7 @@ class FleetMcpServer:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
+            "error": {"code": -32601, "message": f"Method not found: {scrub_secrets_in_text(str(method))}"},
         }
 
     async def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:

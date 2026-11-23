@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -2213,7 +2215,7 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
     assert "ENROLL_OK" not in reissued_old_leaf.stdout
 
 
-def test_round8_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: pytest.TempPathFactory) -> None:
+def test_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: pytest.TempPathFactory) -> None:
     """Verify PHC/TrueNAS/CLI/raw-key scanners, hardware allowlist, trailing-dot HTTP routes, and /proc/mounts."""
     import subprocess
     from pathlib import Path
@@ -2350,7 +2352,7 @@ def test_round8_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp
     assert awk_out.removesuffix("X") == "/mnt/ci data\ttab\\dir"
 
 
-def test_round9_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
+def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
     """Verify R9 fixes: profile/mixin text scan, yescrypt/md5/WG keys, SSH comments, draft override sync, URL/DNS."""
     from homelab_fleet.domain.provisioning import validate_hub_url
     from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, redact_sensitive
@@ -2457,7 +2459,7 @@ def test_round9_secret_coverage_profile_text_override_sync_and_url_dns() -> None
         DnsRecordEdgeData(fqdn="bad fqdn/slash")
 
 
-def test_round10_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
+def test_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
     """Verify R10 fixes: dict-key secrets, hyphen tokens, CLI/NFKC/JSON patterns, and USB config precedence."""
     import json
 
@@ -2579,7 +2581,7 @@ def test_round10_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -
     assert "\\012" in _cidata_copy_script("/target")
 
 
-def test_round11_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> None:
+def test_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> None:
     """Verify R11 fixes: Unicode/ZWSP dict keys, Tailscale/provider tokens, live-node demotion risk, 256-bit plan_id."""
     from pydantic import JsonValue
 
@@ -2661,7 +2663,7 @@ def test_round11_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest
         assert len(suffix) == 64 and all(c in "0123456789abcdef" for c in suffix)
 
 
-def test_round12_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
+def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
     """Verify R12 domain fixes: query/space short keys, PEM body scrub, confusables, profile kind, kind-swap risk."""
     from pydantic import JsonValue
 
@@ -2811,7 +2813,7 @@ def test_round12_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> No
         )
 
 
-def test_round13_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade_risk() -> None:
+def test_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade_risk() -> None:
     """Verify Round 13 domain fixes: repr-escaped/ZWSP scrubbing, U+0501 confusable, no raw echo, live blade risk."""
     from pydantic import JsonValue
 
@@ -2939,3 +2941,120 @@ def test_round13_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade
         mixins=default_mixins(),
     )
     assert planned_plan.highest_risk == "medium"
+
+
+def test_secret_ingress_egress_parity_own_tokens_and_localized_keywords() -> None:
+    """Every secret redacted by egress scrubbing must also be rejected on ingress, including fleet tokens."""
+    from homelab_fleet.domain.secrets import find_secret_violation, scrub_secrets_in_text
+
+    samples = (
+        "\\tghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+        "\\nsk-ant-api03-Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe",
+        "ghp_\\u200bA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+        "\\x09sk-ant-api03-Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe",
+        "apr_" + "A" * 32,
+        "enr_tok_" + "B" * 32,
+        "passwort=GeheimXyz123",
+        "mdp=SecretQuebec123",
+        "contrasena=ClaveSecreta123",
+        "PuTTY-User-Key-File-3: ssh-ed25519",
+        "Private-Lines: 2",
+    )
+    for sample in samples:
+        scrubbed = scrub_secrets_in_text(sample)
+        assert scrubbed != sample and "[REDACTED]" in scrubbed, f"egress missed {sample!r}"
+        assert find_secret_violation(sample) is not None, f"ingress/egress mismatch on {sample!r}"
+
+    # Enrollment tokens are permitted strictly inside allow_keys={"one_time_token"} (enrollment.json)
+    enr_tok = "enr_tok_" + "B" * 32
+    assert find_secret_violation(f'{{"one_time_token": "{enr_tok}"}}', allow_keys=frozenset({"one_time_token"})) is None
+    assert find_secret_violation(enr_tok) == "fleet-enrollment-token"
+
+
+def test_t3_manual_only_relaxation_and_deletion_classify_high_risk() -> None:
+    """Changing or removing workstation-1's manual_only T3 load-balancing policy requires human approval."""
+    from homelab_fleet.domain.topology import T3EnvironmentConfig
+
+    base = default_topology()
+    t3_node = base.node_map()["t3-desktop"]
+    assert isinstance(t3_node.config, T3EnvironmentConfig)
+    assert t3_node.config.balance_weight == "manual_only"
+
+    relaxed = t3_node.model_copy(update={"config": t3_node.config.model_copy(update={"balance_weight": "prefer"})})
+    plan = build_plan(
+        base,
+        Draft(
+            draft_id="relax-t3-desktop",
+            title="Relax T3 desktop manual_only policy",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[relaxed if n.id == "t3-desktop" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert plan.highest_risk in {"high", "control_plane_critical"}
+
+
+def test_truenas_register_blade_fails_loudly_when_admin_ssh_lookup_fails(tmp_path: Path) -> None:
+    """register-blade.sh must exit non-zero before enrollment if TrueNAS admin SSH user lookup fails."""
+    import subprocess
+
+    base = default_topology()
+    blade = base.node_map()["truenas-r1-c2"]
+    resolved = resolve_profile(
+        "blade-truenas-scale",
+        default_profiles(),
+        default_mixins(),
+        params=blade.params,
+        defaults=node_kind_defaults("truenas_blade"),
+        expected_kind="truenas_blade",
+    )
+    bundle = build_usb_bundle(
+        blade,
+        resolved,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-ssh-fail-check",
+            node_id=blade.id,
+            hub_url="http://127.0.0.1:18789",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="enr_tok_" + "C" * 32,
+        ),
+    )
+    reg_script = bundle.files["bootstrap/register-blade.sh"]
+    assert "|| true" not in reg_script
+
+    # Live execution with stub midclt where user.query returns [] -> must exit 1 and NOT call curl
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "bootstrap").mkdir(parents=True)
+    for rel, content in bundle.files.items():
+        (bundle_dir / rel).write_text(content, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    midclt_stub = bin_dir / "midclt"
+    midclt_stub.write_text(
+        '#!/usr/bin/env bash\nif [[ "$2" == "user.query" ]]; then echo "[]"; exit 0; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    midclt_stub.chmod(0o755)
+    curl_marker = tmp_path / "curl-called"
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(f'#!/usr/bin/env bash\ntouch "{curl_marker}"\nexit 0\n', encoding="utf-8")
+    curl_stub.chmod(0o755)
+    res = subprocess.run(
+        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "Failed to resolve TrueNAS admin user" in res.stderr
+    assert not curl_marker.exists()

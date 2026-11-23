@@ -533,8 +533,8 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         self._publish()
         return request.mixin
 
-    async def _resolve_for_node(self, node_id: str) -> tuple[ResolvedProfile, FleetNode]:
-        stored, raw_drafts, raw_profiles, raw_mixins, _ver = await self.runtime.db.read_planning_snapshot()
+    async def _resolve_for_node(self, node_id: str) -> tuple[ResolvedProfile, FleetNode, int, int]:
+        stored, raw_drafts, raw_profiles, raw_mixins, snap_ver = await self.runtime.db.read_planning_snapshot()
         committed = TopologyGraph.model_validate(stored) if stored is not None else self._topology.committed
         drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
         self._topology.apply_snapshot(committed, drafts)
@@ -559,12 +559,12 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             )
         except (ProfileError, ValueError) as error:
             raise ActionError(str(error), status=400) from error
-        return resolved, node
+        return resolved, node, committed.revision, snap_ver
 
     @action(title="Preview USB provisioning bundle", query=True, min_tier="plan_only")
     async def preview_usb_bundle(self, request: BuildUsbBundleInput) -> ProvisioningBundle:
         """Render a dry-run USB provisioning bundle with a synthetic preview ticket (mints no token)."""
-        resolved, node = await self._resolve_for_node(request.node_id)
+        resolved, node, _snap_rev, _snap_ver = await self._resolve_for_node(request.node_id)
         try:
             ticket = EnrollmentTicket(
                 token_id="preview-only-token",
@@ -590,7 +590,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 "certificate, SPKI, or CA SHA-256 fingerprint before minting a USB enrollment bundle",
                 status=422,
             )
-        resolved, node = await self._resolve_for_node(request.node_id)
+        resolved, node, snap_rev, snap_ver = await self._resolve_for_node(request.node_id)
         if node.lifecycle == "decommissioned":
             raise ActionError(
                 f"cannot mint USB enrollment bundle for decommissioned node {node.id!r}",
@@ -612,7 +612,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 )
         now = time.time()
         token_id = f"enr-{secrets.token_hex(8)}"
-        raw_token = secrets.token_urlsafe(32)
+        raw_token = f"enr_tok_{secrets.token_urlsafe(32)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         expires_at = now + self.config.enrollment_ttl_s
         try:
@@ -635,6 +635,9 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 created_at=now,
                 expires_at=expires_at,
                 forbid_live_or_enrolled=ctx is not None and ctx.channel == "mcp",
+                expected_node_kind=node.kind,
+                expected_topology_revision=snap_rev,
+                expected_profile_version=snap_ver,
             )
         except EnrollmentError as error:
             raise ActionError(error.message, status=error.status) from error
@@ -648,7 +651,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             await self.runtime.db.verify_enrollment_token(token_hash=token_hash, node_id=request.node_id, now=now)
         except EnrollmentError as error:
             raise ActionError(error.message, status=error.status) from error
-        resolved, node = await self._resolve_for_node(request.node_id)
+        resolved, node, _snap_rev, _snap_ver = await self._resolve_for_node(request.node_id)
         if node.lifecycle == "decommissioned":
             raise ActionError(
                 f"cannot redeem enrollment token for decommissioned node {node.id!r}",

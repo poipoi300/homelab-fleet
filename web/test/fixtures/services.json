@@ -21887,6 +21887,13 @@
                 }
               ],
               "default": null
+            },
+            "scan_warnings": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Scan Warnings",
+              "type": "array"
             }
           },
           "title": "InventoryState",
@@ -22108,6 +22115,13 @@
             }
           ],
           "default": null
+        },
+        "scan_warnings": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Scan Warnings",
+          "type": "array"
         }
       },
       "title": "InventoryState",

@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import type { FleetRackSnapshot } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
@@ -65,10 +66,12 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                 </h3>
                 <ul
                   aria-label={`Blade chassis ${entry.rack.chassis_id ?? entry.rack.id}`}
-                  className="grid gap-3"
-                  style={{
-                    gridTemplateColumns: `repeat(${entry.rack.blade_cols}, minmax(0, 1fr))`,
-                  }}
+                  className="grid grid-cols-1 gap-3 sm:grid-cols-[repeat(var(--blade-cols),minmax(0,1fr))]"
+                  style={
+                    {
+                      "--blade-cols": String(entry.rack.blade_cols),
+                    } as CSSProperties
+                  }
                 >
                   {entry.blade_cells.map((cell) => (
                     <li
@@ -76,12 +79,12 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                       aria-label={`Row ${cell.row} Column ${cell.col} ${cell.expected_hostname} ${cell.lifecycle}`}
                       className={
                         cell.lifecycle === "live"
-                          ? "rounded-lg border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] p-3"
-                          : "rounded-lg border border-dashed border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3"
+                          ? "min-w-0 rounded-lg border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] p-3"
+                          : "min-w-0 rounded-lg border border-dashed border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3"
                       }
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <code className="figures font-mono text-xs font-semibold text-[var(--fleet-text)]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <code className="figures min-w-0 break-all font-mono text-xs font-semibold text-[var(--fleet-text)]">
                           {cell.expected_hostname}
                         </code>
                         <StatusBadge

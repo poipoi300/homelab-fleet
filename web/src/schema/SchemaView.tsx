@@ -1,6 +1,6 @@
 import { AlertTriangle, CheckCircle2, Circle, Info, XCircle } from "lucide-react";
 import { safeHttpUrl } from "@/api/client";
-import { fieldsOf, type JsonSchema, labelOf, type Tone, toneFor } from "./schema";
+import { fieldsOf, isVisible, type JsonSchema, labelOf, type Tone, toneFor } from "./schema";
 
 const TONE_STYLES: Record<Tone, string> = {
   good: "border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] text-[var(--fleet-good-text)]",
@@ -40,7 +40,7 @@ export function SchemaView({
   value: Record<string, unknown>;
 }) {
   const entries = fieldsOf(schema, schema).filter(
-    (field) => !field.ui.hidden && field.schema.const === undefined,
+    (field) => !field.ui.hidden && field.schema.const === undefined && isVisible(field, value),
   );
   return (
     <dl className="grid grid-cols-[minmax(7rem,auto)_1fr] gap-x-4 gap-y-2 text-xs">

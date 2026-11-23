@@ -2344,11 +2344,19 @@
                 "type": "null"
               }
             ]
+          },
+          "scan_warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scan Warnings",
+            "type": "array"
           }
         },
         "required": [
           "local_observation",
           "discovered_services",
+          "scan_warnings",
           "last_scanned_at"
         ],
         "title": "InventoryState",

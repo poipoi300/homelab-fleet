@@ -830,12 +830,14 @@ def build_usb_bundle(
             'if [[ -n "$SSH_KEYS" ]]; then\n'
             '  ADMIN_UID=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\' '
             "| python3 -c 'import json,sys; rows=json.load(sys.stdin); "
-            'print(rows[0]["id"] if rows else "")\' || true)\n'
-            '  if [[ -n "$ADMIN_UID" ]]; then\n'
-            "    SSH_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({\"sshpubkey\": sys.argv[1]}))' "
-            '"$SSH_KEYS")\n'
-            '    midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'
+            'print(rows[0]["id"] if rows else "")\')\n'
+            '  if [[ -z "$ADMIN_UID" ]]; then\n'
+            '    echo "Failed to resolve TrueNAS admin user for SSH key installation" >&2\n'
+            "    exit 1\n"
             "  fi\n"
+            "  SSH_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({\"sshpubkey\": sys.argv[1]}))' "
+            '"$SSH_KEYS")\n'
+            '  midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'
             "fi\n"
             f"{tls_pin_check}"
             "ENROLL_PAYLOAD=$(python3 -c "

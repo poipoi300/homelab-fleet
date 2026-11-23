@@ -1592,7 +1592,7 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
     assert "error (500): database schema user_version 99" in capsys.readouterr().err
 
 
-def test_round8_atomic_planning_snapshot_and_profile_cas_races(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_atomic_planning_snapshot_and_profile_cas_races(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Deterministic two-runtime race tests for atomic planning snapshots (B2) and profile/mixin CAS (B3)."""
 
     async def verify_races() -> None:
@@ -1770,7 +1770,7 @@ def test_round8_atomic_planning_snapshot_and_profile_cas_races(tmp_path: Path, m
     asyncio.run(verify_races())
 
 
-def test_round8_security_mcp_dashboard_and_plan_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_security_mcp_dashboard_and_plan_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Origin hardening, issued_by redaction, draft source derivation, MCP JSON-RPC 2.0, and Authelia URL."""
     from homelab_fleet.api.access import origin_scheme_host_port
     from homelab_fleet.domain.topology import HttpUpstreamEdgeData, PiholeDnsConfig
@@ -1903,7 +1903,7 @@ def test_round8_security_mcp_dashboard_and_plan_invalidation(tmp_path: Path, mon
     asyncio.run(verify_runtime_hardening())
 
 
-def test_round9_approval_profile_binding_enroll_allowlist_inventory_and_authelia(
+def test_approval_profile_binding_enroll_allowlist_inventory_and_authelia(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2137,7 +2137,7 @@ def test_round9_approval_profile_binding_enroll_allowlist_inventory_and_authelia
     asyncio.run(verify_r9())
 
 
-def test_round10_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
+def test_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2311,7 +2311,7 @@ def test_round10_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
     asyncio.run(verify_r10())
 
 
-def test_round11_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_path: Path) -> None:
+def test_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_path: Path) -> None:
     """Verify all R11 blocking defects and non-blocking fixes end-to-end."""
     import hashlib
     import sqlite3
@@ -2729,7 +2729,7 @@ def test_round11_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_
     asyncio.run(verify_unrevoked_decom_guard())
 
 
-def test_round12_keyless_enroll_422_redaction_xfh_reset_race_and_nonblocking(tmp_path: Path) -> None:
+def test_keyless_enroll_422_redaction_xfh_reset_race_and_nonblocking(tmp_path: Path) -> None:
     """Verify all R12 blocking and non-blocking security, concurrency, and API fixes end-to-end."""
     import base64
     import time
@@ -3058,7 +3058,7 @@ def test_round12_keyless_enroll_422_redaction_xfh_reset_race_and_nonblocking(tmp
     asyncio.run(verify_async_r12())
 
 
-def test_round13_secret_echo_blade_bmc_delete_enrollment_cli_discovery_and_origin(
+def test_secret_echo_blade_bmc_delete_enrollment_cli_discovery_and_origin(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Regression suite for all Round 13 blocking and high-impact non-blocking fixes."""
@@ -3369,3 +3369,318 @@ def test_round13_secret_echo_blade_bmc_delete_enrollment_cli_discovery_and_origi
     assert cli_main(["--data-dir", str(neg_ver_dir), "serve"]) == 1
     out = capsys.readouterr()
     assert "error (500):" in out.err
+
+
+async def test_enroll_mint_cas_rejects_concurrent_kind_change_and_profile_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Minting a USB bundle fails with 409 and stores zero tokens if a concurrent commit alters kind or profile."""
+    from typing import Any
+
+    from homelab_fleet.domain.profiles import NodeProfile
+    from homelab_fleet.services.profiles import ProfilesConfig, UpsertProfileInput
+
+    paths = DataPaths(tmp_path / "mint-cas")
+    rt_mint = build_runtime(paths)
+    rt_commit = build_runtime(paths)
+    await rt_mint.start()
+    await rt_commit.start()
+    try:
+        profs_mint = rt_mint.services["profiles"]
+        topo_commit = rt_commit.services["topology"]
+        profs_commit = rt_commit.services["profiles"]
+        assert isinstance(profs_mint, ProfilesService)
+        assert isinstance(topo_commit, TopologyService)
+        assert isinstance(profs_commit, ProfilesService)
+
+        await profs_mint.update_config(
+            ProfilesConfig(hub_url="https://fleet.home.arpa", hub_cert_sha256=DUMMY_SHA, enrollment_ttl_s=3600)
+        )
+        await rt_commit.sync_external_changes()
+
+        # 1. Race: while rt_mint compiles a truenas_blade bundle, rt_commit swaps truenas-r2-c1 to linux_host!
+        orig_insert = rt_mint.db.insert_enrollment_token_atomic
+        raced = False
+
+        async def _interleave_kind_swap(**kwargs: Any) -> None:
+            nonlocal raced
+            if not raced:
+                raced = True
+                await topo_commit.create_draft(CreateDraftInput(draft_id="race-swap", title="Race kind swap"))
+                await topo_commit.delete_node(DeleteNodeInput(draft_id="race-swap", node_id="truenas-r2-c1-ipmi"))
+                swapped = FleetNode(
+                    id="truenas-r2-c1",
+                    label="Swapped During Mint",
+                    lifecycle="planned",
+                    profile_id="ubuntu-server-base",
+                    config=LinuxHostConfig(
+                        hostname="truenas-r2-c1",
+                        os_family="ubuntu",
+                        management_ip="192.168.2.8",
+                        ssh_user="operator",
+                    ),
+                )
+                await topo_commit.upsert_node(UpsertNodeInput(draft_id="race-swap", node=swapped))
+                sim = await rt_commit.invoke("planner", "simulate", {"draft_id": "race-swap"})
+                h = sim.model_dump()["topology_hash"]
+                apr = await rt_commit.invoke(
+                    "planner",
+                    "mint-approval",
+                    {"draft_id": "race-swap", "expected_topology_hash": h},
+                    actor="operator",
+                    channel="cli",
+                    tier="full_operator",
+                )
+                await rt_commit.invoke(
+                    "planner",
+                    "apply",
+                    {
+                        "draft_id": "race-swap",
+                        "expected_topology_hash": h,
+                        "approval_token": apr.model_dump()["approval_token"],
+                    },
+                    actor="operator",
+                    channel="cli",
+                    tier="full_operator",
+                )
+            await orig_insert(**kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(rt_mint.db, "insert_enrollment_token_atomic", _interleave_kind_swap)
+            with pytest.raises(ActionError) as race_err:
+                await profs_mint.build_usb_bundle(
+                    BuildUsbBundleInput(
+                        node_id="truenas-r2-c1",
+                        bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+                    )
+                )
+            assert race_err.value.status == 409
+
+        rows = await rt_mint.db.fetch_all(
+            "SELECT token_id FROM enrollment_tokens WHERE node_id = 'truenas-r2-c1' AND revoked_at IS NULL"
+        )
+        assert rows == []
+
+        # 2. Direct node_kind mismatch & profile_version mismatch checks inside insert_enrollment_token_atomic
+        with pytest.raises(EnrollmentError) as kind_err:
+            await rt_mint.db.insert_enrollment_token_atomic(
+                token_id="enr-stale-kind",
+                node_id="truenas-r2-c1",
+                token_hash="d" * 64,
+                created_at=1.0,
+                expires_at=9999999999.0,
+                expected_node_kind="truenas_blade",
+            )
+        assert kind_err.value.status == 409
+
+        # Bump profiles_meta.version and verify stale expected_profile_version fails 409
+        await profs_commit.upsert_profile(
+            UpsertProfileInput(
+                profile=NodeProfile(
+                    id="custom-worker-cas",
+                    title="Custom Worker CAS",
+                    node_kind="linux_host",
+                    extends="ubuntu-server-base",
+                    values={"packages": ["htop"]},
+                )
+            )
+        )
+        with pytest.raises(EnrollmentError) as prof_ver_err:
+            await rt_mint.db.insert_enrollment_token_atomic(
+                token_id="enr-stale-profver",
+                node_id="truenas-r2-c1",
+                token_hash="e" * 64,
+                created_at=1.0,
+                expires_at=9999999999.0,
+                expected_profile_version=0,
+            )
+        assert prof_ver_err.value.status == 409
+
+        # 3. Clean mint uses unambiguous `enr_tok_` prefix
+        ok_bundle = await profs_mint.build_usb_bundle(
+            BuildUsbBundleInput(
+                node_id="truenas-r2-c1",
+                bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+            )
+        )
+        minted_tok = json.loads(ok_bundle.files["enrollment.json"])["one_time_token"]
+        assert minted_tok.startswith("enr_tok_")
+    finally:
+        await rt_commit.stop()
+        await rt_mint.stop()
+
+
+def test_secret_ingress_rejects_escaped_tags_and_mcp_scrubs_errors(tmp_path: Path) -> None:
+    """Escaped credentials and fleet tokens are rejected on ingress, scrubbed in audit actors and MCP errors."""
+    app = build_app(
+        paths=DataPaths(tmp_path / "sec-ingress"),
+        static_dir=Path("/nonexistent"),
+        allowed_hosts=("127.0.0.1", "fleet.home.arpa"),
+        trusted_proxies=("127.0.0.1",),
+        allow_local_operator=False,
+    )
+    ghp_escaped = "\\tghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    apr_tok = "apr_" + "Z" * 32
+    enr_tok = "enr_tok_" + "Y" * 32
+    headers = {"Remote-User": "passwort=GeheimXyz123", "Remote-Groups": "admins"}
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        r_draft = client.post(
+            "/api/services/topology/actions/create-draft",
+            json={"draft_id": "esc-sec-check", "title": "Escaped secret check"},
+            headers=headers,
+        )
+        assert r_draft.status_code == 200
+        node_doc = next(n for n in r_draft.json()["graph"]["nodes"] if n["id"] == "sillytavern-app")
+
+        for bad_tag in (ghp_escaped, apr_tok, enr_tok):
+            mutated = {**node_doc, "tags": [bad_tag]}
+            resp = client.post(
+                "/api/services/topology/actions/upsert-node",
+                json={"draft_id": "esc-sec-check", "node": mutated},
+                headers=headers,
+            )
+            assert resp.status_code == 422
+            assert "A1b2C3d4E5f6" not in resp.text
+            assert apr_tok not in resp.text
+            assert enr_tok not in resp.text
+
+        # Audit log MUST NOT store raw `passwort=GeheimXyz123` Remote-User actor
+        audit_resp = client.get("/api/services/audit/state", headers=headers)
+        assert audit_resp.status_code == 200
+        assert "GeheimXyz123" not in audit_resp.text
+
+    # MCP unknown method & unknown service_id MUST scrub secret-shaped inputs
+    async def verify_mcp_scrub() -> None:
+        rt = build_runtime(DataPaths(tmp_path / "mcp-scrub"))
+        await rt.start()
+        try:
+            mcp = FleetMcpServer(rt, tier="full_operator", actor="agent-sec")
+            bad_method = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            rpc_err = await mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": bad_method})
+            assert rpc_err is not None
+            assert "A1b2C3d4E5f6" not in rpc_err["error"]["message"]
+            assert "[REDACTED]" in rpc_err["error"]["message"]
+
+            svc_err = await mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fleet_state", "arguments": {"service_id": bad_method}},
+                }
+            )
+            assert svc_err is not None
+            assert "A1b2C3d4E5f6" not in svc_err["result"]["content"][0]["text"]
+        finally:
+            await rt.stop()
+
+    asyncio.run(verify_mcp_scrub())
+
+
+def test_origin_guard_rejects_multi_xfh_and_cross_host_proxied_origin(tmp_path: Path) -> None:
+    """Every X-Forwarded-Host token must be allowed, and proxied Origin must match the effective proxied host."""
+    app = build_app(
+        paths=DataPaths(tmp_path / "xfh-strict"),
+        static_dir=Path("/nonexistent"),
+        allowed_hosts=("127.0.0.1", "fleet.home.arpa"),
+        trusted_proxies=("127.0.0.1",),
+        allow_local_operator=False,
+    )
+    auth = {"Remote-User": "operator", "Remote-Groups": "admins"}
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        # Unauthorized second token in comma-separated X-Forwarded-Host -> 403
+        r_multi = client.get(
+            "/api/services",
+            headers={**auth, "X-Forwarded-Proto": "https", "X-Forwarded-Host": "fleet.home.arpa, evil.example"},
+        )
+        assert r_multi.status_code == 403
+
+        # Cross-allowed-host Origin mismatch against proxied X-Forwarded-Host -> 403
+        r_cross = client.get(
+            "/api/services",
+            headers={
+                **auth,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "fleet.home.arpa",
+                "Origin": "https://127.0.0.1",
+            },
+        )
+        assert r_cross.status_code == 403
+
+        # Matching proxied Origin succeeds -> 200
+        r_ok = client.get(
+            "/api/services",
+            headers={
+                **auth,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "fleet.home.arpa",
+                "Origin": "https://fleet.home.arpa",
+            },
+        )
+        assert r_ok.status_code == 200
+
+
+async def test_inventory_scan_surfaces_warnings_for_invalid_toml_and_deep_manifests(tmp_path: Path) -> None:
+    """Inventory scan reports warnings for malformed forge.project.toml files and manifests deeper than depth 3."""
+    rt = build_runtime(DataPaths(tmp_path / "inv-warn"))
+    await rt.start()
+    try:
+        inv = rt.services["inventory"]
+        assert isinstance(inv, InventoryService)
+        scan_root = tmp_path / "projects"
+        (scan_root / "good").mkdir(parents=True)
+        (scan_root / "broken").mkdir(parents=True)
+        (scan_root / "a" / "b" / "c" / "d").mkdir(parents=True)
+        (scan_root / "good" / "forge.project.toml").write_text(
+            'schema = 1\n[project]\nid = "goodapp"\nname = "Good"\nsummary = "S"\nkind = "app"\n'
+            'languages = ["python"]\n[v1]\nsource = "github-milestone"\ngithub_milestone = "V1"\n'
+            '[[services]]\nid = "web"\nlabel = "Web"\nargv = ["python"]\n'
+            'port = { policy = "pinned", port = 9922 }\nready = { kind = "http", path = "/health" }\n',
+            encoding="utf-8",
+        )
+        (scan_root / "broken" / "forge.project.toml").write_text("[[not valid toml", encoding="utf-8")
+        (scan_root / "a" / "b" / "c" / "d" / "forge.project.toml").write_text(
+            'schema = 1\n[project]\nid = "deep4"\nname = "Deep"\n',
+            encoding="utf-8",
+        )
+        await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(scan_root)]))
+        scanned = await inv.scan(NoInput())
+        assert [s.suggested_id for s in scanned.discovered_services] == ["goodapp-web"]
+        assert any("TOMLDecodeError" in w for w in scanned.scan_warnings)
+        assert any("max depth 3" in w for w in scanned.scan_warnings)
+    finally:
+        await rt.stop()
+
+
+async def test_mcp_cannot_override_t3_manual_only_without_approval(tmp_path: Path) -> None:
+    """MCP full_operator cannot flip workstation-1's manual_only T3 environment without human approval."""
+    from homelab_fleet.domain.topology import T3EnvironmentConfig
+
+    rt = build_runtime(DataPaths(tmp_path / "t3-manual-guard"))
+    await rt.start()
+    try:
+        topo = rt.services["topology"]
+        assert isinstance(topo, TopologyService)
+        mcp = FleetMcpServer(rt, tier="full_operator", actor="agent-t3")
+        t3_node = topo.committed.node_map()["t3-desktop"]
+        assert isinstance(t3_node.config, T3EnvironmentConfig)
+        await mcp.call_tool("topology__create_draft", {"draft_id": "flip-t3", "title": "Flip T3 weight"})
+        await mcp.call_tool(
+            "topology__upsert_node",
+            {
+                "draft_id": "flip-t3",
+                "node": t3_node.model_copy(
+                    update={"config": t3_node.config.model_copy(update={"balance_weight": "prefer"})}
+                ).model_dump(mode="json"),
+            },
+        )
+        sim = await mcp.call_tool("planner__simulate", {"draft_id": "flip-t3"})
+        assert sim["highest_risk"] == "high"
+        with pytest.raises(ActionError) as err:
+            await mcp.call_tool(
+                "planner__apply",
+                {"draft_id": "flip-t3", "expected_topology_hash": sim["topology_hash"]},
+            )
+        assert err.value.status == 403
+    finally:
+        await rt.stop()

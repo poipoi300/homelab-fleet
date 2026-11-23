@@ -109,6 +109,7 @@ export function App({
   const [optimisticDrafts, setOptimisticDrafts] = useState<Record<string, OptimisticDraftEntry>>(
     {},
   );
+  const draftMutationSeqRef = useRef<Record<string, number>>({});
   const [cachedPlans, setCachedPlans] = useState<Record<string, CachedDraftPlan>>({});
   const [approvalReceipts, setApprovalReceipts] = useState<Record<string, ApprovalReceipt>>({});
   const [descriptors, setDescriptors] = useState<ServiceDescriptor[]>(initialDescriptors);
@@ -317,45 +318,32 @@ export function App({
 
   useEffect(() => {
     if (disableLiveFetch) return;
-    const unconfirmed = Object.values(optimisticDrafts).filter((entry) => !entry.seenOnServer);
-    if (unconfirmed.length === 0) return;
+    if (Object.keys(optimisticDrafts).length === 0) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       const fetchStartedAt = Date.now();
       void fetchServiceState("topology")
         .then((snap) => {
           if (cancelled) return;
+          if (
+            typeof snap?.rev !== "number" ||
+            !snap.state ||
+            !Array.isArray((snap.state as Partial<TopologyState>).drafts)
+          ) {
+            return;
+          }
           const prevTopoRev = statesRef.current.topology?.rev ?? -1;
-          if (snap.rev > prevTopoRev) {
+          if (snap.rev >= prevTopoRev) {
             const nextStates = { ...statesRef.current, topology: snap };
             statesRef.current = nextStates;
             setStates(nextStates);
           }
-          const serverDrafts = (snap.state as Partial<TopologyState> | undefined)?.drafts ?? [];
-          const serverById = new Map(serverDrafts.map((draft) => [draft.draft_id, draft]));
           setOptimisticDrafts((prev) => {
             let mutated = false;
             const next: Record<string, OptimisticDraftEntry> = {};
             for (const [id, entry] of Object.entries(prev)) {
-              const serverDraft = serverById.get(id);
-              if (!serverDraft) {
-                if (!entry.seenOnServer && entry.stagedAt <= fetchStartedAt) {
-                  mutated = true;
-                  continue;
-                }
-                next[id] = entry;
-                continue;
-              }
-              if (
-                serverDraft.topology_hash &&
-                serverDraft.topology_hash === entry.draft.topology_hash
-              ) {
+              if (entry.stagedAt <= fetchStartedAt) {
                 mutated = true;
-                continue;
-              }
-              if (!entry.seenOnServer) {
-                mutated = true;
-                next[id] = { ...entry, seenOnServer: true };
                 continue;
               }
               next[id] = entry;
@@ -373,11 +361,23 @@ export function App({
     };
   }, [disableLiveFetch, optimisticDrafts]);
 
-  const stageOptimisticDraft = (updatedDraft: Draft) => {
+  const nextDraftMutationSeq = (draftId: string): number => {
+    const next = (draftMutationSeqRef.current[draftId] ?? 0) + 1;
+    draftMutationSeqRef.current[draftId] = next;
+    return next;
+  };
+
+  const stageOptimisticDraft = (updatedDraft: Draft, mutationSeq: number) => {
     if (!updatedDraft?.draft_id || !updatedDraft.graph) return;
+    // Ignore stale out-of-order HTTP responses when a newer mutation has already been dispatched for this draft.
+    if ((draftMutationSeqRef.current[updatedDraft.draft_id] ?? 0) !== mutationSeq) return;
     const topo = statesRef.current.topology?.state as Partial<TopologyState> | undefined;
     const existing = (topo?.drafts ?? []).find((d) => d.draft_id === updatedDraft.draft_id);
     const serverHash = existing?.topology_hash ?? null;
+    if (serverHash && updatedDraft.topology_hash && serverHash === updatedDraft.topology_hash) {
+      clearOptimisticDraft(updatedDraft.draft_id);
+      return;
+    }
     const alreadyOnServer = Boolean(existing);
     setOptimisticDrafts((prev) => {
       const prior = prev[updatedDraft.draft_id];
@@ -618,34 +618,37 @@ export function App({
               drivers={driversState.drivers ?? []}
               onSaveNodeToDraft={async (draftId, node: FleetNode) => {
                 setError(null);
+                const seq = nextDraftMutationSeq(draftId);
                 const updated = await callServiceAction<Draft>("topology", "upsert-node", {
                   draft_id: draftId,
                   node,
                 });
                 if (updated && typeof updated.draft_id === "string" && updated.graph) {
-                  stageOptimisticDraft(updated);
+                  stageOptimisticDraft(updated, seq);
                 }
                 invalidateDraftPlan(draftId);
               }}
               onSaveEdgeToDraft={async (draftId, edge: TopologyEdge) => {
                 setError(null);
+                const seq = nextDraftMutationSeq(draftId);
                 const updated = await callServiceAction<Draft>("topology", "upsert-edge", {
                   draft_id: draftId,
                   edge,
                 });
                 if (updated && typeof updated.draft_id === "string" && updated.graph) {
-                  stageOptimisticDraft(updated);
+                  stageOptimisticDraft(updated, seq);
                 }
                 invalidateDraftPlan(draftId);
               }}
               onDeleteEdgeFromDraft={async (draftId, edgeId: string) => {
                 setError(null);
+                const seq = nextDraftMutationSeq(draftId);
                 const updated = await callServiceAction<Draft>("topology", "delete-edge", {
                   draft_id: draftId,
                   edge_id: edgeId,
                 });
                 if (updated && typeof updated.draft_id === "string" && updated.graph) {
-                  stageOptimisticDraft(updated);
+                  stageOptimisticDraft(updated, seq);
                 }
                 invalidateDraftPlan(draftId);
               }}
@@ -661,13 +664,14 @@ export function App({
               receiptsByDraft={approvalReceipts}
               onCreateDraft={async (draftId, title) => {
                 setError(null);
+                const seq = nextDraftMutationSeq(draftId);
                 const created = await callServiceAction<Draft>("topology", "create-draft", {
                   draft_id: draftId,
                   title,
                   source: "ui",
                 });
                 if (created && typeof created.draft_id === "string" && created.graph) {
-                  stageOptimisticDraft(created);
+                  stageOptimisticDraft(created, seq);
                 }
               }}
               onSimulate={async (draftId) => {
@@ -704,6 +708,7 @@ export function App({
               }}
               onApply={async (draftId, expectedTopologyHash, expectedPlanId, approvalToken) => {
                 setError(null);
+                nextDraftMutationSeq(draftId);
                 const result = await callServiceAction<ApplyResult>("planner", "apply", {
                   draft_id: draftId,
                   expected_topology_hash: expectedTopologyHash,
