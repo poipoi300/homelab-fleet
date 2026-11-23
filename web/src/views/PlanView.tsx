@@ -14,6 +14,7 @@ export function PlanView({
   drafts,
   lastPlan,
   plansByDraft = {},
+  staleDraftIds = [],
   onCreateDraft,
   onSimulate,
   onMintApproval,
@@ -22,10 +23,20 @@ export function PlanView({
   drafts: Draft[];
   lastPlan: ExecutionPlan | null;
   plansByDraft?: Record<string, ExecutionPlan>;
+  staleDraftIds?: string[];
   onCreateDraft?: (draftId: string, title: string) => Promise<void>;
   onSimulate: (draftId: string) => Promise<ExecutionPlan | null>;
-  onMintApproval?: (draftId: string) => Promise<ApprovalReceipt>;
-  onApply?: (draftId: string, approvalToken?: string) => Promise<ApplyResult>;
+  onMintApproval?: (
+    draftId: string,
+    expectedTopologyHash: string,
+    expectedPlanId: string,
+  ) => Promise<ApprovalReceipt>;
+  onApply?: (
+    draftId: string,
+    expectedTopologyHash: string,
+    expectedPlanId: string,
+    approvalToken?: string,
+  ) => Promise<ApplyResult>;
 }) {
   const [newDraftId, setNewDraftId] = useState("");
   const [newTitle, setNewTitle] = useState("");
@@ -36,9 +47,10 @@ export function PlanView({
   const [applyBanner, setApplyBanner] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
+  const selectedIsStale = selectedDraftId !== null && staleDraftIds.includes(selectedDraftId);
   const activePlan = selectedDraftId
     ? (plansByDraft[selectedDraftId] ??
-      (lastPlan && lastPlan.draft_id === selectedDraftId ? lastPlan : null))
+      (!selectedIsStale && lastPlan && lastPlan.draft_id === selectedDraftId ? lastPlan : null))
     : null;
 
   const needsApproval =
@@ -49,6 +61,7 @@ export function PlanView({
     activePlan !== null &&
     receipt.plan_id === activePlan.plan_id &&
     receipt.topology_hash === activePlan.topology_hash;
+  const tokenMismatchesPlan = receipt !== null && activePlan !== null && !tokenMatchesPlan;
 
   return (
     <section className="mx-auto flex w-full max-w-5xl flex-col gap-6">
@@ -176,14 +189,24 @@ export function PlanView({
         )}
       </div>
 
+      {selectedIsStale && !activePlan ? (
+        <div
+          role="alert"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200"
+        >
+          Draft <code className="font-mono">{selectedDraftId}</code> changed after the last plan
+          run. Re-run <strong>Run fleet plan</strong> to inspect the updated diff before applying.
+        </div>
+      ) : null}
+
       {activePlan ? (
-        <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/50">
+        <div className="flex flex-col gap-4 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="font-mono text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              <h2 className="font-mono text-sm font-semibold text-[var(--fleet-text)]">
                 {activePlan.plan_id}
               </h2>
-              <p className="text-xs text-slate-600 dark:text-zinc-400">
+              <p className="text-xs text-[var(--fleet-muted)]">
                 Cut vertices: {activePlan.cut_vertices.join(", ") || "none"}
               </p>
             </div>
@@ -201,7 +224,11 @@ export function PlanView({
                   type="button"
                   onClick={() => {
                     setPlanError(null);
-                    void onMintApproval(activePlan.draft_id)
+                    void onMintApproval(
+                      activePlan.draft_id,
+                      activePlan.topology_hash,
+                      activePlan.plan_id,
+                    )
                       .then((minted) => setReceipt(minted))
                       .catch((err: unknown) => setPlanError(String(err)));
                   }}
@@ -218,6 +245,8 @@ export function PlanView({
                     setPlanError(null);
                     void onApply(
                       activePlan.draft_id,
+                      activePlan.topology_hash,
+                      activePlan.plan_id,
                       tokenMatchesPlan ? receipt?.approval_token : undefined,
                     )
                       .then((result) => {
@@ -241,6 +270,18 @@ export function PlanView({
               Human approval minted by <code className="font-mono">{receipt.issued_by}</code> for
               topology hash <code className="font-mono">{receipt.topology_hash}</code>. Ready to
               apply.
+            </div>
+          ) : null}
+
+          {tokenMismatchesPlan && receipt ? (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+              Minted approval token (<code className="font-mono">{receipt.plan_id}</code>) does not
+              match the currently reviewed plan (
+              <code className="font-mono">{activePlan.plan_id}</code>). Mint a fresh approval token
+              for this plan before applying.
             </div>
           ) : null}
 

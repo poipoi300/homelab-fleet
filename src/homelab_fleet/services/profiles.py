@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from homelab_fleet.core.db import EnrollmentError
 from homelab_fleet.core.service import ActionError, Done, Service, action
+from homelab_fleet.domain.planner import build_plan
 from homelab_fleet.domain.profiles import (
     HardwareMixin,
     NodeProfile,
@@ -28,7 +29,7 @@ from homelab_fleet.domain.provisioning import (
     validate_hub_url,
 )
 from homelab_fleet.domain.seed import default_mixins, default_profiles
-from homelab_fleet.domain.topology import node_kind_defaults, validate_slug
+from homelab_fleet.domain.topology import Draft, node_kind_defaults, validate_slug
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.services.topology import TopologyService
 
@@ -224,9 +225,36 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         except (ProfileError, ValueError) as error:
             raise ActionError(str(error), status=400) from error
 
+    async def _preflight_committed_nodes(
+        self,
+        candidate_profiles: dict[str, NodeProfile],
+        candidate_mixins: dict[str, HardwareMixin],
+    ) -> None:
+        """Ensure shared profile/mixin edits cannot break committed nodes or violate planner preflight invariants."""
+        await self._topology.reload_from_db()
+        committed = self._topology.committed
+        synthetic = Draft(
+            draft_id="profile-preflight-check",
+            title="Profile preflight validation",
+            base_revision=committed.revision,
+            source="ui",
+            created_at=time.time(),
+            graph=committed,
+        )
+        plan = build_plan(
+            committed,
+            synthetic,
+            profiles=candidate_profiles,
+            mixins=candidate_mixins,
+        )
+        errors = [diag for diag in plan.diagnostics if diag.severity == "error"]
+        if errors:
+            summary = "; ".join(f"{diag.code}: {diag.message}" for diag in errors)
+            raise ActionError(f"profile/mixin update violates committed fleet invariants: {summary}", status=422)
+
     @action(title="Save node profile", min_tier="full_operator")
     async def upsert_profile(self, request: UpsertProfileInput) -> NodeProfile:
-        """Create or update a base or derived node profile, validating acyclic inheritance and children."""
+        """Create or update a base or derived node profile, validating inheritance and committed fleet preflight."""
         await self.reload_from_db()
         candidate = {**self._profiles, request.profile.id: request.profile}
         seen: set[str] = set()
@@ -252,6 +280,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     f"cannot change node_kind to {request.profile.node_kind!r}",
                     status=422,
                 )
+        await self._preflight_committed_nodes(candidate, self._mixins)
         self._profiles[request.profile.id] = request.profile
         await self.runtime.db.kv_put("profiles", request.profile.id, request.profile.model_dump(mode="json"))
         self._publish()
@@ -259,8 +288,10 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
 
     @action(title="Save hardware mixin", min_tier="full_operator")
     async def upsert_mixin(self, request: UpsertMixinInput) -> HardwareMixin:
-        """Create or update a reusable hardware or role mixin."""
+        """Create or update a reusable hardware or role mixin after verifying committed fleet preflight."""
         await self.reload_from_db()
+        candidate_mixins = {**self._mixins, request.mixin.id: request.mixin}
+        await self._preflight_committed_nodes(self._profiles, candidate_mixins)
         self._mixins[request.mixin.id] = request.mixin
         await self.runtime.db.kv_put("mixins", request.mixin.id, request.mixin.model_dump(mode="json"))
         self._publish()

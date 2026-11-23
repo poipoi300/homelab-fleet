@@ -74,6 +74,7 @@ class FleetMcpServer:
                     outcome="error:404",
                 )
                 raise ActionError(f"unknown service_id {service_id!r}", status=404)
+            await self.runtime.sync_external_changes()
             self.runtime.states.flush()
             snap = self.runtime.states.snapshot(service_id).model_dump(mode="json")
             await self.runtime.record_audit(
@@ -181,7 +182,8 @@ class FleetMcpServer:
                     "error": {"code": -32602, "message": "Invalid params"},
                 }
             tool_name = str(params.get("name", ""))
-            args = params.get("arguments") or {}
+            raw_args = params.get("arguments")
+            args: Any = {} if raw_args is None else raw_args
             if not isinstance(args, Mapping):
                 return {
                     "jsonrpc": "2.0",

@@ -329,7 +329,7 @@ export interface paths {
         put?: never;
         /**
          * Apply staged draft
-         * @description Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft.
+         * @description Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit.
          */
         post: operations["planner_apply"];
         delete?: never;
@@ -349,7 +349,7 @@ export interface paths {
         put?: never;
         /**
          * Approve critical plan
-         * @description Mint a single-use human approval token bound to the draft's exact plan_id and topology_hash.
+         * @description Mint a single-use human approval token bound to the draft's exact reviewed plan_id and topology_hash.
          */
         post: operations["planner_mint_approval"];
         delete?: never;
@@ -504,7 +504,7 @@ export interface paths {
         put?: never;
         /**
          * Save hardware mixin
-         * @description Create or update a reusable hardware or role mixin.
+         * @description Create or update a reusable hardware or role mixin after verifying committed fleet preflight.
          */
         post: operations["profiles_upsert_mixin"];
         delete?: never;
@@ -524,7 +524,7 @@ export interface paths {
         put?: never;
         /**
          * Save node profile
-         * @description Create or update a base or derived node profile, validating acyclic inheritance and children.
+         * @description Create or update a base or derived node profile, validating inheritance and committed fleet preflight.
          */
         post: operations["profiles_upsert_profile"];
         delete?: never;
@@ -891,6 +891,10 @@ export interface components {
             approval_token?: string | null;
             /** Draft Id */
             draft_id: string;
+            /** Expected Plan Id */
+            expected_plan_id?: string | null;
+            /** Expected Topology Hash */
+            expected_topology_hash: string;
         };
         /** ApplyResult */
         ApplyResult: {
@@ -1780,6 +1784,10 @@ export interface components {
         MintApprovalInput: {
             /** Draft Id */
             draft_id: string;
+            /** Expected Plan Id */
+            expected_plan_id?: string | null;
+            /** Expected Topology Hash */
+            expected_topology_hash: string;
         };
         /**
          * NoInput

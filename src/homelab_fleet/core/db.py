@@ -95,14 +95,15 @@ MIGRATIONS: tuple[str, ...] = (
 
 def _canonical_graph_hash(graph_dict: object) -> str:
     canonical = json.dumps(graph_dict, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class Database:
-    """One aiosqlite connection in WAL mode with serialized writes and explicit BEGIN IMMEDIATE transactions."""
+    """SQLite WAL state store with isolated reader/writer connections and explicit BEGIN IMMEDIATE transactions."""
 
-    def __init__(self, connection: aiosqlite.Connection, path: Path) -> None:
+    def __init__(self, connection: aiosqlite.Connection, read_connection: aiosqlite.Connection, path: Path) -> None:
         self._connection = connection
+        self._read_connection = read_connection
         self.path = path
         self._writing = asyncio.Lock()
         self._audit_listeners: list[AuditListener] = []
@@ -115,13 +116,20 @@ class Database:
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = await aiosqlite.connect(path, isolation_level=None)
         connection.row_factory = sqlite3.Row
-        await connection.execute("PRAGMA journal_mode=WAL")
-        await connection.execute("PRAGMA synchronous=NORMAL")
-        await connection.execute("PRAGMA busy_timeout=5000")
-        database = cls(connection, path)
+        read_connection: aiosqlite.Connection | None = None
         try:
+            await connection.execute("PRAGMA journal_mode=WAL")
+            await connection.execute("PRAGMA synchronous=NORMAL")
+            await connection.execute("PRAGMA busy_timeout=5000")
+            read_connection = await aiosqlite.connect(path, isolation_level=None)
+            read_connection.row_factory = sqlite3.Row
+            await read_connection.execute("PRAGMA query_only=ON")
+            await read_connection.execute("PRAGMA busy_timeout=5000")
+            database = cls(connection, read_connection, path)
             await database._migrate()
         except BaseException:
+            if read_connection is not None:
+                await read_connection.close()
             await connection.close()
             raise
         return database
@@ -138,11 +146,15 @@ class Database:
                 raise
 
     async def close(self) -> None:
-        await self._connection.close()
+        try:
+            await self._read_connection.close()
+        finally:
+            await self._connection.close()
 
     async def data_version(self) -> int:
         """Return SQLite `PRAGMA data_version`, which increments whenever another process commits."""
-        row = await self.fetch_one("PRAGMA data_version")
+        async with self._writing, self._connection.execute("PRAGMA data_version") as cursor:
+            row = await cursor.fetchone()
         return int(row[0]) if row is not None else 0
 
     async def execute(self, sql: str, params: SqlParams = ()) -> int:
@@ -166,11 +178,11 @@ class Database:
                 raise
 
     async def fetch_all(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
-        async with self._connection.execute(sql, params) as cursor:
+        async with self._read_connection.execute(sql, params) as cursor:
             return list(await cursor.fetchall())
 
     async def fetch_one(self, sql: str, params: SqlParams = ()) -> sqlite3.Row | None:
-        async with self._connection.execute(sql, params) as cursor:
+        async with self._read_connection.execute(sql, params) as cursor:
             row: sqlite3.Row | None = await cursor.fetchone()
             return row
 
@@ -185,6 +197,18 @@ class Database:
             (namespace, key, json.dumps(value), time.time()),
         )
 
+    async def kv_insert_only(self, namespace: str, key: str, value: JsonValue) -> bool:
+        """Atomically insert a new kv row, returning False without overwriting if the key already exists."""
+        async with self._writing:
+            try:
+                await self._connection.execute(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                    (namespace, key, json.dumps(value), time.time()),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            return True
+
     async def update_draft_if_exists(self, draft_id: str, value: JsonValue) -> bool:
         """Update an existing draft row atomically without resurrecting a committed/deleted draft."""
         updated = await self.execute_rowcount(
@@ -192,6 +216,44 @@ class Database:
             (json.dumps(value), time.time(), draft_id),
         )
         return updated == 1
+
+    async def mutate_draft_atomic(
+        self,
+        draft_id: str,
+        mutate: Callable[[JsonValue], JsonValue],
+        *,
+        expected_draft_hash: str | None = None,
+        now: float,
+    ) -> JsonValue:
+        """Atomically read, validate/mutate, and persist a staged draft inside BEGIN IMMEDIATE."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",
+                    (draft_id,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row is None:
+                    raise TopologyConflictError(f"draft {draft_id!r} was not found or was committed concurrently")
+                stored: JsonValue = json.loads(row["value"])
+                if expected_draft_hash is not None and isinstance(stored, dict):
+                    stored_hash = _canonical_graph_hash(stored.get("graph", {}))
+                    if stored_hash != expected_draft_hash:
+                        raise TopologyConflictError(
+                            f"draft {draft_id!r} changed concurrently "
+                            f"(expected {expected_draft_hash}, got {stored_hash})"
+                        )
+                updated = mutate(stored)
+                await self._connection.execute(
+                    "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = 'drafts' AND key = ?",
+                    (json.dumps(updated), now, draft_id),
+                )
+                await self._connection.execute("COMMIT")
+                return updated
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
 
     async def kv_delete(self, namespace: str, key: str) -> None:
         await self.execute("DELETE FROM kv WHERE namespace = ? AND key = ?", (namespace, key))
@@ -210,6 +272,7 @@ class Database:
         approval_token_hash: str | None = None,
         approval_plan_id: str | None = None,
         approval_topology_hash: str | None = None,
+        forbid_actor_norm: str | None = None,
         now: float,
     ) -> int:
         """Atomically verify revision + stored draft hash, burn approval token, commit graph, and delete draft."""
@@ -241,19 +304,26 @@ class Database:
                             f"(expected hash {expected_draft_hash}, found {stored_hash})"
                         )
                 if approval_token_hash is not None:
+                    where_clauses = [
+                        "token_hash = ?",
+                        "consumed_at IS NULL",
+                        "expires_at >= ?",
+                    ]
+                    params: list[Any] = [now, approval_token_hash, now]
                     if approval_plan_id is not None and approval_topology_hash is not None:
-                        update_cursor = await self._connection.execute(
-                            "UPDATE approval_tokens SET consumed_at = ? "
-                            "WHERE token_hash = ? AND plan_id = ? AND topology_hash = ? AND consumed_at IS NULL",
-                            (now, approval_token_hash, approval_plan_id, approval_topology_hash),
-                        )
-                    else:
-                        update_cursor = await self._connection.execute(
-                            "UPDATE approval_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
-                            (now, approval_token_hash),
-                        )
+                        where_clauses.extend(["plan_id = ?", "topology_hash = ?"])
+                        params.extend([approval_plan_id, approval_topology_hash])
+                    if forbid_actor_norm is not None:
+                        where_clauses.append("lower(trim(issued_by)) != ?")
+                        params.append(forbid_actor_norm)
+                    update_cursor = await self._connection.execute(
+                        f"UPDATE approval_tokens SET consumed_at = ? WHERE {' AND '.join(where_clauses)}",
+                        params,
+                    )
                     if int(update_cursor.rowcount) != 1:
-                        raise ApprovalConsumedError("approval token has already been consumed or does not match plan")
+                        raise ApprovalConsumedError(
+                            "approval token is expired, consumed, same-actor, or does not match plan"
+                        )
                 await self._connection.execute(
                     "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
                     "ON CONFLICT (namespace, key) DO UPDATE SET "

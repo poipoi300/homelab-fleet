@@ -1049,3 +1049,392 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
         scan_bundle_for_secrets({"profile.resolved.json": '{"apiToken": "secret-token-leak"}'})
     # Non-JSON content in a .json file with no secret tokens does not crash the scanner
     scan_bundle_for_secrets({"note.json": "not-json-plain-text"})
+
+    # Default Ubuntu bundle always includes wireguard-tools + openssl + curl, pins TLS on curl, supports root ssh_user
+    assert "wireguard-tools" in parsed_userdata["autoinstall"]["packages"]
+    assert "openssl" in parsed_userdata["autoinstall"]["packages"]
+    assert "--cacert" in install_sh and "--pinnedpubkey" in install_sh
+    assert "getent passwd" in install_sh
+
+    root_resolved = resolve_profile(
+        "ubuntu-server-base",
+        profiles,
+        mixins,
+        overrides={"ssh_user": "root"},
+        defaults=node_kind_defaults("linux_host"),
+    )
+    root_bundle = build_usb_bundle(brain, root_resolved, req, ticket_ubuntu)
+    assert "/home/${SSH_USER}/.config/systemd" not in root_bundle.files["bootstrap/install.sh"]
+    assert "${SSH_HOME}/.config/systemd" in root_bundle.files["bootstrap/install.sh"]
+    assert 'SSH_HOME="/root"' in root_bundle.files["bootstrap/install.sh"]
+
+    # Rejects apt CLI flag injection in packages, leading-hyphen hosts, and invalid ports
+    bad_pkg_resolved = resolve_profile(
+        "ubuntu-server-base",
+        profiles,
+        mixins,
+        overrides={"packages": ["-oDPkg::Pre-Invoke::=id"]},
+        defaults=node_kind_defaults("linux_host"),
+    )
+    with pytest.raises(ValueError, match="Debian package"):
+        build_usb_bundle(brain, bad_pkg_resolved, req, ticket_ubuntu)
+    for bad_hub in ("https://-evil.com", "https://fleet.home.arpa:0", "https://fleet.home.arpa:99999"):
+        with pytest.raises(ValidationError):
+            EnrollmentTicket(
+                token_id="enr-12345678",
+                node_id="brain-1",
+                hub_url=bad_hub,
+                hub_cert_sha256=DUMMY_SHA,
+                expires_at=9999999999.0,
+                one_time_token="short-lived-bootstrap-token-value",
+            )
+    with pytest.raises(ValidationError):
+        BundleRequest(
+            ssh_authorized_keys=[DUMMY_PUBKEY],
+            arcus_sha256=DUMMY_SHA,
+            dotfiles_repo_url="https://-evil.com/repo.git",
+        )
+
+
+def test_round4_secret_url_planner_and_profile_regressions() -> None:
+    from homelab_fleet.domain.planner import _binds_overlap, _upstream_ports_of, canonical_topology_hash
+    from homelab_fleet.domain.secrets import assert_no_inline_secrets, redact_sensitive
+    from homelab_fleet.domain.topology import (
+        AutheliaAuthConfig,
+        AuthPolicyEdgeData,
+        CaddyProxyConfig,
+        CanvasPosition,
+        DnsRecordEdgeData,
+        DockerStackConfig,
+        HttpUpstreamEdgeData,
+        RackDefinition,
+        T3EnvironmentConfig,
+        bounded_slug,
+    )
+
+    # 1. Secret scanning catches secret_ref, *_token_id, empty-user/non-HTTP URLs, and _-prefixed keys
+    for bad_obj in (
+        {"secret_ref": "PlaintextMasterPassword123"},
+        {"api_token_id": "MyPlaintextApiTokenValue!"},
+        {"password_token_id": "Hunter2Plaintext!"},
+        {"token_id": "NotValidLowercase!"},
+        {"url": "https://:SuperSecretPass@192.168.2.50:8000"},
+        {"db": "postgres://admin:SuperSecretPass@192.168.2.2:5432/db"},
+        {"ssh": "ssh://root:SuperSecretPass@192.168.2.2"},
+        {"ws": "wss://admin:SuperSecretPass@192.168.2.4/websocket"},
+        {"redis": "redis://:SuperSecretPass@192.168.2.2:6379"},
+        {"action": "badtool_sk-ant-1234567890abcdef1234567890"},
+    ):
+        with pytest.raises(ValueError):
+            assert_no_inline_secrets(bad_obj)
+
+    redacted_ref = redact_sensitive({"provider": "env", "ref": "sk-ant-1234567890abcdef1234567890"})
+    assert redacted_ref == {"provider": "env", "ref": "[REDACTED]"}
+    assert redact_sensitive("badtool_sk-ant-1234567890abcdef1234567890") == "[REDACTED]"
+    assert redact_sensitive({"secret_ref": "PlaintextMasterPassword123"}) == {"secret_ref": "[REDACTED]"}
+    assert redact_sensitive({"token_id": "Bad Secret!"}) == {"token_id": "[REDACTED]"}
+
+    # 2. Universal model secret scanning & http(s)-only URL scheme enforcement (blocking javascript: XSS)
+    with pytest.raises(ValidationError):
+        AppServiceConfig(host_node_id="workstation-1", port=8080, launch_url="javascript:alert(1)")
+    with pytest.raises(ValidationError):
+        TrueNasBladeConfig(hostname="truenas-r1-c1", management_ip="192.168.2.4", api_url="javascript:alert(1)")
+    with pytest.raises(ValidationError):
+        UniFiSwitchConfig(management_ip="192.168.2.20", controller_url="data:text/html,xss")
+    with pytest.raises(ValidationError):
+        FleetNode(
+            id="bad-label",
+            label="MyApp sk-ant-1234567890abcdef1234567890",
+            config=AppServiceConfig(host_node_id="workstation-1", port=8080, launch_url="http://192.168.2.50:8080"),
+        )
+    with pytest.raises(ValidationError):
+        AppServiceConfig(
+            host_node_id="workstation-1",
+            port=8080,
+            launch_url="http://192.168.2.50:8080",
+            health_path="/health?token=RealPlaintext123",
+        )
+    with pytest.raises(ValidationError):
+        T3EnvironmentConfig(host_node_id="workstation-1", environment_label="password=Secret123")
+    with pytest.raises(ValidationError):
+        DockerStackConfig(
+            host_node_id="brain-1", compose_project="p", compose_path="/opt/sk-ant-1234567890abcdef1234567890"
+        )
+    with pytest.raises(ValidationError):
+        DnsRecordEdgeData(fqdn="sk-ant-1234567890abcdef1234567890.home.arpa")
+    with pytest.raises(ValidationError):
+        HttpUpstreamEdgeData(hostname="password=Secret123", upstream_port=8000)
+    with pytest.raises(ValidationError):
+        AuthPolicyEdgeData(domain_pattern="*.home.arpa", policy="bypass", justification="password=Secret123")
+    with pytest.raises(ValidationError):
+        RackDefinition(id="rack-bad", name="Rack sk-ant-1234567890abcdef1234567890")
+    with pytest.raises(ValidationError):
+        Draft(
+            draft_id="bad-title",
+            title="Secret sk-ant-1234567890abcdef1234567890",
+            base_revision=1,
+            created_at=1.0,
+            graph=default_topology(),
+        )
+    assert len(bounded_slug("toggle-", "a" * 60, "-1700000000000")) <= 63
+    assert len(bounded_slug("host-", "b" * 62)) <= 63
+
+    # 3. Planner preflight regressions: VM DUPLICATE_IP, scoped/active Authelia bypasses, cross-edge cycles
+    base = default_topology()
+    assert len(canonical_topology_hash(base)) == 64
+
+    vm1 = FleetNode(
+        id="blade-vm-1",
+        label="Compute VM 1",
+        config=LinuxHostConfig(hostname="blade-vm-1", host_node_id="truenas-r1-c1", management_ip="192.168.2.4"),
+    )
+    vm2 = FleetNode(
+        id="blade-vm-2",
+        label="Compute VM 2",
+        config=LinuxHostConfig(hostname="blade-vm-2", host_node_id="truenas-r1-c1", management_ip="192.168.2.4"),
+    )
+    vm_edges = [
+        TopologyEdge(
+            id="host-vm-1",
+            source_node="truenas-r1-c1",
+            source_socket="workloads",
+            target_node="blade-vm-1",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="vm"),
+        ),
+        TopologyEdge(
+            id="host-vm-2",
+            source_node="truenas-r1-c1",
+            source_socket="workloads",
+            target_node="blade-vm-2",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="vm"),
+        ),
+    ]
+    vm_dup_plan = build_plan(
+        base,
+        Draft(
+            draft_id="vm-dup-ip",
+            title="VM duplicate IP",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=[*base.nodes, vm1, vm2], edges=[*base.edges, *vm_edges]),
+        ),
+    )
+    assert vm_dup_plan.blocked is True
+    assert any(d.code == "DUPLICATE_IP" and "blade-vm-1" in d.node_ids for d in vm_dup_plan.diagnostics)
+
+    # Second Caddy proxy without wired auth_policy fails MISSING_AUTH_POLICY
+    caddy2 = FleetNode(
+        id="caddy-2",
+        label="Second Caddy",
+        config=CaddyProxyConfig(host_node_id="workstation-1", http_port=8080, https_port=8443),
+    )
+    caddy2_edges = [
+        TopologyEdge(
+            id="host-pc-caddy2",
+            source_node="workstation-1",
+            source_socket="workloads",
+            target_node="caddy-2",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="docker"),
+        ),
+        TopologyEdge(
+            id="http-caddy2-silly",
+            source_node="caddy-2",
+            source_socket="upstreams",
+            target_node="sillytavern-app",
+            target_socket="http-in",
+            data=HttpUpstreamEdgeData(hostname="tavern2.home.arpa", upstream_port=8000, auth_required=True),
+        ),
+    ]
+    caddy2_plan = build_plan(
+        base,
+        Draft(
+            draft_id="caddy2-unauthed",
+            title="Second Caddy without auth",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=[*base.nodes, caddy2], edges=[*base.edges, *caddy2_edges]),
+        ),
+    )
+    assert caddy2_plan.blocked is True
+    assert any(d.code == "MISSING_AUTH_POLICY" and "caddy-2" in d.node_ids for d in caddy2_plan.diagnostics)
+
+    # Decommissioned Authelia fails MISSING_AUTH_POLICY on live Caddy routes
+    decomm_nodes = [
+        n.model_copy(update={"lifecycle": "decommissioned"}) if n.id == "authelia-1" else n for n in base.nodes
+    ]
+    decomm_auth_plan = build_plan(
+        base,
+        Draft(
+            draft_id="decomm-authelia",
+            title="Decomm Authelia",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=decomm_nodes, edges=base.edges),
+        ),
+    )
+    assert decomm_auth_plan.blocked is True
+    assert any(d.code == "MISSING_AUTH_POLICY" for d in decomm_auth_plan.diagnostics)
+
+    # Deeper wildcard bypass *.sub.home.arpa overrides *.home.arpa two_factor protection
+    sub_bypass_edges = [
+        *base.edges,
+        TopologyEdge(
+            id="auth-sub-bypass",
+            source_node="authelia-1",
+            source_socket="policies",
+            target_node="caddy-1",
+            target_socket="auth",
+            data=AuthPolicyEdgeData(domain_pattern="*.sub.home.arpa", policy="bypass", justification="Test"),
+        ),
+        TopologyEdge(
+            id="http-sub-app",
+            source_node="caddy-1",
+            source_socket="upstreams",
+            target_node="sillytavern-app",
+            target_socket="http-in",
+            data=HttpUpstreamEdgeData(hostname="app.sub.home.arpa", upstream_port=8000, auth_required=True),
+        ),
+    ]
+    sub_bypass_plan = build_plan(
+        base,
+        Draft(
+            draft_id="sub-bypass",
+            title="Nested wildcard bypass",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=sub_bypass_edges),
+        ),
+    )
+    assert sub_bypass_plan.blocked is True
+    assert any(
+        d.code == "MISSING_AUTH_POLICY" and "app.sub.home.arpa" in d.message for d in sub_bypass_plan.diagnostics
+    )
+
+    # Cross-edge cycle (sillytavern --depends_on--> caddy-1 while caddy-1 --http_upstream--> sillytavern) blocked
+    cross_cycle_edge = TopologyEdge(
+        id="dep-silly-caddy",
+        source_node="sillytavern-app",
+        source_socket="depends",
+        target_node="caddy-1",
+        target_socket="dep-in",
+        data=DependsOnEdgeData(hard=True),
+    )
+    cross_cycle_plan = build_plan(
+        base,
+        Draft(
+            draft_id="cross-cycle",
+            title="Cross-edge cycle",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=[*base.edges, cross_cycle_edge]),
+        ),
+    )
+    assert cross_cycle_plan.blocked is True
+    assert any(d.code == "DEPENDENCY_CYCLE" for d in cross_cycle_plan.diagnostics)
+
+    # Delete step includes deleted edge details; IPv6 blade port + localhost bind overlap; canvas_pos emits step
+    del_r2c2_graph = TopologyGraph(
+        racks=base.racks,
+        nodes=[n for n in base.nodes if n.id not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}],
+        edges=[
+            e
+            for e in base.edges
+            if e.source_node not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+            and e.target_node not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+        ],
+    )
+    del_r2c2_plan = build_plan(
+        base,
+        Draft(
+            draft_id="del-r2c2", title="Delete planned blade+BMC", base_revision=1, created_at=1.0, graph=del_r2c2_graph
+        ),
+    )
+    del_fields = {c.field for s in del_r2c2_plan.all_steps() for c in s.changes}
+    assert "edge:bmc-r2c2" in del_fields
+
+    ipv6_blade = FleetNode(
+        id="blade-v6",
+        label="IPv6 Blade",
+        config=TrueNasBladeConfig(hostname="truenas-r1-c1", management_ip="fd00::4", api_url="https://[fd00::4]:8443"),
+    )
+    assert _upstream_ports_of(ipv6_blade) == {8443}
+    assert _binds_overlap("127.0.0.1", "localhost") is True
+
+    moved_nodes = [
+        n.model_copy(update={"canvas_pos": CanvasPosition(x=999, y=999)}) if n.id == "brain-1" else n
+        for n in base.nodes
+    ]
+    moved_plan = build_plan(
+        base,
+        Draft(
+            draft_id="move-brain",
+            title="Move brain canvas pos",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=moved_nodes, edges=base.edges),
+        ),
+    )
+    assert any(s.node_id == "brain-1" for s in moved_plan.all_steps())
+
+    # Cut vertices across disconnected islands
+    isl_sw = FleetNode(
+        id="isl-sw",
+        label="Island Switch",
+        config=UniFiSwitchConfig(management_ip="192.168.2.91", controller_url="https://192.168.2.2:8443"),
+    )
+    isl_host = FleetNode(
+        id="isl-host",
+        label="Island Host",
+        config=LinuxHostConfig(hostname="isl-host", management_ip="192.168.2.92"),
+    )
+    isl_app = FleetNode(
+        id="isl-app",
+        label="Island App",
+        config=AppServiceConfig(host_node_id="isl-host", port=8899, launch_url="http://192.168.2.92:8899"),
+    )
+    isl_graph = TopologyGraph(
+        racks=base.racks,
+        nodes=[*base.nodes, isl_sw, isl_host, isl_app],
+        edges=[
+            *base.edges,
+            TopologyEdge(
+                id="eth-isl",
+                source_node="isl-sw",
+                source_socket="ports",
+                target_node="isl-host",
+                target_socket="nic",
+                data=EthernetEdgeData(switch_port=1, vlan_id=1),
+            ),
+            TopologyEdge(
+                id="host-isl",
+                source_node="isl-host",
+                source_socket="workloads",
+                target_node="isl-app",
+                target_socket="hosted-on",
+                data=HostsWorkloadEdgeData(isolation="native"),
+            ),
+        ],
+    )
+    assert "isl-host" in find_cut_vertices(isl_graph)
+
+    # Profile keyed-list $remove tombstone on empty base list [] resolves cleanly to []
+    empty_prof = {
+        "empty-base": NodeProfile(
+            id="empty-base",
+            title="Empty Base",
+            node_kind="linux_host",
+            values={"nics": []},
+        )
+    }
+    resolved_empty = resolve_profile(
+        "empty-base",
+        empty_prof,
+        {},
+        overrides={"nics": [{"id": "mgmt", "$remove": True}]},
+        node_id="test-node",
+    )
+    assert resolved_empty.values["nics"] == []
+    assert isinstance(AutheliaAuthConfig(host_node_id="brain-1"), AutheliaAuthConfig)

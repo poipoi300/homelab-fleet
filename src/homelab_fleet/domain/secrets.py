@@ -10,15 +10,15 @@ from pydantic import JsonValue
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
-    ("url-embedded-credentials", re.compile(r"(?i)\bhttps?://[^/\s:@]+:[^/\s@]+@")),
-    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}")),
-    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
-    ("xai-key", re.compile(r"\bxai-[A-Za-z0-9_-]{16,}")),
-    ("github-pat", re.compile(r"\b(?:ghp|github_pat)_[A-Za-z0-9_]{16,}")),
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("op-service-token", re.compile(r"\bop_service_account_[A-Za-z0-9_-]{12,}")),
-    ("bearer-header", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")),
+    ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@")),
+    ("anthropic-key", re.compile(r"(?<![A-Za-z0-9-])sk-ant-[A-Za-z0-9_-]{16,}")),
+    ("openai-key", re.compile(r"(?<![A-Za-z0-9-])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
+    ("xai-key", re.compile(r"(?<![A-Za-z0-9-])xai-[A-Za-z0-9_-]{16,}")),
+    ("github-pat", re.compile(r"(?<![A-Za-z0-9-])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}")),
+    ("aws-access-key", re.compile(r"(?<![A-Za-z0-9-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("google-api-key", re.compile(r"(?<![A-Za-z0-9-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
+    ("op-service-token", re.compile(r"(?<![A-Za-z0-9-])op_service_account_[A-Za-z0-9_-]{12,}")),
+    ("bearer-header", re.compile(r"(?i)(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,}")),
     (
         "inline-secret-assignment",
         re.compile(
@@ -45,7 +45,9 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "bearer",
 )
 
-_SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid", "approvaltokenid", "secretref"})
+# Strictly opaque structural token-identifier fields (never secret_ref, api_token_id, password_token_id, etc.).
+_SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid", "approvaltokenid"})
+_SAFE_TOKEN_ID_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 
 _SECRET_REF_PROVIDERS: frozenset[str] = frozenset({"bitwarden", "onepassword", "keyring", "env"})
 
@@ -57,11 +59,19 @@ def _normalize_key(key: str) -> str:
 def is_sensitive_key(key: str) -> bool:
     """Return True when a field/dict key name denotes a credential or secret (case/camelCase/hyphen-insensitive)."""
     norm = _normalize_key(key)
-    if not norm or norm in _SAFE_TOKEN_META_KEYS or norm.endswith("tokenid"):
+    if not norm or norm in _SAFE_TOKEN_META_KEYS:
         return False
     if norm == "token" or norm.endswith("token"):
         return True
     return any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _is_safe_token_meta_value(key_norm: str, value: object) -> bool:
+    if key_norm not in _SAFE_TOKEN_META_KEYS:
+        return False
+    if value is None:
+        return True
+    return isinstance(value, str) and bool(_SAFE_TOKEN_ID_VALUE_RE.fullmatch(value))
 
 
 def is_secret_ref_dict(value: object) -> bool:
@@ -84,8 +94,7 @@ def find_secret_violation(text: str, *, allow_keys: frozenset[str] = frozenset()
                 val = match.group(2)
                 norm_key = _normalize_key(key_name)
                 if (
-                    norm_key in _SAFE_TOKEN_META_KEYS
-                    or norm_key.endswith("tokenid")
+                    _is_safe_token_meta_value(norm_key, val)
                     or norm_key in allowed_norm
                     or val in _NON_SECRET_ASSIGNMENT_LITERALS
                 ):
@@ -110,8 +119,15 @@ def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: fro
         allowed_norm = {_normalize_key(key) for key in allow_keys}
         for key, item in value.items():
             key_str = str(key)
+            norm_key = _normalize_key(key_str)
             child_path = f"{path}.{key_str}" if path else key_str
-            if key_str in allow_keys or _normalize_key(key_str) in allowed_norm:
+            if key_str in allow_keys or norm_key in allowed_norm:
+                continue
+            if norm_key in _SAFE_TOKEN_META_KEYS:
+                if not _is_safe_token_meta_value(norm_key, item):
+                    raise ValueError(
+                        f"{child_path} must be an opaque lowercase token identifier, not arbitrary secret material"
+                    )
                 continue
             if is_sensitive_key(key_str) and not is_secret_ref_dict(item):
                 if item is not None:
@@ -130,13 +146,18 @@ def redact_sensitive(value: JsonValue) -> JsonValue:
     """Replace sensitive key values and secret-shaped strings with `[REDACTED]`."""
     if is_secret_ref_dict(value):
         assert isinstance(value, dict)
-        return {"provider": value["provider"], "ref": value["ref"]}
+        ref = str(value["ref"])
+        safe_ref = "[REDACTED]" if find_secret_violation(ref) is not None else ref
+        return {"provider": value["provider"], "ref": safe_ref}
     if isinstance(value, str):
         return "[REDACTED]" if find_secret_violation(value) is not None else value
     if isinstance(value, dict):
         redacted: dict[str, JsonValue] = {}
         for key, item in value.items():
-            if is_sensitive_key(key) and not is_secret_ref_dict(item):
+            norm_key = _normalize_key(key)
+            if norm_key in _SAFE_TOKEN_META_KEYS and not _is_safe_token_meta_value(norm_key, item):
+                redacted[key] = "[REDACTED]"
+            elif is_sensitive_key(key) and not is_secret_ref_dict(item):
                 redacted[key] = "[REDACTED]" if item is not None else None
             else:
                 redacted[key] = redact_sensitive(item)

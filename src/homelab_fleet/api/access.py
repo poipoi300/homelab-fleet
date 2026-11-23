@@ -59,12 +59,42 @@ def parse_host_name(text: str) -> str:
 
 def origin_host(origin: str) -> str | None:
     """Extract normalized host from an http(s) Origin header."""
+    parsed = origin_host_and_port(origin)
+    return None if parsed is None else parsed[0]
+
+
+def origin_host_and_port(origin: str) -> tuple[str, int] | None:
+    """Extract `(normalized_host, effective_port)` from an http(s) Origin header."""
     try:
         parts = urlsplit(origin)
         host = parts.hostname
+        port = parts.port
     except ValueError:
         return None
-    return host.lower() if parts.scheme in ("http", "https") and host else None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    normalized = normalize_peer_ip(host) or host.lower()
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return normalized, effective_port
+
+
+def _request_effective_port(scope: Scope, headers: Headers) -> int | None:
+    scheme = str(scope.get("scheme", "http")).lower()
+    default_port = 443 if scheme in ("https", "wss") else 80
+    host_header = headers.get("host", "").strip()
+    if host_header:
+        try:
+            parts = urlsplit(f"http://{host_header}")
+            if parts.port is not None:
+                return parts.port
+        except ValueError:
+            return None
+        return default_port
+    server = scope.get("server")
+    if isinstance(server, (tuple, list)) and len(server) >= 2 and isinstance(server[1], int):
+        return server[1]
+    return default_port
 
 
 def is_loopback_peer(client_host: str | None) -> bool:
@@ -89,6 +119,29 @@ def _is_trusted_proxy_peer(peer: str | None, trusted_proxies: frozenset[str]) ->
     return is_loopback_peer(peer) and any(is_loopback_peer(proxy) for proxy in normalized_proxies)
 
 
+def resolve_enroll_client_key(
+    headers: Headers,
+    client_host: str | None,
+    trusted_proxies: frozenset[str],
+) -> str:
+    """Resolve a normalized rate-limiter key for `/api/enroll` (honoring X-Forwarded-For only from trusted proxies)."""
+    peer = normalize_peer_ip(client_host)
+    if _is_trusted_proxy_peer(peer, trusted_proxies):
+        xff_values = headers.getlist("x-forwarded-for")
+        chain = [normalize_peer_ip(part) for header in xff_values for part in header.split(",") if part.strip()]
+        for candidate in reversed(chain):
+            if candidate and not _is_trusted_proxy_peer(candidate, trusted_proxies):
+                return candidate
+    return peer or "unknown"
+
+
+def _extract_remote_user(headers: Headers) -> str | None:
+    users = [value.strip() for value in headers.getlist("remote-user") if value.strip()]
+    if len(users) > 1:
+        raise ActionError("multiple Remote-User headers are not allowed", status=401)
+    return users[0] if users else None
+
+
 def resolve_http_identity(
     headers: Headers,
     client_host: str | None,
@@ -97,7 +150,7 @@ def resolve_http_identity(
     """Authenticate an HTTP caller into `(actor, tier)` enforcing fail-closed trusted-proxy SSO boundaries.
 
     - Direct peer matching `trusted_proxies` (including any loopback address when a loopback proxy is configured):
-      requires non-empty `Remote-User` (else 401); maps `Remote-Groups` fail-closed:
+      requires a single non-empty `Remote-User` (else 401); combines all `Remote-Groups` headers fail-closed:
       - `fleet-operator` or `admins` -> `full_operator`
       - `fleet-apply-safe` -> `apply_safe`
       - `fleet-planner` -> `plan_only`
@@ -108,10 +161,15 @@ def resolve_http_identity(
     """
     peer = normalize_peer_ip(client_host)
     if _is_trusted_proxy_peer(peer, trusted_proxies):
-        remote_user = headers.get("remote-user", "").strip()
+        remote_user = _extract_remote_user(headers)
         if not remote_user:
             raise ActionError("trusted proxy request missing Remote-User header", status=401)
-        groups = {part.strip().lower() for part in headers.get("remote-groups", "").split(",") if part.strip()}
+        groups = {
+            part.strip().lower()
+            for raw_header in headers.getlist("remote-groups")
+            for part in raw_header.split(",")
+            if part.strip()
+        }
         if "fleet-operator" in groups or "admins" in groups:
             return remote_user, "full_operator"
         if "fleet-apply-safe" in groups:
@@ -128,14 +186,14 @@ def resolve_actor(headers: Headers, client_host: str | None, trusted_proxies: fr
     """Honor `Remote-User` strictly when the direct TCP peer matches `trusted_proxies`."""
     peer = normalize_peer_ip(client_host)
     if _is_trusted_proxy_peer(peer, trusted_proxies):
-        remote_user = headers.get("remote-user", "").strip()
+        remote_user = _extract_remote_user(headers)
         if remote_user:
             return remote_user
     return "local"
 
 
 class OriginGuard:
-    """Reject browser requests and WebSockets whose Origin host is not allow-listed."""
+    """Reject browser HTTP requests and WebSockets whose Origin host or port mismatches the allowlist/server."""
 
     def __init__(self, app: ASGIApp, allowed_hosts: frozenset[str]) -> None:
         self.app = app
@@ -143,10 +201,18 @@ class OriginGuard:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
-            origin = Headers(scope=scope).get("origin")
-            if origin is not None and origin_host(origin) not in self.allowed_hosts:
-                await PlainTextResponse("Forbidden origin", status_code=403)(scope, receive, send)
-                return
+            headers = Headers(scope=scope)
+            origin = headers.get("origin")
+            if origin is not None:
+                parsed = origin_host_and_port(origin)
+                expected_port = _request_effective_port(scope, headers)
+                if (
+                    parsed is None
+                    or parsed[0] not in self.allowed_hosts
+                    or (expected_port is not None and parsed[1] != expected_port)
+                ):
+                    await PlainTextResponse("Forbidden origin", status_code=403)(scope, receive, send)
+                    return
         await self.app(scope, receive, send)
 
 

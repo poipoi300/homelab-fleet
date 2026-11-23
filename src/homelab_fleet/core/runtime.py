@@ -9,16 +9,28 @@ from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import jsonpatch
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from homelab_fleet.core.db import AuditEntry, Database
-from homelab_fleet.core.events import Event, EventBus, EventEnvelope
+from homelab_fleet.core.events import Event, EventBus, EventEnvelope, Severity
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, CapabilityTier, Service
 from homelab_fleet.domain.secrets import redact_sensitive
+
+
+class ConfigReloaded(Event):
+    type: ClassVar[str] = "service.config_reloaded"
+    service_id: str
+
+    def title(self) -> str:
+        return f"Reloaded config for {self.service_id}"
+
+    def severity(self) -> Severity:
+        return "info"
+
 
 STATE_FLUSH_S = 0.05
 STATE_QUEUE_LIMIT = 500
@@ -143,7 +155,7 @@ class Runtime:
         self._db = await Database.open(self.paths.database)
 
     async def sync_external_changes(self) -> bool:
-        """Reload DB-backed services whenever another process (CLI/MCP) commits to SQLite."""
+        """Reload DB-backed services and persisted configs whenever another process (CLI/MCP) commits to SQLite."""
         if self._db is None:
             return False
         version = await self._db.data_version()
@@ -151,6 +163,8 @@ class Runtime:
             return False
         self._last_data_version = version
         for service in self.services.values():
+            if await service.load_config(notify=True):
+                self.publish(service.id, ConfigReloaded(service_id=service.id))
             reloader = getattr(service, "reload_from_db", None)
             if callable(reloader):
                 await reloader()
@@ -227,12 +241,13 @@ class Runtime:
     ) -> AuditEntry | None:
         if self._db is None:
             return None
+        clean_action = str(redact_sensitive(action))
         clean_summary = str(redact_sensitive(summary))
         return await self._db.record_audit(
             actor=actor,
             channel=channel,
             tier=tier,
-            action=action,
+            action=clean_action,
             summary=clean_summary,
             outcome=outcome,
         )

@@ -105,14 +105,22 @@ class Service[ConfigT: BaseModel, StateT: BaseModel]:
         self.config: ConfigT = self.Config()
         self.state: StateT = self.State()
 
-    async def load_config(self) -> None:
+    async def load_config(self, *, notify: bool = False) -> bool:
         stored = await self.runtime.db.kv_get("config", self.id)
         if stored is None:
-            return
+            return False
         try:
-            self.config = self.Config.model_validate(stored)
+            loaded = self.Config.model_validate(stored)
         except ValidationError as error:
             self.runtime.log.warning("config for %s invalid, falling back to defaults: %s", self.id, error)
+            return False
+        if loaded == self.config:
+            return False
+        previous = self.config
+        self.config = loaded
+        if notify:
+            await self.on_config_changed(previous)
+        return True
 
     async def start(self) -> None:
         """Start service background work after all configs are loaded."""

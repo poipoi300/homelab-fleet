@@ -6,7 +6,6 @@ import hashlib
 import heapq
 import ipaddress
 import json
-import re
 import time
 from collections import defaultdict, deque
 from collections.abc import Mapping
@@ -18,6 +17,7 @@ from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, ProfileErr
 from homelab_fleet.domain.rack import management_ip_of
 from homelab_fleet.domain.secrets import redact_sensitive
 from homelab_fleet.domain.topology import (
+    HOST_NODE_KINDS,
     AppServiceConfig,
     AutheliaAuthConfig,
     AuthPolicyEdgeData,
@@ -43,6 +43,7 @@ from homelab_fleet.domain.topology import (
     WireGuardPeerEdgeData,
     WireGuardVpnConfig,
     node_kind_defaults,
+    parse_http_url,
     validate_hostname,
     validate_ip,
 )
@@ -203,9 +204,18 @@ def _host_ports_claimed(graph: TopologyGraph) -> list[tuple[str, str, str, int, 
     return claims
 
 
+def _normalize_bind_host(host: str) -> str:
+    cleaned = host.strip().lower()
+    if cleaned == "localhost":
+        return "127.0.0.1"
+    return cleaned
+
+
 def _binds_overlap(first: str, second: str) -> bool:
     wildcards = {"0.0.0.0", "::", "*"}
-    return first == second or first in wildcards or second in wildcards
+    norm_a = _normalize_bind_host(first)
+    norm_b = _normalize_bind_host(second)
+    return norm_a == norm_b or norm_a in wildcards or norm_b in wildcards
 
 
 def _upstream_ports_of(node: FleetNode) -> set[int] | None:
@@ -222,17 +232,17 @@ def _upstream_ports_of(node: FleetNode) -> set[int] | None:
     if isinstance(cfg, DockerStackConfig):
         return set(cfg.published_ports)
     if isinstance(cfg, TrueNasBladeConfig):
-        match = re.match(r"^(https?)://[^/:]+(?::(\d+))?", cfg.api_url.strip().lower())
-        if match and match.group(2):
-            return {int(match.group(2))}
-        return {443} if (match and match.group(1) == "https") else {80}
+        scheme, _host, port, _path, _query, _fragment = parse_http_url(cfg.api_url, "api_url")
+        if port is not None:
+            return {port}
+        return {443} if scheme == "https" else {80}
     return None
 
 
 def canonical_topology_hash(graph: TopologyGraph) -> str:
-    """Compute the deterministic 16-hex SHA-256 digest of a serialized TopologyGraph."""
+    """Compute the deterministic full 64-hex SHA-256 digest of a serialized TopologyGraph."""
     canonical = json.dumps(graph.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[str]], list[str]]:
@@ -271,9 +281,10 @@ def reachable_live_nodes(graph: TopologyGraph) -> set[str]:
 
 
 def find_cut_vertices(graph: TopologyGraph) -> list[str]:
-    """Identify articulation points (single points of failure) in the live underlay connectivity subgraph."""
+    """Identify articulation points (single points of failure) across every component of the live underlay."""
     _live_ids, adjacency, roots = _live_connectivity(graph)
-    start_nodes = roots or sorted(adjacency)
+    root_set = set(roots)
+    start_nodes = [*roots, *(node_id for node_id in sorted(adjacency) if node_id not in root_set)]
 
     disc: dict[str, int] = {}
     low: dict[str, int] = {}
@@ -450,11 +461,13 @@ def _preflight(
                         )
                     )
 
+    independent_ip_kinds: frozenset[NodeKind] = HOST_NODE_KINDS | {"gateway", "unifi_switch", "ipmi_bmc"}
     for ip_text, owners in sorted(ip_owners.items()):
         independent: list[str] = []
         for owner_id in sorted(set(owners)):
-            host_ref = getattr(nodes[owner_id].config, "host_node_id", None)
-            if host_ref is not None and host_ref in owners:
+            owner_node = nodes[owner_id]
+            host_ref = getattr(owner_node.config, "host_node_id", None)
+            if owner_node.kind not in independent_ip_kinds and isinstance(host_ref, str) and host_ref in owners:
                 continue
             independent.append(owner_id)
         if len(independent) > 1:
@@ -605,25 +618,38 @@ def _preflight(
                 )
             )
         if edge.data.auth_required:
-            matching_policies = [
-                auth.data
-                for auth in auth_edges
-                if isinstance(auth.data, AuthPolicyEdgeData)
-                and _domain_matches(edge.data.hostname, auth.data.domain_pattern)
-            ]
-            # Exact-host bypass overrides wildcard rules; only non-bypass policies satisfy auth_required.
-            exact_bypass = any(
-                pol.domain_pattern.lower() == edge.data.hostname.lower() and pol.policy == "bypass"
-                for pol in matching_policies
-            )
-            enforced = any(pol.policy != "bypass" for pol in matching_policies) and not exact_bypass
+            caddy_node = nodes[edge.source_node]
+            matching_policies: list[AuthPolicyEdgeData] = []
+            for auth in auth_edges:
+                if not isinstance(auth.data, AuthPolicyEdgeData):
+                    continue
+                if auth.target_node != edge.source_node:
+                    continue
+                auth_node = nodes[auth.source_node]
+                if auth_node.lifecycle == "decommissioned":
+                    continue
+                if caddy_node.lifecycle == "live" and auth_node.lifecycle != "live":
+                    continue
+                if _domain_matches(edge.data.hostname, auth.data.domain_pattern):
+                    matching_policies.append(auth.data)
+            enforced = False
+            if matching_policies:
+                best_rank = max(_domain_specificity(pol.domain_pattern) for pol in matching_policies)
+                most_specific = [
+                    pol for pol in matching_policies if _domain_specificity(pol.domain_pattern) == best_rank
+                ]
+                # Any bypass at the highest matching specificity overrides broader wildcard protection.
+                enforced = any(pol.policy != "bypass" for pol in most_specific) and not any(
+                    pol.policy == "bypass" for pol in most_specific
+                )
             if not enforced:
                 diagnostics.append(
                     PreflightDiagnostic(
                         code="MISSING_AUTH_POLICY",
                         severity="error",
                         message=(
-                            f"Caddy route {edge.data.hostname!r} requires auth but has no enforcing Authelia policy."
+                            f"Caddy route {edge.data.hostname!r} requires auth but has no enforcing Authelia policy "
+                            f"wired to {edge.source_node!r}."
                         ),
                         node_ids=[edge.source_node, target.id],
                         edge_ids=[edge.id],
@@ -656,11 +682,34 @@ def _preflight(
             )
         )
 
-    # 6. Global `depends_on` acyclicity check across the entire draft graph (catches cycles closed across drafts)
-    dep_adj: dict[str, list[str]] = defaultdict(list)
+    # 6. Global execution-dependency acyclicity across all edges (catches cross-edge/cross-draft cycles)
+    dep_adj: dict[str, set[str]] = defaultdict(set)
     for edge in graph.edges:
-        if isinstance(edge.data, DependsOnEdgeData):
-            dep_adj[edge.source_node].append(edge.target_node)
+        if isinstance(
+            edge.data,
+            (
+                HostsWorkloadEdgeData,
+                EthernetEdgeData,
+                ManagesBmcEdgeData,
+                AuthPolicyEdgeData,
+                WireGuardPeerEdgeData,
+            ),
+        ):
+            dep_adj[edge.target_node].add(edge.source_node)
+        elif isinstance(edge.data, DnsRecordEdgeData):
+            dst_node = nodes.get(edge.target_node)
+            dst_stage = _CREATE_STAGE_ORDER[dst_node.kind][0] if dst_node is not None else 0
+            if dst_stage >= _CREATE_STAGE_ORDER["pihole_dns"][0]:
+                dep_adj[edge.target_node].add(edge.source_node)
+            else:
+                dep_adj[edge.source_node].add(edge.target_node)
+        elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
+            dep_adj[edge.source_node].add(edge.target_node)
+    for node in graph.nodes:
+        host_ref = getattr(node.config, "host_node_id", None)
+        if isinstance(host_ref, str):
+            dep_adj[node.id].add(host_ref)
+
     color: dict[str, int] = {}
     cycle_nodes_set: set[str] = set()
 
@@ -686,7 +735,7 @@ def _preflight(
             PreflightDiagnostic(
                 code="DEPENDENCY_CYCLE",
                 severity="error",
-                message=f"Topology depends_on graph contains a dependency cycle involving: {', '.join(ordered_cycle)}.",
+                message=f"Topology execution dependency graph contains a cycle involving: {', '.join(ordered_cycle)}.",
                 node_ids=ordered_cycle,
             )
         )
@@ -705,6 +754,14 @@ def _domain_matches(hostname: str, pattern: str) -> bool:
     return False
 
 
+def _domain_specificity(pattern: str) -> tuple[int, int]:
+    """Rank Authelia pattern specificity: exact host > deeper wildcard > broader wildcard."""
+    pat = pattern.strip().lower()
+    if pat.startswith("*."):
+        return (1, len(pat.split(".")))
+    return (2, len(pat.split(".")))
+
+
 def _redact(value: JsonValue) -> JsonValue:
     return redact_sensitive(value)
 
@@ -712,13 +769,11 @@ def _redact(value: JsonValue) -> JsonValue:
 def _diff_nodes(before: FleetNode, after: FleetNode) -> list[FieldChange]:
     b_dump = before.model_dump(mode="json")
     a_dump = after.model_dump(mode="json")
-    changes: list[FieldChange] = []
-    for key in sorted(set(b_dump) | set(a_dump)):
-        if key == "canvas_pos":
-            continue
-        if b_dump.get(key) != a_dump.get(key):
-            changes.append(FieldChange(field=key, before=_redact(b_dump.get(key)), after=_redact(a_dump.get(key))))
-    return changes
+    return [
+        FieldChange(field=key, before=_redact(b_dump.get(key)), after=_redact(a_dump.get(key)))
+        for key in sorted(set(b_dump) | set(a_dump))
+        if b_dump.get(key) != a_dump.get(key)
+    ]
 
 
 def _is_pure_controllable_toggle(
@@ -805,6 +860,7 @@ def _step_for(
         rollback = RollbackSpec(strategy="restore_previous_config", notes="Re-apply prior revision state.")
         verification = VerificationSpec(check_kind="driver_observe", target=primary.id, timeout_s=30)
 
+    safe_label = str(redact_sensitive(primary.label))
     return PlanStep(
         step_id=f"{operation}-{primary.id}",
         node_id=primary.id,
@@ -812,7 +868,7 @@ def _step_for(
         driver=primary.kind,
         operation=operation,
         risk=risk,
-        summary=f"{operation.capitalize()} {primary.kind} {primary.label} ({primary.id})",
+        summary=f"{operation.capitalize()} {primary.kind} {safe_label} ({primary.id})",
         changes=changes,
         rollback=rollback,
         verification=verification,
@@ -1100,8 +1156,9 @@ def build_plan(
             before,
             None,
             "delete",
-            [FieldChange(field="node", before=before.id, after=None)],
+            [FieldChange(field="node", before=before.id, after=None), *edge_changes_by_node.get(node_id, [])],
             cut_set,
+            risk_floor=edge_risk_floor.get(node_id),
         )
 
     # Track rack metadata/geometry changes explicitly so rack edits are never silent 0-step plans

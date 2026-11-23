@@ -16,6 +16,7 @@ from homelab_fleet.api.access import (
     origin_host,
     parse_host_name,
     resolve_actor,
+    resolve_enroll_client_key,
     resolve_http_identity,
 )
 from homelab_fleet.api.app import _SlidingWindowRateLimiter
@@ -76,15 +77,45 @@ def test_access_helpers_enforce_fail_closed_trusted_proxies_and_no_testclient_by
     assert is_loopback_peer("127.0.0.1") is True
     assert is_loopback_peer("testclient") is False
 
-    # Bounded rate limiter evicts stale peers and audits only first 429 per window
+    # Bounded rate limiter never evicts actively blocked buckets when decoy peers flood max_keys
     limiter = _SlidingWindowRateLimiter(max_requests=1, window_s=10.0, max_keys=2)
     assert limiter.check("peer-a", now=0.0) == (True, False)
     assert limiter.check("peer-a", now=1.0) == (False, True)
     assert limiter.check("peer-a", now=2.0) == (False, False)
     assert limiter.check("peer-b", now=2.0) == (True, False)
+    # Decoy peer-c at t=3.0 cannot evict actively blocked peer-a (all buckets blocked -> fail closed)
+    assert limiter.check("peer-c", now=3.0) == (False, False)
+    assert limiter.check("peer-a", now=3.5) == (False, False)
+    # Once window expires, stale buckets are evicted cleanly
     assert limiter.check("peer-c", now=20.0) == (True, False)
     assert limiter.check("peer-d", now=21.0) == (True, False)
-    assert limiter.check("peer-e", now=21.5) == (True, False)
+
+    # Duplicate Remote-User headers rejected fail-closed (401), multiple Remote-Groups headers combined
+    dup_user_headers = Headers(raw=[(b"remote-user", b"alice"), (b"remote-user", b"admin")])
+    with pytest.raises(ActionError) as dup_user_err:
+        resolve_http_identity(dup_user_headers, "192.168.2.2", frozenset({"192.168.2.2"}))
+    assert dup_user_err.value.status == 401
+    multi_group_headers = Headers(
+        raw=[(b"remote-user", b"operator"), (b"remote-groups", b"users"), (b"remote-groups", b"admins")]
+    )
+    assert resolve_http_identity(multi_group_headers, "192.168.2.2", frozenset({"192.168.2.2"})) == (
+        "operator",
+        "full_operator",
+    )
+
+    # Trusted-proxy X-Forwarded-For extracts rightmost untrusted client IP for /api/enroll rate limiting
+    xff_headers = Headers({"x-forwarded-for": "203.0.113.5, 192.168.2.6, 127.0.0.1"})
+    assert resolve_enroll_client_key(xff_headers, "127.0.0.1", frozenset({"127.0.0.1"})) == "192.168.2.6"
+    assert resolve_enroll_client_key(xff_headers, "::ffff:192.168.2.7", frozenset({"127.0.0.1"})) == "192.168.2.7"
+
+    # Non-blocked bucket eviction when max_keys is full while another peer is blocked
+    lim2 = _SlidingWindowRateLimiter(max_requests=2, window_s=60.0, max_keys=2)
+    assert lim2.check("attacker", now=1.0) == (True, False)
+    assert lim2.check("attacker", now=1.1) == (True, False)
+    assert lim2.check("attacker", now=1.2) == (False, True)
+    assert lim2.check("normal-1", now=1.3) == (True, False)
+    assert lim2.check("normal-2", now=1.4) == (True, False)
+    assert lim2.check("attacker", now=1.5) == (False, False)
 
     headers = Headers({"remote-user": "operator"})
     assert resolve_actor(headers, "192.168.2.2", frozenset({"192.168.2.2"})) == "operator"
@@ -148,6 +179,9 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
 
         forbidden = client.get("/api/services", headers={"Origin": "https://evil.example"})
         assert forbidden.status_code == 403
+        # Cross-port localhost Origin (e.g. ComfyUI :8188 against :8780) is blocked on HTTP and WS!
+        cross_port = client.get("/api/services", headers={"Origin": "http://localhost:8188"})
+        assert cross_port.status_code == 403
 
         descriptors = client.get("/api/services").json()
         service_ids = {desc["id"] for desc in descriptors}
@@ -336,7 +370,7 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
         assert conflict.value.status == 409
         assert topo_server.committed.revision == 2
 
-        # Atomic approval token burn: critical draft mints token, applies once, token consumed in same transaction
+        # Atomic approval token burn: critical draft mints token pinned to reviewed hash, applies once
         await topo_server.create_draft(CreateDraftInput(draft_id="crit-draft", title="Critical edit"))
         brain = topo_server.committed.node_map()["brain-1"]
         assert isinstance(brain.config, LinuxHostConfig)
@@ -346,13 +380,53 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
                 node=brain.model_copy(update={"config": brain.config.model_copy(update={"ssh_port": 2222})}),
             )
         )
+        crit_plan = await planner_server.simulate(SimulateInput(draft_id="crit-draft"))
+        # Minting or applying with a stale topology_hash returns 409 Conflict (plan-to-apply pinning!)
+        with pytest.raises(ActionError) as stale_mint:
+            await rt_server.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": "crit-draft", "expected_topology_hash": "0" * 64},
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+        assert stale_mint.value.status == 409
         receipt = await rt_server.invoke(
-            "planner", "mint-approval", {"draft_id": "crit-draft"}, actor="operator", channel="cli", tier="full_operator"
+            "planner",
+            "mint-approval",
+            {
+                "draft_id": "crit-draft",
+                "expected_topology_hash": crit_plan.topology_hash,
+                "expected_plan_id": crit_plan.plan_id,
+            },
+            actor="operator",
+            channel="cli",
+            tier="full_operator",
         )
+        with pytest.raises(ActionError) as stale_apply:
+            await rt_cli.invoke(
+                "planner",
+                "apply",
+                {
+                    "draft_id": "crit-draft",
+                    "expected_topology_hash": "0" * 64,
+                    "approval_token": receipt.model_dump()["approval_token"],
+                },
+                actor="cli-user",
+                channel="cli",
+                tier="full_operator",
+            )
+        assert stale_apply.value.status == 409
         applied = await rt_cli.invoke(
             "planner",
             "apply",
-            {"draft_id": "crit-draft", "approval_token": receipt.model_dump()["approval_token"]},
+            {
+                "draft_id": "crit-draft",
+                "expected_topology_hash": crit_plan.topology_hash,
+                "expected_plan_id": crit_plan.plan_id,
+                "approval_token": receipt.model_dump()["approval_token"],
+            },
             actor="cli-user",
             channel="cli",
             tier="full_operator",
@@ -360,6 +434,91 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
         assert applied.model_dump()["new_revision"] == 3
         row = await rt_cli.db.fetch_one("SELECT token_hash, consumed_at FROM approval_tokens")
         assert row is not None and row["consumed_at"] is not None
+
+        # Concurrent two-runtime draft RMW edits to distinct nodes preserve BOTH edits (zero lost updates!)
+        await topo_server.create_draft(CreateDraftInput(draft_id="rmw-draft", title="Concurrent edits"))
+        bw = topo_server.committed.node_map()["bitwarden-app"]
+        st = topo_server.committed.node_map()["sillytavern-app"]
+        await asyncio.gather(
+            topo_server.upsert_node(
+                UpsertNodeInput(draft_id="rmw-draft", node=bw.model_copy(update={"label": "Bitwarden Renamed"}))
+            ),
+            topo_cli.upsert_node(
+                UpsertNodeInput(draft_id="rmw-draft", node=st.model_copy(update={"label": "SillyTavern Renamed"}))
+            ),
+        )
+        await topo_server.reload_from_db()
+        merged_nodes = topo_server.get_draft("rmw-draft").graph.node_map()
+        assert merged_nodes["bitwarden-app"].label == "Bitwarden Renamed"
+        assert merged_nodes["sillytavern-app"].label == "SillyTavern Renamed"
+
+        # Concurrent create_draft with same ID: strictly 1 succeeds, 1 fails with 409 (no silent overwrite)
+        create_results = await asyncio.gather(
+            topo_server.create_draft(CreateDraftInput(draft_id="race-create", title="First")),
+            topo_cli.create_draft(CreateDraftInput(draft_id="race-create", title="Second")),
+            return_exceptions=True,
+        )
+        ok_creates = [r for r in create_results if not isinstance(r, BaseException)]
+        err_creates = [r for r in create_results if isinstance(r, ActionError)]
+        assert len(ok_creates) == 1 and len(err_creates) == 1 and err_creates[0].status == 409
+
+        # Expired approval token rejected atomically inside commit_topology_atomic SQL!
+        await rt_cli.db.execute(
+            "INSERT INTO approval_tokens (token_hash, plan_id, topology_hash, issued_by, created_at, expires_at) "
+            "VALUES (?, 'plan-exp', ?, 'operator', 1.0, 2.0)",
+            ("e" * 64, "f" * 64),
+        )
+        with pytest.raises(ApprovalConsumedError):
+            await rt_cli.db.commit_topology_atomic(
+                expected_revision=3,
+                next_graph_json="{}",
+                draft_id=None,
+                approval_token_hash="e" * 64,
+                approval_plan_id="plan-exp",
+                approval_topology_hash="f" * 64,
+                now=9999.0,
+            )
+
+        # Isolated WAL reader connection NEVER observes uncommitted writes inside BEGIN IMMEDIATE!
+        await topo_server.create_draft(CreateDraftInput(draft_id="iso-draft", title="Isolation check"))
+        iso_plan = await planner_server.simulate(SimulateInput(draft_id="iso-draft"))
+        torn_seen = False
+
+        async def _probe_reads() -> None:
+            nonlocal torn_seen
+            for _ in range(15):
+                row_check = await rt_cli.db.fetch_one(
+                    "SELECT "
+                    "(SELECT value FROM kv WHERE namespace='topology' AND key='committed') AS comm, "
+                    "(SELECT COUNT(*) FROM kv WHERE namespace='drafts' AND key='iso-draft') AS dcnt"
+                )
+                assert row_check is not None
+                comm_rev = json.loads(row_check["comm"])["revision"]
+                # Revision 4 must NEVER be visible while iso-draft still exists (atomic commit + delete!)
+                if comm_rev == 4 and int(row_check["dcnt"]) == 1:
+                    torn_seen = True
+                await asyncio.sleep(0)
+
+        await asyncio.gather(
+            rt_cli.invoke(
+                "planner",
+                "apply",
+                {"draft_id": "iso-draft", "expected_topology_hash": iso_plan.topology_hash},
+                actor="cli-user",
+                channel="cli",
+                tier="full_operator",
+            ),
+            _probe_reads(),
+        )
+        assert torn_seen is False
+
+        # Cross-process config reload updates service config cleanly
+        dash_cli = rt_cli.services["dashboard"]
+        dash_server = rt_server.services["dashboard"]
+        assert isinstance(dash_cli, DashboardService) and isinstance(dash_server, DashboardService)
+        await dash_cli.update_config(dash_cli.config.model_copy(update={"show_planned_cards": False}))
+        await rt_server.sync_external_changes()
+        assert dash_server.config.show_planned_cards is False
 
         # Direct atomic DB conflict & double-burn guards + execute_many + cross-process profile reload
         with pytest.raises(TopologyConflictError):
@@ -372,7 +531,7 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
             )
         with pytest.raises(ApprovalConsumedError):
             await rt_cli.db.commit_topology_atomic(
-                expected_revision=3,
+                expected_revision=4,
                 next_graph_json="{}",
                 draft_id=None,
                 approval_token_hash=str(row["token_hash"]),
@@ -544,6 +703,56 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
             )
         assert child_mismatch.value.status == 422
 
+        # Shared profile update cannot break committed live nodes (preflight blocks with 422)
+        with pytest.raises(ActionError) as bad_prof_update:
+            await profiles.upsert_profile(
+                UpsertProfileInput(
+                    profile=NodeProfile(
+                        id="ubuntu-server-base",
+                        title="Broken Base",
+                        node_kind="linux_host",
+                        values={"management_ip": "not-an-ip"},
+                    )
+                )
+            )
+        assert bad_prof_update.value.status == 422
+
+        # Long valid app_service slug (50 chars) toggles cleanly without ValidationError 500
+        long_id = "a" * 50
+        await topology.create_draft(CreateDraftInput(draft_id="add-long-app", title="Long slug app"))
+        await topology.upsert_node(
+            UpsertNodeInput(
+                draft_id="add-long-app",
+                node=FleetNode(
+                    id=long_id,
+                    label="Long Slug App",
+                    config=AppServiceConfig(
+                        host_node_id="workstation-1",
+                        port=9444,
+                        launch_url="http://192.168.2.50:9444",
+                        controllable=True,
+                        enabled=True,
+                    ),
+                ),
+            )
+        )
+        await topology.upsert_edge(
+            UpsertEdgeInput(
+                draft_id="add-long-app",
+                edge=TopologyEdge(
+                    id="host-pc-long",
+                    source_node="workstation-1",
+                    source_socket="workloads",
+                    target_node=long_id,
+                    target_socket="hosted-on",
+                    data=HostsWorkloadEdgeData(isolation="native"),
+                ),
+            )
+        )
+        await topology.commit_draft("add-long-app")
+        toggled_long = await dashboard.toggle_service(ToggleServiceInput(node_id=long_id, enabled=False))
+        assert toggled_long.enabled is False
+
         custom_mixin = HardwareMixin(
             id="mixin-nvme-slog",
             title="NVMe SLOG",
@@ -627,6 +836,10 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         scanned = await inventory.scan(NoInput())
         assert len(scanned.discovered_services) == 1
         await inventory.import_to_draft(ImportDiscoveredInput(draft_id="import-sample"))
+        # Importing again onto the same existing draft_id returns 409 Conflict instead of overwriting!
+        with pytest.raises(ActionError) as dup_import:
+            await inventory.import_to_draft(ImportDiscoveredInput(draft_id="import-sample"))
+        assert dup_import.value.status == 409
 
         # 1. `plan_only` MCP CANNOT mutate shared profiles or mixins (requires full_operator)
         mcp_plan = FleetMcpServer(runtime, tier="plan_only", actor="reader-agent")
@@ -647,10 +860,12 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
             )
         assert denied_profile.value.status == 403
 
-        # 2. Unknown `svc__action` MCP tool writes an error:404 audit row
+        # 2. Unknown `svc__action` MCP tool writes an error:404 audit row, redacting secrets in action & summary
         with pytest.raises(ActionError) as unknown_action:
             await mcp_plan.call_tool("planner__nonexistent_action", {})
         assert unknown_action.value.status == 404
+        with pytest.raises(ActionError):
+            await mcp_plan.call_tool("badtool_sk-ant-1234567890abcdef1234567890", {})
 
         # 3. Even `full_operator` MCP CANNOT list or call interactive-only actions
         mcp_full = FleetMcpServer(runtime, tier="full_operator", actor="ops-agent")
@@ -660,7 +875,7 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         assert "profiles__revoke_enrollment" not in full_tools
 
         for forbidden_tool, args in (
-            ("planner__mint_approval", {"draft_id": "import-sample"}),
+            ("planner__mint_approval", {"draft_id": "import-sample", "expected_topology_hash": "0" * 64}),
             ("topology__reset_seed", {}),
             ("profiles__revoke_enrollment", {"token_id": "enr-12345678"}),
         ):
@@ -682,24 +897,38 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
                 node=bw.model_copy(update={"config": bw.config.model_copy(update={"enabled": False})}),
             )
         )
+        bw_plan = await planner.simulate(SimulateInput(draft_id="stop-bw"))
         with pytest.raises(ActionError) as denied_bw:
-            await mcp_safe.call_tool("planner__apply", {"draft_id": "stop-bw"})
+            await mcp_safe.call_tool(
+                "planner__apply",
+                {"draft_id": "stop-bw", "expected_topology_hash": bw_plan.topology_hash},
+            )
         assert denied_bw.value.status == 403
 
         await topology.create_draft(CreateDraftInput(draft_id="drop-bmc", title="Drop BMC edge"))
         await topology.delete_edge(DeleteEdgeInput(draft_id="drop-bmc", edge_id="bmc-r1c1"))
+        bmc_plan = await planner.simulate(SimulateInput(draft_id="drop-bmc"))
         with pytest.raises(ActionError) as denied_bmc:
             await runtime.invoke(
-                "planner", "apply", {"draft_id": "drop-bmc"}, actor="safe-http", channel="api", tier="apply_safe"
+                "planner",
+                "apply",
+                {"draft_id": "drop-bmc", "expected_topology_hash": bmc_plan.topology_hash},
+                actor="safe-http",
+                channel="api",
+                tier="apply_safe",
             )
         assert denied_bmc.value.status == 403
 
         await topology.create_draft(CreateDraftInput(draft_id="noop-empty", title="Empty draft"))
+        empty_plan = await planner.simulate(SimulateInput(draft_id="noop-empty"))
         with pytest.raises(ActionError) as denied_empty:
-            await mcp_safe.call_tool("planner__apply", {"draft_id": "noop-empty"})
+            await mcp_safe.call_tool(
+                "planner__apply",
+                {"draft_id": "noop-empty", "expected_topology_hash": empty_plan.topology_hash},
+            )
         assert denied_empty.value.status == 403
 
-        # 5. Critical draft: human mints approval via CLI -> MCP full_operator applies once; same-actor blocked
+        # 5. Critical draft: CLI human approval -> MCP full_operator applies once; same-actor (incl. whitespace) blocked
         await topology.create_draft(CreateDraftInput(draft_id="edit-brain", title="Edit Brain"))
         brain = topology.committed.node_map()["brain-1"]
         assert isinstance(brain.config, LinuxHostConfig)
@@ -709,31 +938,46 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
                 node=brain.model_copy(update={"config": brain.config.model_copy(update={"ssh_port": 2222})}),
             )
         )
+        brain_plan = await planner.simulate(SimulateInput(draft_id="edit-brain"))
         same_actor_receipt = await runtime.invoke(
             "planner",
             "mint-approval",
-            {"draft_id": "edit-brain"},
+            {"draft_id": "edit-brain", "expected_topology_hash": brain_plan.topology_hash},
             actor="ops-agent",
             channel="cli",
             tier="full_operator",
         )
+        mcp_whitespace_same = FleetMcpServer(runtime, tier="full_operator", actor="OPS-AGENT ")
         with pytest.raises(ActionError) as same_actor_err:
-            await mcp_full.call_tool(
+            await mcp_whitespace_same.call_tool(
                 "planner__apply",
-                {"draft_id": "edit-brain", "approval_token": same_actor_receipt.model_dump()["approval_token"]},
+                {
+                    "draft_id": "edit-brain",
+                    "expected_topology_hash": brain_plan.topology_hash,
+                    "approval_token": same_actor_receipt.model_dump()["approval_token"],
+                },
             )
         assert same_actor_err.value.status == 403
 
         human_receipt = await runtime.invoke(
-            "planner", "mint-approval", {"draft_id": "edit-brain"}, actor="operator", channel="cli", tier="full_operator"
+            "planner",
+            "mint-approval",
+            {"draft_id": "edit-brain", "expected_topology_hash": brain_plan.topology_hash},
+            actor="operator",
+            channel="cli",
+            tier="full_operator",
         )
         applied = await mcp_full.call_tool(
             "planner__apply",
-            {"draft_id": "edit-brain", "approval_token": human_receipt.model_dump()["approval_token"]},
+            {
+                "draft_id": "edit-brain",
+                "expected_topology_hash": brain_plan.topology_hash,
+                "approval_token": human_receipt.model_dump()["approval_token"],
+            },
         )
         assert applied["new_revision"] == 2
 
-        # 6. MCP stdio handles malformed JSON (-32700), id-less notifications (silent), and keeps serving
+        # 6. MCP stdio handles malformed JSON (-32700), non-object arguments (-32602), id-less notifications (silent)
         rpc_lines = [
             "{not valid json",
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -756,6 +1000,14 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
                 }
             ),
             json.dumps({"jsonrpc": "2.0", "id": 4, "method": "unknown/method"}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "fleet_state", "arguments": []},
+                }
+            ),
         ]
         stdout = io.StringIO()
         await mcp_plan.serve_stdio(stdin=io.StringIO("\n".join(rpc_lines) + "\n"), stdout=stdout)
@@ -765,6 +1017,7 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         assert responses[2]["id"] == 2 and responses[2]["result"]["isError"] is False
         assert responses[3]["id"] == 3 and responses[3]["result"]["isError"] is False
         assert responses[4]["id"] == 4 and responses[4]["error"]["code"] == -32601
+        assert responses[5]["id"] == 5 and responses[5]["error"]["code"] == -32602
 
         audit_rows = await runtime.db.list_audit(80)
         actions = {(row.channel, row.action, row.outcome) for row in audit_rows}
@@ -772,6 +1025,10 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         assert ("mcp", "planner.simulate", "ok") in actions
         assert ("mcp", "planner.mint-approval", "denied:403") in actions
         assert ("mcp", "planner.nonexistent-action", "error:404") in actions
+        # Ensure raw Anthropic key never leaked into audit_log.action or summary!
+        for row in audit_rows:
+            assert "sk-ant-" not in row.action
+            assert "sk-ant-" not in row.summary
     finally:
         await runtime.stop()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 from typing import Annotated, Literal
@@ -58,11 +59,83 @@ def validate_slug(value: str, label: str = "id") -> str:
     return value
 
 
+def bounded_slug(prefix: str, core: str, suffix: str = "", *, max_len: int = 63) -> str:
+    """Build a valid slug capped at `max_len`, preserving uniqueness via a short hash when truncated."""
+    raw = f"{prefix}{core}{suffix}"
+    if len(raw) <= max_len and SLUG_RE.fullmatch(raw):
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    tail = f"-{digest}{suffix}"
+    budget = max(1, max_len - len(prefix) - len(tail))
+    trimmed_core = core[:budget].rstrip("-") or "id"
+    candidate = f"{prefix}{trimmed_core}{tail}"
+    return validate_slug(candidate[:max_len].rstrip("-"), "id")
+
+
 def validate_no_control_chars(value: str, label: str = "value") -> str:
     """Reject ASCII control characters (including CR, LF, and NUL) in config strings."""
     if _CONTROL_CHARS_RE.search(value):
         raise ValueError(f"{label} must not contain control characters or newlines")
     return value
+
+
+_HTTP_URL_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9+.-]*)://"
+    r"(?:([^/?#@]*)@)?"
+    r"(\[[0-9A-Fa-f:.]+\]|[^/?#:@]+)"
+    r"(?::([^/?#]*))?"
+    r"(/[^?#]*)?"
+    r"(?:\?([^#]*))?"
+    r"(?:#(.*))?$"
+)
+
+
+def parse_http_url(
+    value: str,
+    label: str = "url",
+    *,
+    allowed_schemes: frozenset[str] = frozenset({"http", "https"}),
+) -> tuple[str, str, int | None, str, str, str]:
+    """Pure URL parser returning `(scheme, host, port, path, query, fragment)` with strict host/port validation."""
+    cleaned = validate_no_control_chars(value, label).strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"{label} {value!r} must be a valid URL without whitespace")
+    match = _HTTP_URL_RE.fullmatch(cleaned)
+    if match is None:
+        raise ValueError(f"{label} {value!r} must be a valid URL")
+    scheme = match.group(1).lower()
+    if scheme not in allowed_schemes:
+        raise ValueError(f"{label} {value!r} must use one of {sorted(allowed_schemes)}")
+    if match.group(2) is not None:
+        raise ValueError(f"{label} {value!r} must not embed credentials")
+    raw_host = match.group(3)
+    host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+    try:
+        host = ipaddress.ip_address(host).compressed
+    except ValueError:
+        if raw_host.startswith("["):
+            raise ValueError(f"{label} {value!r} has an invalid IPv6 literal") from None
+        host = validate_hostname(host, label)
+    port_raw = match.group(4)
+    port: int | None = None
+    if port_raw is not None:
+        if not port_raw.isdigit():
+            raise ValueError(f"{label} {value!r} has an invalid port")
+        port = int(port_raw)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{label} {value!r} port {port} out of range 1..65535")
+    path = match.group(5) or ""
+    query = match.group(6) or ""
+    fragment = match.group(7) or ""
+    return scheme, host, port, path, query, fragment
+
+
+def validate_http_url(value: str, label: str = "url") -> str:
+    """Validate a safe http:// or https:// URL without XSS schemes, embedded credentials, or invalid hosts/ports."""
+    cleaned = validate_no_control_chars(value, label).strip()
+    assert_no_inline_secrets(cleaned, label)
+    parse_http_url(cleaned, label)
+    return cleaned
 
 
 def validate_hostname(value: str, label: str = "hostname") -> str:
@@ -182,11 +255,16 @@ class UniFiSwitchConfig(BaseModel):
     def _check_ip(cls, value: str) -> str:
         return validate_ip(value)
 
-    @field_validator("controller_url", "site")
+    @field_validator("controller_url")
     @classmethod
-    def _check_text(cls, value: str) -> str:
-        cleaned = validate_no_control_chars(value)
-        assert_no_inline_secrets(cleaned, "unifi_switch")
+    def _check_controller_url(cls, value: str) -> str:
+        return validate_http_url(value, "controller_url")
+
+    @field_validator("site")
+    @classmethod
+    def _check_site(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "site")
+        assert_no_inline_secrets(cleaned, "unifi_switch.site")
         return cleaned
 
     @field_validator("vlans")
@@ -279,9 +357,7 @@ class TrueNasBladeConfig(BaseModel):
     @field_validator("api_url")
     @classmethod
     def _check_api_url(cls, value: str) -> str:
-        cleaned = validate_no_control_chars(value, "api_url")
-        assert_no_inline_secrets(cleaned, "api_url")
-        return cleaned
+        return validate_http_url(value, "api_url")
 
     @field_validator("management_ip")
     @classmethod
@@ -398,7 +474,9 @@ class DockerStackConfig(BaseModel):
     @field_validator("compose_project", "compose_path")
     @classmethod
     def _check_text(cls, value: str) -> str:
-        return validate_no_control_chars(value)
+        cleaned = validate_no_control_chars(value, "docker_stack")
+        assert_no_inline_secrets(cleaned, "docker_stack")
+        return cleaned
 
     @field_validator("published_ports")
     @classmethod
@@ -427,10 +505,24 @@ class AppServiceConfig(BaseModel):
     enabled: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
     forge_project_id: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Forge"))
 
-    @field_validator("category", "bind_host", "launch_url")
+    @field_validator("launch_url")
+    @classmethod
+    def _check_launch_url(cls, value: str) -> str:
+        return validate_http_url(value, "launch_url")
+
+    @field_validator("category", "bind_host")
     @classmethod
     def _check_text(cls, value: str) -> str:
-        cleaned = validate_no_control_chars(value)
+        cleaned = validate_no_control_chars(value, "app_service")
+        assert_no_inline_secrets(cleaned, "app_service")
+        return cleaned
+
+    @field_validator("health_path", "forge_project_id")
+    @classmethod
+    def _check_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = validate_no_control_chars(value, "app_service")
         assert_no_inline_secrets(cleaned, "app_service")
         return cleaned
 
@@ -448,6 +540,13 @@ class T3EnvironmentConfig(BaseModel):
     balance_weight: Literal["prefer", "normal", "less_often", "manual_only"] = Field(
         default="normal", json_schema_extra=ui(widget="select", group="Load Balancing")
     )
+
+    @field_validator("environment_label")
+    @classmethod
+    def _check_label(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "environment_label")
+        assert_no_inline_secrets(cleaned, "t3_environment.environment_label")
+        return cleaned
 
 
 NodeConfig = Annotated[
@@ -561,7 +660,9 @@ class FleetNode(BaseModel):
     @field_validator("label")
     @classmethod
     def _check_label(cls, value: str) -> str:
-        return validate_no_control_chars(value, "node.label")
+        cleaned = validate_no_control_chars(value, "node.label")
+        assert_no_inline_secrets(cleaned, "node.label")
+        return cleaned
 
     @field_validator("overrides")
     @classmethod
@@ -584,6 +685,11 @@ class FleetNode(BaseModel):
         assert_no_inline_secrets(value, "node.tags")
         return [validate_no_control_chars(tag, "node.tags") for tag in value]
 
+    @model_validator(mode="after")
+    def _check_node_no_secrets(self) -> FleetNode:
+        assert_no_inline_secrets(self.model_dump(mode="python"), f"node.{self.id}")
+        return self
+
 
 # --- Typed edge data (discriminated union) ---
 
@@ -605,6 +711,13 @@ class ManagesBmcEdgeData(BaseModel):
     kind: Literal["manages_bmc"] = "manages_bmc"
     channel: str = Field(default="lanplus", min_length=1)
 
+    @field_validator("channel")
+    @classmethod
+    def _check_channel(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "manages_bmc.channel")
+        assert_no_inline_secrets(cleaned, "manages_bmc.channel")
+        return cleaned
+
 
 class DnsRecordEdgeData(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -613,6 +726,13 @@ class DnsRecordEdgeData(BaseModel):
     fqdn: str = Field(min_length=1)
     record_type: Literal["A", "AAAA", "CNAME"] = "A"
     target_ip: str | None = None
+
+    @field_validator("fqdn")
+    @classmethod
+    def _check_fqdn(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "dns_record.fqdn")
+        assert_no_inline_secrets(cleaned, "dns_record.fqdn")
+        return cleaned
 
     @field_validator("target_ip")
     @classmethod
@@ -630,6 +750,13 @@ class HttpUpstreamEdgeData(BaseModel):
     websocket: bool = False
     auth_required: bool = True
 
+    @field_validator("hostname")
+    @classmethod
+    def _check_hostname(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "http_upstream.hostname")
+        assert_no_inline_secrets(cleaned, "http_upstream.hostname")
+        return cleaned
+
 
 class AuthPolicyEdgeData(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -638,6 +765,22 @@ class AuthPolicyEdgeData(BaseModel):
     domain_pattern: str = Field(min_length=1)
     policy: Literal["bypass", "one_factor", "two_factor", "deny"] = "two_factor"
     justification: str | None = None
+
+    @field_validator("domain_pattern")
+    @classmethod
+    def _check_domain_pattern(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "auth_policy.domain_pattern")
+        assert_no_inline_secrets(cleaned, "auth_policy.domain_pattern")
+        return cleaned
+
+    @field_validator("justification")
+    @classmethod
+    def _check_justification(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = validate_no_control_chars(value, "auth_policy.justification")
+        assert_no_inline_secrets(cleaned, "auth_policy.justification")
+        return cleaned
 
 
 class WireGuardPeerEdgeData(BaseModel):
@@ -701,6 +844,7 @@ class TopologyEdge(BaseModel):
     def _no_self_loop(self) -> TopologyEdge:
         if self.source_node == self.target_node:
             raise ValueError(f"edge {self.id!r} cannot connect node {self.source_node!r} to itself")
+        assert_no_inline_secrets(self.model_dump(mode="python"), f"edge.{self.id}")
         return self
 
 
@@ -809,6 +953,22 @@ class RackDefinition(BaseModel):
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "rack.id")
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "rack.name")
+        assert_no_inline_secrets(cleaned, "rack.name")
+        return cleaned
+
+    @field_validator("chassis_id")
+    @classmethod
+    def _check_chassis_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = validate_no_control_chars(value, "rack.chassis_id")
+        assert_no_inline_secrets(cleaned, "rack.chassis_id")
+        return cleaned
 
     @model_validator(mode="after")
     def _check_blade_grid(self) -> RackDefinition:
@@ -1003,3 +1163,10 @@ class Draft(BaseModel):
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "draft_id")
+
+    @field_validator("title")
+    @classmethod
+    def _check_title(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "draft.title")
+        assert_no_inline_secrets(cleaned, "draft.title")
+        return cleaned

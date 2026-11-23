@@ -10,6 +10,7 @@ import {
   fetchServiceConfig,
   fetchServiceState,
   type ServiceDescriptor,
+  safeHttpUrl,
   updateServiceConfig,
 } from "@/api/client";
 import { SchemaForm } from "@/schema/SchemaForm";
@@ -460,6 +461,23 @@ describe("API client and stream patches", () => {
     });
     expect(unknownSvc.needsResync).toBe(true);
 
+    // Malformed RFC 6902 patch throws inside applyPatch -> caught cleanly and triggers resync!
+    const badPatch = applyStreamMessage(updated.states, {
+      kind: "state",
+      patch: {
+        service: "dashboard",
+        rev: 3,
+        ops: [{ op: "replace", path: "/missing/deep/path", value: 1 }],
+      },
+    });
+    expect(badPatch.needsResync).toBe(true);
+
+    // safeHttpUrl allows http(s) and rejects javascript:/data:/malformed URLs
+    expect(safeHttpUrl("https://vault.home.arpa")).toBe("https://vault.home.arpa/");
+    expect(safeHttpUrl("javascript:alert(1)")).toBeNull();
+    expect(safeHttpUrl("data:text/html,xss")).toBeNull();
+    expect(safeHttpUrl("not-a-url")).toBeNull();
+
     const eventNoop = applyStreamMessage(updated.states, {
       kind: "event",
       event: {
@@ -901,12 +919,20 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       }
     }
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    // External WS patch mutating a draft invalidates cached plans and reloads config on config_reloaded event!
+    let configFetches = 0;
     globalThis.fetch = mock(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith("/api/services")) {
         return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
       }
-      return new Response(JSON.stringify({ show_planned_cards: true }), { status: 200 });
+      if (url.includes("/config")) {
+        configFetches += 1;
+        return new Response(JSON.stringify({ show_planned_cards: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify(SAMPLE_STATES.planner?.state.last_plan ?? {}), {
+        status: 200,
+      });
     }) as unknown as typeof fetch;
 
     const { unmount } = render(<App />);
@@ -918,16 +944,46 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         data: JSON.stringify({
           kind: "hello",
           states: [
-            {
-              service: "dashboard",
-              rev: 1,
-              state: SAMPLE_STATES.dashboard?.state ?? {},
-            },
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "topology", rev: 1, state: SAMPLE_STATES.topology?.state ?? {} },
+            { service: "planner", rev: 1, state: SAMPLE_STATES.planner?.state ?? {} },
           ],
         }),
       });
     });
     await waitFor(() => expect(screen.getByText("SillyTavern")).toBeTruthy());
+
+    // Simulate external draft edit via WS patch + service.config_reloaded event
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [
+              { op: "replace", path: "/drafts/0/graph/nodes/1/label", value: "Mutated Externally" },
+            ],
+          },
+        }),
+      });
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "event",
+          event: {
+            seq: 2,
+            ts: 2,
+            service: "dashboard",
+            type: "service.config_reloaded",
+            title: "Reloaded config",
+            severity: "info",
+            node_id: null,
+            data: {},
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(configFetches).toBeGreaterThanOrEqual(2));
 
     // Sequential patch (rev 2) applies cleanly without resync
     act(() => {
@@ -1019,5 +1075,50 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     // Apply button for draft-a MUST NOT be visible while draft-b is selected without a valid plan!
     expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
     expect(appliedDraftIds).toEqual([]);
+    cleanup();
+
+    // PlanView shows clear alert when minted receipt mismatches active plan AND when draft is stale!
+    render(
+      <PlanView
+        drafts={[draftA] as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => demoPlan as never}
+        onMintApproval={async () => ({
+          approval_token: "apr_stale1234567890",
+          plan_id: "plan-different",
+          topology_hash: "f".repeat(64),
+          issued_by: "operator",
+          expires_at: 9999999999,
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("does not match"));
+    cleanup();
+
+    // Stale draft hides Apply Plan and prompts operator to re-run fleet plan
+    render(
+      <PlanView
+        drafts={[draftA] as never}
+        lastPlan={demoPlan as never}
+        staleDraftIds={["demo-draft"]}
+        onSimulate={async () => demoPlan as never}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("changed after the last plan");
+    cleanup();
+
+    // DashboardView & SchemaView refuse to render javascript: links as <a href>
+    const xssSchema: JsonSchema = {
+      type: "object",
+      properties: { url: { type: "string", "x-ui": { format: "url" } } },
+    };
+    const { container } = render(
+      <div>
+        <SchemaView schema={xssSchema} value={{ url: "javascript:alert(1)" }} />
+      </div>,
+    );
+    expect(container.querySelector("a")).toBeNull();
   });
 });

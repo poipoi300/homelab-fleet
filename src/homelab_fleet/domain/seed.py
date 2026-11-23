@@ -60,7 +60,7 @@ def default_profiles() -> dict[str, NodeProfile]:
                 "ssh_user": "operator",
                 "ssh_port": 22,
                 "arcus_profile": "server-base",
-                "packages": ["curl", "git", "htop", "tmux"],
+                "packages": ["ca-certificates", "curl", "git", "htop", "openssl", "tmux", "wireguard-tools"],
             },
         ),
         "ubuntu-t3-worker": NodeProfile(

@@ -1,4 +1,5 @@
 import { AlertTriangle, CheckCircle2, Circle, Info, XCircle } from "lucide-react";
+import { safeHttpUrl } from "@/api/client";
 import { fieldsOf, type JsonSchema, labelOf, type Tone, toneFor } from "./schema";
 
 const TONE_STYLES: Record<Tone, string> = {
@@ -73,15 +74,19 @@ function formatScalar(schema: JsonSchema, value: unknown) {
     );
   }
   if (format === "url") {
-    const href = String(value);
+    const rawHref = String(value);
+    const safeHref = safeHttpUrl(rawHref);
+    if (!safeHref) {
+      return <code className="font-mono text-rose-700 dark:text-rose-300">{rawHref}</code>;
+    }
     return (
       <a
-        href={href}
+        href={safeHref}
         target="_blank"
         rel="noreferrer"
-        className="text-sky-600 underline-offset-2 hover:underline dark:text-sky-400"
+        className="text-[var(--fleet-accent)] underline-offset-2 hover:underline"
       >
-        {href}
+        {rawHref}
       </a>
     );
   }

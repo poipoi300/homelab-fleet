@@ -19,6 +19,7 @@ from homelab_fleet.domain.topology import (
     HostsWorkloadEdgeData,
     TopologyEdge,
     TopologyGraph,
+    bounded_slug,
     validate_slug,
 )
 from homelab_fleet.domain.ui import ui
@@ -110,6 +111,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         except ValueError as error:
             raise ActionError(str(error), status=422) from error
 
+        await self._topology.reload_from_db()
         committed = self._topology.committed
         existing = committed.node_map()
         selected = set(request.service_ids)
@@ -144,7 +146,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                     tags=["discovered", item.runtime],
                 )
             )
-            edge_id = f"host-{item.suggested_id}"
+            edge_id = bounded_slug("host-", item.suggested_id)
             if item.host_node_id in existing and edge_id not in existing_edge_ids:
                 edges.append(
                     TopologyEdge(
@@ -172,4 +174,4 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 edges=edges,
             ),
         )
-        return await self._topology.save_draft(draft)
+        return await self._topology.save_draft(draft, create_only=True)

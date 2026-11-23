@@ -1,6 +1,6 @@
 import { ExternalLink, Power, Search } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { ServiceCard } from "@/api/client";
+import { type ServiceCard, safeHttpUrl } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 import type { Tone } from "@/schema/schema";
 
@@ -94,60 +94,75 @@ export function DashboardView({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map((card) => (
-            <article
-              key={card.node_id}
-              className="group flex flex-col justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-900/60 dark:hover:border-zinc-700 dark:hover:bg-zinc-900"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <a
-                    href={card.launch_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 text-base font-medium text-slate-900 hover:text-sky-600 dark:text-zinc-100 dark:hover:text-sky-300"
-                  >
-                    <span className="truncate">{card.title}</span>
-                    <ExternalLink aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                  </a>
-                  <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
-                    {card.host_label}
-                    {card.port ? <span className="figures"> · :{card.port}</span> : null}
-                  </p>
+          {filtered.map((card) => {
+            const safeHref = safeHttpUrl(card.launch_url);
+            return (
+              <article
+                key={card.node_id}
+                className="group flex flex-col justify-between gap-4 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4 transition-colors hover:border-slate-300 dark:hover:border-zinc-700"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    {safeHref ? (
+                      <a
+                        href={safeHref}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)] hover:text-[var(--fleet-accent)]"
+                      >
+                        <span className="truncate">{card.title}</span>
+                        <ExternalLink aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                      </a>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)]">
+                        <span className="truncate">{card.title}</span>
+                      </span>
+                    )}
+                    <p className="mt-0.5 text-xs text-[var(--fleet-muted)]">
+                      {card.host_label}
+                      {card.port ? <span className="figures"> · :{card.port}</span> : null}
+                    </p>
+                  </div>
+                  <div className="flex flex-col items-end gap-1">
+                    <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
+                    <span className="text-[10px] text-[var(--fleet-muted)]">
+                      {card.status_source}
+                    </span>
+                  </div>
                 </div>
-                <div className="flex flex-col items-end gap-1">
-                  <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
-                  <span className="text-[10px] text-slate-500 dark:text-zinc-500">
-                    {card.status_source}
-                  </span>
-                </div>
-              </div>
 
-              <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-zinc-800/80">
-                <span className="text-xs text-slate-500 dark:text-zinc-400">{card.category}</span>
-                <div className="flex items-center gap-2">
-                  {card.controllable ? (
-                    <button
-                      type="button"
-                      onClick={() => onToggle(card.node_id, !card.enabled)}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 hover:border-slate-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:border-zinc-500"
-                    >
-                      <Power aria-hidden className="h-3 w-3" />
-                      {card.enabled ? "Stop" : "Start"}
-                    </button>
-                  ) : null}
-                  <a
-                    href={card.launch_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
-                  >
-                    Open
-                  </a>
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-3">
+                  <span className="text-xs text-[var(--fleet-muted)]">{card.category}</span>
+                  <div className="flex items-center gap-2">
+                    {card.controllable ? (
+                      <button
+                        type="button"
+                        onClick={() => onToggle(card.node_id, !card.enabled)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                      >
+                        <Power aria-hidden className="h-3 w-3" />
+                        {card.enabled ? "Stop" : "Start"}
+                      </button>
+                    ) : null}
+                    {safeHref ? (
+                      <a
+                        href={safeHref}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
+                      >
+                        Open
+                      </a>
+                    ) : (
+                      <span className="rounded-md border border-[var(--fleet-border)] px-2.5 py-1 text-xs text-[var(--fleet-muted)]">
+                        Invalid URL
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </article>
-          ))}
+              </article>
+            );
+          })}
         </div>
       )}
     </section>

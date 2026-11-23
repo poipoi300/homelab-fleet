@@ -18140,7 +18140,7 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Create or update a reusable hardware or role mixin.",
+        "description": "Create or update a reusable hardware or role mixin after verifying committed fleet preflight.",
         "id": "upsert-mixin",
         "input_schema": {
           "$defs": {
@@ -18283,7 +18283,7 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Create or update a base or derived node profile, validating acyclic inheritance and children.",
+        "description": "Create or update a base or derived node profile, validating inheritance and committed fleet preflight.",
         "id": "upsert-profile",
         "input_schema": {
           "$defs": {
@@ -18632,7 +18632,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft.",
+        "description": "Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit.",
         "id": "apply",
         "input_schema": {
           "additionalProperties": false,
@@ -18659,10 +18659,36 @@
               "x-ui": {
                 "bind": "draft"
               }
+            },
+            "expected_plan_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Expected Plan Id",
+              "x-ui": {
+                "format": "code",
+                "help": "Optional reviewed plan_id from `planner.simulate`."
+              }
+            },
+            "expected_topology_hash": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Expected Topology Hash",
+              "type": "string",
+              "x-ui": {
+                "format": "code",
+                "help": "Reviewed topology_hash from `planner.simulate`."
+              }
             }
           },
           "required": [
-            "draft_id"
+            "draft_id",
+            "expected_topology_hash"
           ],
           "title": "ApplyPlanInput",
           "type": "object"
@@ -18709,7 +18735,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Mint a single-use human approval token bound to the draft's exact plan_id and topology_hash.",
+        "description": "Mint a single-use human approval token bound to the draft's exact reviewed plan_id and topology_hash.",
         "id": "mint-approval",
         "input_schema": {
           "additionalProperties": false,
@@ -18720,10 +18746,36 @@
               "x-ui": {
                 "bind": "draft"
               }
+            },
+            "expected_plan_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Expected Plan Id",
+              "x-ui": {
+                "format": "code",
+                "help": "Optional reviewed plan_id from `planner.simulate`."
+              }
+            },
+            "expected_topology_hash": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Expected Topology Hash",
+              "type": "string",
+              "x-ui": {
+                "format": "code",
+                "help": "Reviewed topology_hash from `planner.simulate`."
+              }
             }
           },
           "required": [
-            "draft_id"
+            "draft_id",
+            "expected_topology_hash"
           ],
           "title": "MintApprovalInput",
           "type": "object"

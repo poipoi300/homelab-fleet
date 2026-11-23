@@ -45,6 +45,7 @@ def export_descriptors_document() -> list[dict[str, object]]:
 def _format_plan_text(plan: ExecutionPlan) -> str:
     lines = [
         f"Plan: {plan.plan_id} (draft={plan.draft_id}, rev={plan.committed_revision}, risk={plan.highest_risk})",
+        f"Topology hash: {plan.topology_hash}",
         f"Status: {'BLOCKED' if plan.blocked else 'READY'} | Cut vertices: {', '.join(plan.cut_vertices) or 'none'}",
     ]
     if plan.diagnostics:
@@ -87,16 +88,28 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
         await runtime.stop()
 
 
-async def _run_approve(draft_id: str, data_dir: Path | None) -> int:
+async def _run_approve(draft_id: str, topology_hash: str | None, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     await runtime.start()
     try:
         actor = getpass.getuser()
+        resolved_hash = topology_hash
+        if resolved_hash is None:
+            simulated = await runtime.invoke(
+                "planner",
+                "simulate",
+                {"draft_id": draft_id},
+                actor=actor,
+                channel="cli",
+                tier="full_operator",
+            )
+            assert isinstance(simulated, ExecutionPlan)
+            resolved_hash = simulated.topology_hash
         receipt = await runtime.invoke(
             "planner",
             "mint-approval",
-            {"draft_id": draft_id},
+            {"draft_id": draft_id, "expected_topology_hash": resolved_hash},
             actor=actor,
             channel="cli",
             tier="full_operator",
@@ -110,12 +123,30 @@ async def _run_approve(draft_id: str, data_dir: Path | None) -> int:
         await runtime.stop()
 
 
-async def _run_apply(draft_id: str, approval_token: str | None, actor: str, data_dir: Path | None) -> int:
+async def _run_apply(
+    draft_id: str,
+    approval_token: str | None,
+    topology_hash: str | None,
+    actor: str,
+    data_dir: Path | None,
+) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     await runtime.start()
     try:
-        payload: dict[str, JsonValue] = {"draft_id": draft_id}
+        resolved_hash = topology_hash
+        if resolved_hash is None:
+            simulated = await runtime.invoke(
+                "planner",
+                "simulate",
+                {"draft_id": draft_id},
+                actor=actor,
+                channel="cli",
+                tier="full_operator",
+            )
+            assert isinstance(simulated, ExecutionPlan)
+            resolved_hash = simulated.topology_hash
+        payload: dict[str, JsonValue] = {"draft_id": draft_id, "expected_topology_hash": resolved_hash}
         if approval_token is not None:
             payload["approval_token"] = approval_token
         result = await runtime.invoke(
@@ -170,10 +201,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     approve_cmd = sub.add_parser("approve", help="Mint an interactive single-use human approval token for a draft.")
     approve_cmd.add_argument("--draft-id", required=True)
+    approve_cmd.add_argument("--topology-hash", default=None, help="Pin approval strictly to a reviewed topology_hash.")
 
     apply_cmd = sub.add_parser("apply", help="Apply a staged draft through preflight and approval gates.")
     apply_cmd.add_argument("--draft-id", required=True)
     apply_cmd.add_argument("--approval-token", default=None)
+    apply_cmd.add_argument("--topology-hash", default=None, help="Pin apply strictly to a reviewed topology_hash.")
     apply_cmd.add_argument("--actor", default=getpass.getuser())
 
     mcp_cmd = sub.add_parser("mcp", help="Run the policy-gated MCP server on stdio.")
@@ -194,9 +227,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "plan":
         return asyncio.run(_run_plan(args.draft_id, args.format, args.data_dir))
     if args.command == "approve":
-        return asyncio.run(_run_approve(args.draft_id, args.data_dir))
+        return asyncio.run(_run_approve(args.draft_id, args.topology_hash, args.data_dir))
     if args.command == "apply":
-        return asyncio.run(_run_apply(args.draft_id, args.approval_token, args.actor, args.data_dir))
+        return asyncio.run(
+            _run_apply(args.draft_id, args.approval_token, args.topology_hash, args.actor, args.data_dir)
+        )
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":

@@ -18,6 +18,7 @@ from homelab_fleet.domain.topology import (
     TopologyGraph,
     TrueNasBladeConfig,
     UniFiSwitchConfig,
+    bounded_slug,
 )
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
@@ -299,7 +300,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             nodes=next_nodes,
             edges=graph.edges,
         )
-        draft_id = f"toggle-{node.id}-{int(time.time() * 1000)}"
+        draft_id = bounded_slug("toggle-", node.id, f"-{int(time.time() * 1000)}")
         draft = Draft(
             draft_id=draft_id,
             title=f"{'Enable' if request.enabled else 'Disable'} {node.label}",
@@ -323,7 +324,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 status=403,
             )
 
-        await self._topology.save_draft(draft)
+        await self._topology.save_draft(draft, create_only=True)
         try:
             await self._topology.commit_draft(
                 draft_id,

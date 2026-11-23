@@ -185,10 +185,12 @@ def _merge_dicts(
         elif (
             isinstance(existing, list)
             and isinstance(value, list)
-            and _is_keyed_list(existing)
+            and (not existing or _is_keyed_list(existing))
             and _is_keyed_list(value)
         ):
             result[key] = _merge_keyed_lists(existing, value, field_path, layer_kind, source_id, provenance)
+        elif existing is None and isinstance(value, list) and _is_keyed_list(value):
+            result[key] = _merge_keyed_lists([], value, field_path, layer_kind, source_id, provenance)
         else:
             _prune_provenance(provenance, field_path)
             result[key] = copy.deepcopy(value)

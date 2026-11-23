@@ -17,6 +17,7 @@ from homelab_fleet.domain.topology import (
     FleetNode,
     LinuxHostConfig,
     TrueNasBladeConfig,
+    parse_http_url,
     validate_hostname,
     validate_ip,
     validate_linux_user,
@@ -29,26 +30,55 @@ _SSH_PUBKEY_RE = re.compile(
     r"[A-Za-z0-9+/=]{16,}(?: [^\r\n\x00-\x1f\x7f]+)?$"
 )
 _SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$")
-# Strict RFC 3986 allowlist with zero shell metacharacters ($, `, ;, |, &, quotes, spaces).
-_HTTPS_REPO_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/[A-Za-z0-9._/@~+-]+$")
-_HUB_URL_RE = re.compile(r"^(https?)://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(?:/[A-Za-z0-9._/-]*)?$")
+_DEBIAN_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,127}$")
+_SAFE_URL_PATH_RE = re.compile(r"^(?:/[A-Za-z0-9._/@~+-]*)?$")
+_REQUIRED_BOOTSTRAP_PACKAGES: tuple[str, ...] = ("ca-certificates", "curl", "git", "openssl", "wireguard-tools")
 
 
 class BundleSecurityError(ValueError):
     """Raised when a provisioning bundle would leak long-lived secret material."""
 
 
+def _validate_url_host_and_port(url: str, *, label: str, allowed_schemes: frozenset[str], require_path: bool) -> str:
+    _scheme, _host, _port, path, query, fragment = parse_http_url(url, label, allowed_schemes=allowed_schemes)
+    if query or fragment:
+        raise ValueError(f"invalid {label} {url!r}: query strings and fragments are not permitted")
+    if require_path and (not path or path == "/"):
+        raise ValueError(f"invalid {label} {url!r}: repository path is required")
+    if not _SAFE_URL_PATH_RE.fullmatch(path):
+        raise ValueError(f"invalid {label} {url!r}: path contains disallowed characters")
+    return url
+
+
 def validate_hub_url(value: str) -> str:
     """Validate an HTTPS hub URL (or loopback HTTP for local development/testing)."""
-    validate_no_control_chars(value, "hub_url")
     trimmed = value.rstrip("/")
-    match = _HUB_URL_RE.fullmatch(trimmed)
-    if not match:
-        raise ValueError(f"invalid hub_url {value!r}")
-    scheme, host = match.group(1), match.group(2)
-    if scheme == "http" and host not in {"127.0.0.1", "localhost"}:
+    scheme, host, _port, _path, _query, _fragment = parse_http_url(
+        trimmed, label="hub_url", allowed_schemes=frozenset({"http", "https"})
+    )
+    _validate_url_host_and_port(
+        trimmed, label="hub_url", allowed_schemes=frozenset({"http", "https"}), require_path=False
+    )
+    if scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("hub_url must use https:// (or loopback http:// for local testing)")
     return trimmed
+
+
+def _validate_debian_packages(packages: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for pkg in packages:
+        validate_no_control_chars(pkg, "packages")
+        if not _DEBIAN_PACKAGE_RE.fullmatch(pkg):
+            raise ValueError(f"invalid Debian package name {pkg!r} (must match ^[a-z0-9][a-z0-9+.-]{{0,127}}$)")
+        if pkg not in seen:
+            seen.add(pkg)
+            cleaned.append(pkg)
+    for required in _REQUIRED_BOOTSTRAP_PACKAGES:
+        if required not in seen:
+            seen.add(required)
+            cleaned.append(required)
+    return cleaned
 
 
 class EnrollmentTicket(BaseModel):
@@ -114,9 +144,12 @@ class BundleRequest(BaseModel):
     @field_validator("dotfiles_repo_url")
     @classmethod
     def _check_repo_url(cls, value: str) -> str:
-        if not _HTTPS_REPO_URL_RE.fullmatch(value):
-            raise ValueError("dotfiles_repo_url must be an RFC 3986 https:// repository URL without shell characters")
-        return value
+        return _validate_url_host_and_port(
+            value,
+            label="dotfiles_repo_url",
+            allowed_schemes=frozenset({"https"}),
+            require_path=True,
+        )
 
     @field_validator("ssh_authorized_keys")
     @classmethod
@@ -177,28 +210,32 @@ def _dump_yaml(document: object) -> str:
 
 
 def _parse_tls_target(hub_url: str) -> tuple[bool, str, str]:
-    match = _HUB_URL_RE.fullmatch(hub_url)
-    assert match is not None
-    is_https = match.group(1) == "https"
-    host = match.group(2)
-    port = match.group(3) or ("443" if is_https else "80")
-    return is_https, host, f"{host}:{port}"
+    scheme, host, port, _path, _query, _fragment = parse_http_url(hub_url, "hub_url")
+    is_https = scheme == "https"
+    effective_port = port or (443 if is_https else 80)
+    connect_host = f"[{host}]" if ":" in host else host
+    return is_https, host, f"{connect_host}:{effective_port}"
 
 
 def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
     is_https, host, connect_target = _parse_tls_target(hub_url)
     if not is_https:
-        return "# Loopback HTTP test hub URL; TLS certificate pinning skipped.\n"
+        return "CURL_TLS_ARGS=()\n# Loopback HTTP test hub URL; TLS certificate pinning skipped.\n"
     return (
         f"HUB_TLS_HOST={shlex.quote(host)}\n"
         f"HUB_TLS_CONNECT={shlex.quote(connect_target)}\n"
         f"HUB_CERT_SHA256={shlex.quote(cert_sha256)}\n"
-        'PEER_CERT_SHA=$(openssl s_client -connect "$HUB_TLS_CONNECT" -servername "$HUB_TLS_HOST" '
-        "</dev/null 2>/dev/null | openssl x509 -outform DER | sha256sum | awk '{print $1}')\n"
+        'openssl s_client -showcerts -connect "$HUB_TLS_CONNECT" -servername "$HUB_TLS_HOST" '
+        "</dev/null 2>/dev/null | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' > \"$TLS_DIR/chain.pem\"\n"
+        'test -s "$TLS_DIR/chain.pem"\n'
+        'openssl x509 -in "$TLS_DIR/chain.pem" -out "$TLS_DIR/leaf.pem"\n'
+        "PEER_CERT_SHA=$(openssl x509 -in \"$TLS_DIR/leaf.pem\" -outform DER | sha256sum | awk '{print $1}')\n"
         'if [[ "$PEER_CERT_SHA" != "$HUB_CERT_SHA256" ]]; then\n'
         '  echo "Hub TLS certificate fingerprint mismatch" >&2\n'
         "  exit 1\n"
         "fi\n"
+        'openssl x509 -in "$TLS_DIR/leaf.pem" -pubkey -noout > "$TLS_DIR/pubkey.pem"\n'
+        'CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
     )
 
 
@@ -250,7 +287,9 @@ def build_usb_bundle(
             _resolved_str(resolved, "arcus_profile", node.config.arcus_profile or resolved.profile_id),
             "arcus_profile",
         )
-        packages = _resolved_str_list(resolved, "packages", ["curl", "git", "ca-certificates", "wireguard-tools"])
+        packages = _validate_debian_packages(
+            _resolved_str_list(resolved, "packages", list(_REQUIRED_BOOTSTRAP_PACKAGES))
+        )
 
         bootstrap_sh = (
             "#!/usr/bin/env bash\n"
@@ -265,7 +304,8 @@ def build_usb_bundle(
             'ENROLLMENT_FILE="/etc/homelab-fleet/enrollment.json"\n'
             'test -f "$ENROLLMENT_FILE"\n'
             "tmp=$(mktemp)\n"
-            'trap "rm -f $tmp" EXIT\n'
+            "TLS_DIR=$(mktemp -d)\n"
+            'trap \'rm -rf "$tmp" "$TLS_DIR"\' EXIT\n'
             'curl -fsSL "$ARCUS_URL" -o "$tmp"\n'
             'printf "%s  %s\\n" "$ARCUS_SHA256" "$tmp" | sha256sum -c -\n'
             'install -m 0755 "$tmp" /usr/local/bin/arcus\n'
@@ -275,18 +315,22 @@ def build_usb_bundle(
             "  wg genkey | tee /etc/wireguard/private.key | wg pubkey > /etc/wireguard/public.key\n"
             "fi\n"
             "WG_PUBKEY=$(cat /etc/wireguard/public.key)\n"
+            'SSH_HOME=$(getent passwd "$SSH_USER" | cut -d: -f6 || true)\n'
+            'if [[ -z "$SSH_HOME" ]]; then\n'
+            '  if [[ "$SSH_USER" == "root" ]]; then SSH_HOME="/root"; else SSH_HOME="/home/${SSH_USER}"; fi\n'
+            "fi\n"
             "su - \"$SSH_USER\" -s /bin/bash -c 'mkdir -p ~/.local/share/arcus ~/.config/systemd/user'\n"
             'su - "$SSH_USER" -s /bin/bash -c '
             '\'test -d ~/.dotfiles || git clone --depth=1 -- "$1" ~/.dotfiles\' _ "$DOTFILES_URL"\n'
             'su - "$SSH_USER" -s /bin/bash -c \'arcus profile select -- "$1" || true\' _ "$ARCUS_PROFILE"\n'
-            "cat <<'UNIT' > \"/home/${SSH_USER}/.config/systemd/user/agents-sync.service\"\n"
+            "cat <<'UNIT' > \"${SSH_HOME}/.config/systemd/user/agents-sync.service\"\n"
             "[Unit]\n"
             "Description=Sync ~/.agents configuration from dotfiles repo\n"
             "[Service]\n"
             "Type=oneshot\n"
             "ExecStart=/usr/bin/git -C %h/.dotfiles pull --ff-only\n"
             "UNIT\n"
-            "cat <<'TIMER' > \"/home/${SSH_USER}/.config/systemd/user/agents-sync.timer\"\n"
+            "cat <<'TIMER' > \"${SSH_HOME}/.config/systemd/user/agents-sync.timer\"\n"
             "[Unit]\n"
             "Description=Periodic user-space ~/.agents sync\n"
             "[Timer]\n"
@@ -295,13 +339,13 @@ def build_usb_bundle(
             "[Install]\n"
             "WantedBy=timers.target\n"
             "TIMER\n"
-            'chown -R "${SSH_USER}:${SSH_USER}" "/home/${SSH_USER}/.config/systemd"\n'
+            'chown -R "${SSH_USER}:${SSH_USER}" "${SSH_HOME}/.config/systemd"\n'
             f"{tls_pin_check}"
             "ENROLL_PAYLOAD=$(python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
             'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"], '
             '"wireguard_public_key": sys.argv[3]}))\' "$ENROLLMENT_FILE" "$NODE_ID" "$WG_PUBKEY")\n'
-            'curl -fsSL -X POST "${HUB_URL}/api/enroll" \\\n'
+            'curl -fsSL ${CURL_TLS_ARGS[@]+"${CURL_TLS_ARGS[@]}"} -X POST "${HUB_URL}/api/enroll" \\\n'
             '  -H "content-type: application/json" \\\n'
             '  -d "$ENROLL_PAYLOAD"\n'
             'shred -u "$ENROLLMENT_FILE" 2>/dev/null || rm -f "$ENROLLMENT_FILE"\n'
@@ -413,6 +457,8 @@ def build_usb_bundle(
             'BUNDLE_DIR="$(cd "$(dirname "$0")/.." && pwd)"\n'
             'ENROLLMENT_FILE="${BUNDLE_DIR}/enrollment.json"\n'
             'test -f "$ENROLLMENT_FILE"\n'
+            "TLS_DIR=$(mktemp -d)\n"
+            "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
             "midclt call system.general.update \"$(python3 -c 'import json,sys; "
             'print(json.dumps({"hostname": sys.argv[1]}))\' "$BLADE_HOSTNAME")" >/dev/null\n'
             f"{tls_pin_check}"
@@ -420,7 +466,7 @@ def build_usb_bundle(
             "'import json,sys; d=json.load(open(sys.argv[1])); "
             'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"]}))\' '
             '"$ENROLLMENT_FILE" "$NODE_ID")\n'
-            'curl -fsSL -X POST "${HUB_URL}/api/enroll" \\\n'
+            'curl -fsSL ${CURL_TLS_ARGS[@]+"${CURL_TLS_ARGS[@]}"} -X POST "${HUB_URL}/api/enroll" \\\n'
             '  -H "content-type: application/json" \\\n'
             '  -d "$ENROLL_PAYLOAD"\n'
             'rm -f "$ENROLLMENT_FILE"\n'

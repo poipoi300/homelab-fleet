@@ -45,6 +45,18 @@ export class ApiError extends Error {
   }
 }
 
+export function safeHttpUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    // Reject malformed URLs.
+  }
+  return null;
+}
+
 export function applyStreamMessage(
   current: FleetStates,
   message: StreamMessage,
@@ -65,19 +77,23 @@ export function applyStreamMessage(
     if (message.patch.rev !== existing.rev + 1) {
       return { states: current, needsResync: true };
     }
-    const patched = applyPatch(
-      structuredClone(existing.state),
-      message.patch.ops as unknown as Operation[],
-      false,
-      false,
-    ).newDocument;
-    return {
-      states: {
-        ...current,
-        [message.patch.service]: { rev: message.patch.rev, state: patched },
-      },
-      needsResync: false,
-    };
+    try {
+      const patched = applyPatch(
+        structuredClone(existing.state),
+        message.patch.ops as unknown as Operation[],
+        false,
+        false,
+      ).newDocument;
+      return {
+        states: {
+          ...current,
+          [message.patch.service]: { rev: message.patch.rev, state: patched },
+        },
+        needsResync: false,
+      };
+    } catch {
+      return { states: current, needsResync: true };
+    }
   }
   return { states: current, needsResync: false };
 }

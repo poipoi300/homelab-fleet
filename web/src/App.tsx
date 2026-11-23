@@ -90,12 +90,52 @@ export function App({
   const [states, setStates] = useState<FleetStates>(initialStates);
   const statesRef = useRef<FleetStates>(initialStates);
   const [plansByDraft, setPlansByDraft] = useState<Record<string, ExecutionPlan>>({});
+  const [staleDraftIds, setStaleDraftIds] = useState<string[]>([]);
+  const draftSignaturesRef = useRef<Record<string, string>>({});
   const [descriptors, setDescriptors] = useState<ServiceDescriptor[]>(initialDescriptors);
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>(initialConfigs);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     statesRef.current = states;
+    const rawDrafts = (states.topology?.state as Partial<TopologyState> | undefined)?.drafts ?? [];
+    const nextSigs: Record<string, string> = {};
+    const changed: string[] = [];
+    for (const draft of rawDrafts) {
+      const sig = JSON.stringify({ base_revision: draft.base_revision, graph: draft.graph });
+      nextSigs[draft.draft_id] = sig;
+      const prevSig = draftSignaturesRef.current[draft.draft_id];
+      if (prevSig !== undefined && prevSig !== sig) {
+        changed.push(draft.draft_id);
+      }
+    }
+    for (const oldId of Object.keys(draftSignaturesRef.current)) {
+      if (!(oldId in nextSigs)) {
+        changed.push(oldId);
+      }
+    }
+    draftSignaturesRef.current = nextSigs;
+    if (changed.length > 0) {
+      setPlansByDraft((prev) => {
+        let mutated = false;
+        const next = { ...prev };
+        for (const id of changed) {
+          if (id in next) {
+            delete next[id];
+            mutated = true;
+          }
+        }
+        return mutated ? next : prev;
+      });
+      setStaleDraftIds((prev) => {
+        const next = new Set(prev);
+        for (const id of changed) {
+          if (id in nextSigs) next.add(id);
+          else next.delete(id);
+        }
+        return Array.from(next);
+      });
+    }
   }, [states]);
 
   useEffect(() => {
@@ -110,7 +150,12 @@ export function App({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (
+        target &&
+        (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
       if (event.key === "[") setSidebarOpen((open) => !open);
     };
     window.addEventListener("keydown", onKeyDown);
@@ -151,6 +196,16 @@ export function App({
         const result = applyStreamMessage(statesRef.current, message);
         statesRef.current = result.states;
         setStates(result.states);
+        if (message.kind === "event" && message.event.type === "service.config_reloaded") {
+          const svcId = message.event.service;
+          void fetchServiceConfig(svcId)
+            .then((cfg) => {
+              if (!closed) setConfigs((prev) => ({ ...prev, [svcId]: cfg }));
+            })
+            .catch(() => {
+              // Ignore transient config sync failures during reconnect.
+            });
+        }
         if (result.needsResync && socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ kind: "resync" }));
         }
@@ -195,22 +250,22 @@ export function App({
   };
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900 transition-colors duration-150 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="flex min-h-screen bg-[var(--fleet-bg)] text-[var(--fleet-text)] transition-colors duration-150">
       {sidebarOpen ? (
         <aside
           id="operator-sidebar"
           aria-label="Operator navigation"
-          className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900/90"
+          className="flex w-60 shrink-0 flex-col border-r border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-3"
         >
           <div className="flex items-center justify-between px-2 py-1.5">
-            <span className="font-mono text-xs font-semibold tracking-wider text-slate-800 uppercase dark:text-zinc-200">
+            <span className="font-mono text-xs font-semibold tracking-wider text-[var(--fleet-text)] uppercase">
               homelab-fleet
             </span>
             <button
               type="button"
               aria-label="Close sidebar"
               onClick={() => setSidebarOpen(false)}
-              className="rounded p-1 text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              className="rounded p-1 text-[var(--fleet-muted)] transition-colors duration-150 hover:bg-slate-100 hover:text-[var(--fleet-text)] dark:hover:bg-zinc-800"
             >
               <X className="h-4 w-4" />
             </button>
@@ -227,8 +282,8 @@ export function App({
                   onClick={() => setActiveView(item.id)}
                   className={
                     current
-                      ? "flex items-center gap-2.5 rounded-md bg-slate-200/80 px-2.5 py-2 text-left text-sm font-medium text-slate-950 dark:bg-zinc-800 dark:text-zinc-50"
-                      : "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-slate-600 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-100"
+                      ? "flex items-center gap-2.5 rounded-md bg-slate-200/80 px-2.5 py-2 text-left text-sm font-medium text-[var(--fleet-text)] dark:bg-zinc-800"
+                      : "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-[var(--fleet-muted)] transition-colors duration-150 hover:bg-slate-100 hover:text-[var(--fleet-text)] dark:hover:bg-zinc-800/60"
                   }
                 >
                   <Icon aria-hidden className="h-4 w-4" />
@@ -241,22 +296,20 @@ export function App({
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center justify-between border-b border-slate-200 bg-white/80 px-4 py-3 dark:border-zinc-900 dark:bg-zinc-950">
+        <header className="flex items-center justify-between border-b border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-4 py-3">
           <div className="flex items-center gap-3">
             <button
               type="button"
               aria-label="Toggle operator sidebar"
-              aria-controls="operator-sidebar"
+              aria-controls={sidebarOpen ? "operator-sidebar" : undefined}
               aria-expanded={sidebarOpen}
               onClick={() => setSidebarOpen((open) => !open)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fleet-text)] transition-colors duration-150 hover:border-slate-400 dark:hover:border-zinc-700"
             >
               <Menu aria-hidden className="h-4 w-4" />
               <span>Menu</span>
             </button>
-            <span className="font-mono text-xs text-slate-500 dark:text-zinc-400">
-              homelab-fleet
-            </span>
+            <span className="font-mono text-xs text-[var(--fleet-muted)]">homelab-fleet</span>
             {connectionState === "reconnecting" ? (
               <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
                 reconnecting
@@ -343,6 +396,7 @@ export function App({
               drafts={topologyState.drafts ?? []}
               lastPlan={plannerState.last_plan ?? null}
               plansByDraft={plansByDraft}
+              staleDraftIds={staleDraftIds}
               onCreateDraft={async (draftId, title) => {
                 setError(null);
                 await callServiceAction("topology", "create-draft", {
@@ -357,18 +411,23 @@ export function App({
                   draft_id: draftId,
                 });
                 setPlansByDraft((prev) => ({ ...prev, [draftId]: plan }));
+                setStaleDraftIds((prev) => prev.filter((id) => id !== draftId));
                 return plan;
               }}
-              onMintApproval={async (draftId) => {
+              onMintApproval={async (draftId, expectedTopologyHash, expectedPlanId) => {
                 setError(null);
                 return await callServiceAction<ApprovalReceipt>("planner", "mint-approval", {
                   draft_id: draftId,
+                  expected_topology_hash: expectedTopologyHash,
+                  expected_plan_id: expectedPlanId,
                 });
               }}
-              onApply={async (draftId, approvalToken) => {
+              onApply={async (draftId, expectedTopologyHash, expectedPlanId, approvalToken) => {
                 setError(null);
                 const result = await callServiceAction<ApplyResult>("planner", "apply", {
                   draft_id: draftId,
+                  expected_topology_hash: expectedTopologyHash,
+                  expected_plan_id: expectedPlanId,
                   ...(approvalToken ? { approval_token: approvalToken } : {}),
                 });
                 invalidateDraftPlan(draftId);

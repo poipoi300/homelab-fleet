@@ -62,6 +62,14 @@ class MintApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    expected_topology_hash: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        json_schema_extra=ui(format="code", help="Reviewed topology_hash from `planner.simulate`."),
+    )
+    expected_plan_id: str | None = Field(
+        default=None,
+        json_schema_extra=ui(format="code", help="Optional reviewed plan_id from `planner.simulate`."),
+    )
 
 
 class ApprovalReceipt(BaseModel):
@@ -78,6 +86,14 @@ class ApplyPlanInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    expected_topology_hash: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        json_schema_extra=ui(format="code", help="Reviewed topology_hash from `planner.simulate`."),
+    )
+    expected_plan_id: str | None = Field(
+        default=None,
+        json_schema_extra=ui(format="code", help="Optional reviewed plan_id from `planner.simulate`."),
+    )
     approval_token: str | None = Field(
         default=None,
         json_schema_extra=ui(
@@ -141,15 +157,41 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self.set_state(PlannerState(last_plan=plan, applied_count=self._applied_count))
         return plan
 
+    @staticmethod
+    def _assert_reviewed_plan(
+        plan: ExecutionPlan,
+        *,
+        expected_topology_hash: str,
+        expected_plan_id: str | None,
+    ) -> None:
+        if plan.topology_hash != expected_topology_hash:
+            raise ActionError(
+                f"draft {plan.draft_id!r} changed after review "
+                f"(expected topology_hash {expected_topology_hash[:12]}..., current {plan.topology_hash[:12]}...); "
+                "re-run fleet plan before approving or applying",
+                status=409,
+            )
+        if expected_plan_id is not None and plan.plan_id != expected_plan_id:
+            raise ActionError(
+                f"plan_id mismatch for draft {plan.draft_id!r} "
+                f"(expected {expected_plan_id!r}, current {plan.plan_id!r}); re-run fleet plan",
+                status=409,
+            )
+
     @action(title="Approve critical plan", confirm=True, min_tier="full_operator", interactive_only=True)
     async def mint_approval(self, request: MintApprovalInput) -> ApprovalReceipt:
-        """Mint a single-use human approval token bound to the draft's exact plan_id and topology_hash."""
+        """Mint a single-use human approval token bound to the draft's exact reviewed plan_id and topology_hash."""
         ctx = current_invocation()
         if ctx is not None and ctx.channel == "mcp":
             raise ActionError(
                 "human approval tokens must be minted interactively from UI or CLI, never MCP", status=403
             )
         _draft, plan = await self._build_plan_fresh(request.draft_id)
+        self._assert_reviewed_plan(
+            plan,
+            expected_topology_hash=request.expected_topology_hash,
+            expected_plan_id=request.expected_plan_id,
+        )
         if plan.blocked:
             raise ActionError("cannot approve a blocked plan with preflight errors", status=409)
         issued_by = ctx.actor.strip() if ctx is not None and ctx.actor.strip() else "operator"
@@ -186,15 +228,24 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         if str(row["plan_id"]) != plan.plan_id or str(row["topology_hash"]) != plan.topology_hash:
             raise ActionError("approval token does not match this plan revision or topology hash", status=409)
         ctx = current_invocation()
-        if ctx is not None and ctx.channel == "mcp" and str(row["issued_by"]) == ctx.actor:
+        if (
+            ctx is not None
+            and ctx.channel == "mcp"
+            and str(row["issued_by"]).strip().lower() == ctx.actor.strip().lower()
+        ):
             raise ActionError("MCP caller cannot approve its own plan", status=403)
         return token_hash
 
     @action(title="Apply staged draft", confirm=True, min_tier="apply_safe")
     async def apply(self, request: ApplyPlanInput) -> ApplyResult:
-        """Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft."""
+        """Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit."""
         async with self._apply_lock:
             draft, plan = await self._build_plan_fresh(request.draft_id)
+            self._assert_reviewed_plan(
+                plan,
+                expected_topology_hash=request.expected_topology_hash,
+                expected_plan_id=request.expected_plan_id,
+            )
             all_steps = plan.all_steps()
             ctx = current_invocation()
             if ctx is not None and ctx.tier == "apply_safe":
@@ -218,6 +269,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 )
 
             token_hash: str | None = None
+            forbid_actor_norm: str | None = None
             if plan.highest_risk in {"high", "control_plane_critical"}:
                 if not request.approval_token:
                     raise ActionError(
@@ -225,6 +277,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                         status=403,
                     )
                 token_hash = await self._verify_approval(request.approval_token, plan)
+                if ctx is not None and ctx.channel == "mcp":
+                    forbid_actor_norm = ctx.actor.strip().lower()
 
             committed = await self._topology.commit_draft(
                 draft.draft_id,
@@ -232,6 +286,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 expected_topology_hash=plan.topology_hash,
                 approval_token_hash=token_hash,
                 approval_plan_id=plan.plan_id,
+                forbid_actor_norm=forbid_actor_norm,
             )
 
             steps = len(all_steps)
