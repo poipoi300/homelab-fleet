@@ -167,7 +167,8 @@ export function PlanView({
         </h2>
         {drafts.length === 0 ? (
           <p className="mt-2 text-xs text-[var(--fleet-muted)]">
-            No staged drafts yet. Create a draft above or via CLI/MCP (`topology__create_draft`).
+            No staged drafts yet. Create a draft above or via CLI/MCP (
+            <code className="font-mono text-[var(--fleet-text)]">topology__create_draft</code>).
           </p>
         ) : (
           <ul className="mt-3 divide-y divide-[var(--fleet-border)]">

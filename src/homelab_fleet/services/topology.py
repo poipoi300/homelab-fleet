@@ -12,7 +12,7 @@ from homelab_fleet.core.db import ApprovalConsumedError, TopologyConflictError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
-from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error
+from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error, scrub_identifier
 from homelab_fleet.domain.seed import default_topology
 from homelab_fleet.domain.topology import (
     Draft,
@@ -150,7 +150,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     def get_draft(self, draft_id: str) -> Draft:
         draft = self._drafts.get(draft_id)
         if draft is None:
-            raise ActionError(f"unknown draft {draft_id!r}", status=404)
+            raise ActionError(f"unknown draft {scrub_identifier(draft_id)}", status=404)
         return draft
 
     def _publish(self) -> None:
@@ -272,6 +272,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         self,
         draft_id: str,
         *,
+        expected_revision: int | None = None,
         expected_graph: TopologyGraph | None = None,
         expected_topology_hash: str | None = None,
         expected_profile_version: int | None = None,
@@ -281,17 +282,18 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     ) -> TopologyGraph:
         await self.reload_from_db()
         draft = self.get_draft(draft_id)
-        if draft.base_revision != self._committed.revision:
+        target_rev = expected_revision if expected_revision is not None else draft.base_revision
+        if draft.base_revision != self._committed.revision or target_rev != self._committed.revision:
             raise ActionError(
-                f"draft {draft_id!r} targets revision {draft.base_revision}, "
+                f"draft {scrub_identifier(draft_id)} targets revision {draft.base_revision}, "
                 f"but committed revision is {self._committed.revision}",
                 status=409,
             )
         graph_to_commit = expected_graph if expected_graph is not None else draft.graph
-        next_graph = graph_to_commit.model_copy(update={"revision": self._committed.revision + 1})
+        next_graph = graph_to_commit.model_copy(update={"revision": target_rev + 1})
         try:
             await self.runtime.db.commit_topology_atomic(
-                expected_revision=draft.base_revision,
+                expected_revision=target_rev,
                 next_graph_json=next_graph.model_dump_json(),
                 draft_id=draft_id,
                 expected_draft_hash=expected_topology_hash,
@@ -494,7 +496,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         """Discard a staged draft without affecting committed state."""
         await self.reload_from_db()
         if request.draft_id not in self._drafts:
-            raise ActionError(f"unknown draft {request.draft_id!r}", status=404)
+            raise ActionError(f"unknown draft {scrub_identifier(request.draft_id)}", status=404)
         self._drafts.pop(request.draft_id)
         await self.runtime.db.kv_delete("drafts", request.draft_id)
         self._publish()

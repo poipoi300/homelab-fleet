@@ -16,6 +16,8 @@ from typing import Any
 import aiosqlite
 from pydantic import BaseModel, ConfigDict, JsonValue
 
+from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text
+
 SqlParams = Sequence[Any] | dict[str, Any]
 
 
@@ -31,8 +33,9 @@ class EnrollmentError(Exception):
     """Raised when an enrollment token fails verification or atomic consumption."""
 
     def __init__(self, message: str, *, status: int = 403) -> None:
-        super().__init__(message)
-        self.message = message
+        safe = scrub_secrets_in_text(message)
+        super().__init__(safe)
+        self.message = safe
         self.status = status
 
 
@@ -245,7 +248,7 @@ class Database:
                 ) as cursor:
                     ver_row = await cursor.fetchone()
                 raw_ver = None if ver_row is None else json.loads(ver_row["value"])
-                prof_ver = int(raw_ver) if isinstance(raw_ver, int) else 0
+                prof_ver = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
 
                 await self._read_connection.execute("COMMIT")
                 return committed, drafts, profiles, mixins, prof_ver
@@ -596,7 +599,7 @@ class Database:
                         None,
                     )
                     if target_node is None:
-                        raise EnrollmentError(f"unknown node {node_id!r}", status=404)
+                        raise EnrollmentError(f"unknown node {scrub_identifier(node_id)}", status=404)
                     if expected_node_kind is not None:
                         actual_kind = (target_node.get("config") or {}).get("kind")
                         if actual_kind != expected_node_kind:
@@ -669,7 +672,7 @@ class Database:
                     committed_doc = json.loads(topo_row["value"])
                     committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
                     if not any(isinstance(n, dict) and n.get("id") == node_id for n in committed_nodes):
-                        raise EnrollmentError(f"unknown node {node_id!r}", status=404)
+                        raise EnrollmentError(f"unknown node {scrub_identifier(node_id)}", status=404)
                 rev_cursor = await self._connection.execute(
                     "UPDATE enrollment_tokens SET revoked_at = ? "
                     "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",

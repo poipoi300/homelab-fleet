@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { App } from "@/App";
 import {
   ApiError,
@@ -43,6 +44,25 @@ import { SettingsView } from "@/views/SettingsView";
 
 const ORIGINAL_FETCH = globalThis.fetch;
 const ORIGINAL_WS = globalThis.WebSocket;
+
+function ControlledVlanForm() {
+  const [val, setVal] = useState<Record<string, unknown>>({ vlans: [1, 10] });
+  return (
+    <div>
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            vlans: { type: "array", items: { type: "integer" } },
+          },
+        }}
+        value={val}
+        onChange={(next) => setVal(next)}
+      />
+      <span data-testid="controlled-vlans">{JSON.stringify(val.vlans)}</span>
+    </div>
+  );
+}
 
 afterEach(() => {
   cleanup();
@@ -583,7 +603,7 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     expect(nullable.nullable).toBe(true);
     expect(nullable.schema.type).toBe("string");
 
-    expect(labelOf("host_node_id", { title: "Host Node Id" })).toBe("Host node id");
+    expect(labelOf("host_node_id", { title: "Host Node Id" })).toBe("Host node ID");
     expect(labelOf("host_node_id", { title: "Custom Host Title" })).toBe("Custom Host Title");
     expect(toneFor({ "x-ui": { tones: { online: "good" } } }, "online")).toBe("good");
     expect(toneFor({}, "online")).toBe("neutral");
@@ -650,7 +670,7 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     fireEvent.blur(tagsInput);
     expect(latest.tags).toEqual(["ai", "local"]);
 
-    const vlansInput = screen.getByLabelText("Vlans");
+    const vlansInput = screen.getByLabelText("VLANs");
     fireEvent.change(vlansInput, { target: { value: "1, 20, 30" } });
     fireEvent.keyDown(vlansInput, { key: "Enter" });
     expect(latest.vlans).toEqual([1, 20, 30]);
@@ -1203,16 +1223,16 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       />,
     );
     // Clearing nullable string emits null, not ""
-    fireEvent.change(screen.getByLabelText("Dhcp range start"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("DHCP range start"), { target: { value: "" } });
     expect(formVal.dhcp_range_start).toBeNull();
 
-    // Expanding advanced reveals "Api secret" (NOT "SecretRef") with real provider + ref inputs
+    // Expanding advanced reveals "API secret" (NOT "SecretRef") with real provider + ref inputs
     fireEvent.click(screen.getByText(/Show advanced/));
     expect(screen.queryByText("SecretRef")).toBeNull();
-    const refInput = screen.getByLabelText("Api secret ref") as HTMLInputElement;
+    const refInput = screen.getByLabelText("API secret ref") as HTMLInputElement;
     expect(refInput.value).toBe("bw://homelab/unifi/api");
     expect(refInput.value).not.toContain("[object Object]");
-    fireEvent.change(screen.getByLabelText("Api secret provider"), {
+    fireEvent.change(screen.getByLabelText("API secret provider"), {
       target: { value: "onepassword" },
     });
     expect(formVal.api_secret).toEqual({ provider: "onepassword", ref: "bw://homelab/unifi/api" });
@@ -1225,7 +1245,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         }}
       />,
     );
-    fireEvent.change(screen.getByLabelText("Api secret ref"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("API secret ref"), { target: { value: "" } });
     expect(formVal.api_secret).toBeNull();
     cleanup();
 
@@ -1413,13 +1433,13 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       target: { value: "blade-draft" },
     });
     // Provider dropdown honors enum_labels ("Bitwarden Vault", "Environment Var")
-    const providerSelect = screen.getByLabelText("Api secret provider") as HTMLSelectElement;
+    const providerSelect = screen.getByLabelText("API secret provider") as HTMLSelectElement;
     expect(providerSelect.options[0]?.text).toBe("Bitwarden Vault");
     fireEvent.change(providerSelect, { target: { value: "env" } });
     expect(providerSelect.value).toBe("env");
     // Switching to another truenas_blade node resets SecretRef provider state via key
     fireEvent.click(screen.getByText("Blade 2"));
-    expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe(
+    expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe(
       "bitwarden",
     );
     // Switching between two drafts with the SAME node selected also resets SecretRef provider state
@@ -1436,12 +1456,12 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         }}
       />,
     );
-    fireEvent.change(screen.getByLabelText("Api secret provider"), { target: { value: "env" } });
-    expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe("env");
+    fireEvent.change(screen.getByLabelText("API secret provider"), { target: { value: "env" } });
+    expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe("env");
     fireEvent.change(screen.getByLabelText("Active graph source"), {
       target: { value: "blade-draft-2" },
     });
-    expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe(
+    expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe(
       "bitwarden",
     );
     // Exercise dns_record record_type/target_ip and http_upstream checkboxes
@@ -1520,13 +1540,13 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.change(screen.getByLabelText("Active graph source"), {
       target: { value: "demo-draft" },
     });
-    const ipInput = screen.getByLabelText("Management ip") as HTMLInputElement;
+    const ipInput = screen.getByLabelText("Management IP") as HTMLInputElement;
     fireEvent.change(ipInput, { target: { value: "192.168.2.25" } });
     fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Updated brain-1"),
     );
-    expect((screen.getByLabelText("Management ip") as HTMLInputElement).value).toBe("192.168.2.25");
+    expect((screen.getByLabelText("Management IP") as HTMLInputElement).value).toBe("192.168.2.25");
     cleanup();
 
     // 4. PlanView refuses stale lastPlan when draft topology_hash mismatches (e.g. external edit + reload)
@@ -2002,7 +2022,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         onChange={() => {}}
       />,
     );
-    expect((screen.getByLabelText("Ssh port") as HTMLInputElement).required).toBe(true);
+    expect((screen.getByLabelText("SSH port") as HTMLInputElement).required).toBe(true);
     expect((screen.getByLabelText("Optional port") as HTMLInputElement).required).toBe(false);
     cleanup();
 
@@ -2021,7 +2041,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         onChange={onArrayChange}
       />,
     );
-    const vlanInput = screen.getByLabelText("Vlans") as HTMLInputElement;
+    const vlanInput = screen.getByLabelText("VLANs") as HTMLInputElement;
     fireEvent.change(vlanInput, { target: { value: "1, INVALID, 10abc, 10, 20" } });
     fireEvent.blur(vlanInput);
     expect(vlanInput.value).toBe("1, 10, 20");
@@ -2750,7 +2770,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.change(screen.getByLabelText("Active graph source"), {
       target: { value: "inflight-d" },
     });
-    const ipInput = screen.getByLabelText("Management ip") as HTMLInputElement;
+    const ipInput = screen.getByLabelText("Management IP") as HTMLInputElement;
     fireEvent.change(ipInput, { target: { value: "192.168.2.9" } });
     fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
     await waitFor(() => expect(resolveSave).not.toBeNull());
@@ -3173,7 +3193,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.change(screen.getByLabelText("Active graph source"), {
       target: { value: "ooo-draft" },
     });
-    const ipField = screen.getByLabelText("Management ip") as HTMLInputElement;
+    const ipField = screen.getByLabelText("Management IP") as HTMLInputElement;
     // Dispatch Save #1 (192.168.2.41), then Save #2 (192.168.2.42) concurrently
     fireEvent.change(ipField, { target: { value: "192.168.2.41" } });
     fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
@@ -3509,27 +3529,24 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.getByText("r1-c1-ipmi")).toBeTruthy();
     cleanup();
 
-    // 3. SchemaForm numeric ArrayFieldControl surfaces inline warning when invalid tokens are entered
-    let capturedVlans: unknown = null;
-    render(
-      <SchemaForm
-        schema={{
-          type: "object",
-          properties: {
-            vlans: { type: "array", items: { type: "integer" } },
-          },
-        }}
-        value={{ vlans: [1, 10] }}
-        onChange={(next) => {
-          capturedVlans = next.vlans;
-        }}
-      />,
-    );
-    const vlanInput = screen.getByLabelText("Vlans");
+    // 3. SchemaForm numeric ArrayFieldControl preserves inline warning inside a real controlled parent
+    render(<ControlledVlanForm />);
+    const vlanInput = screen.getByLabelText("VLANs") as HTMLInputElement;
     fireEvent.change(vlanInput, { target: { value: "1, abc, 20" } });
     fireEvent.blur(vlanInput);
-    expect(capturedVlans).toEqual([1, 20]);
+    expect(screen.getByTestId("controlled-vlans").textContent).toBe("[1,20]");
+    expect(vlanInput.value).toBe("1, 20");
     expect(screen.getByRole("status").textContent).toContain("abc");
+    // All-invalid replacement also preserves inline warning
+    fireEvent.change(vlanInput, { target: { value: "notanumber" } });
+    fireEvent.blur(vlanInput);
+    expect(screen.getByTestId("controlled-vlans").textContent).toBe("[]");
+    expect(screen.getByRole("status").textContent).toContain("notanumber");
+    // Empty -> valid + bad also preserves inline warning
+    fireEvent.change(vlanInput, { target: { value: "10, bad" } });
+    fireEvent.keyDown(vlanInput, { key: "Enter" });
+    expect(screen.getByTestId("controlled-vlans").textContent).toBe("[10]");
+    expect(screen.getByRole("status").textContent).toContain("bad");
     cleanup();
 
     // 4. NodeCanvasView zoom presets, descriptive edge labels, and advanced edge options

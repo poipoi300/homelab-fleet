@@ -549,7 +549,7 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
     assert brain_step.rollback is not None and brain_step.rollback.strategy == "deadman_revert"
 
 
-def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() -> None:
+def test_planner_classifies_app_service_and_graph_diff_risks() -> None:
     base = default_topology()
 
     # Non-controllable bitwarden stop is high; controllable app URL rewrite is medium
@@ -618,6 +618,10 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
     assert len(rack_plan.all_steps()) == 1
     assert rack_plan.all_steps()[0].node_kind == "rack"
     assert rack_plan.highest_risk == "medium"
+
+
+def test_planner_blocks_auth_bypass_and_invalid_profile_overrides() -> None:
+    base = default_topology()
 
     # Auth check rejects auth_required=True when only matching policy is bypass!
     bypass_only_route = TopologyEdge(
@@ -696,6 +700,10 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
     )
     assert any(diag.code == "INVALID_PROFILE_VALUE" for diag in bad_host_plan.diagnostics)
 
+
+def test_planner_blocks_ip_vlan_switch_host_and_upstream_conflicts() -> None:
+    base = default_topology()
+
     # Preflight catches IP/VLAN/switch/host/upstream conflicts together
     out_of_cidr_host = FleetNode(
         id="rogue-host",
@@ -746,6 +754,10 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
         "UPSTREAM_PORT_MISMATCH",
         "MISSING_AUTH_POLICY",
     } <= error_codes
+
+
+def test_planner_orders_transitive_dependencies_without_false_dns_cycles() -> None:
+    base = default_topology()
 
     # 3-node transitive expand-before-contract: update-unifi-sw-1 -> create-vm-new -> create-aaa-app (NO cycle!)
     vm_new = FleetNode(
@@ -840,6 +852,10 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
     )
     assert dns_host_plan.blocked is False
     assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in dns_host_plan.diagnostics)
+
+
+def test_planner_escalates_rebound_critical_edge_and_blocks_cross_draft_cycle() -> None:
+    base = default_topology()
 
     # Edge-ID rebinding: overwriting `auth-home-arpa` onto sillytavern -> forge stays control_plane_critical!
     rebound_edges = [
@@ -1128,23 +1144,9 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
         )
 
 
-def test_secret_url_planner_and_profile_edge_cases() -> None:
-    from homelab_fleet.domain.planner import _binds_overlap, _upstream_ports_of, canonical_topology_hash
+def test_secret_scanner_blocks_url_credentials_and_prefixed_tokens() -> None:
     from homelab_fleet.domain.secrets import assert_no_inline_secrets, redact_sensitive
-    from homelab_fleet.domain.topology import (
-        AutheliaAuthConfig,
-        AuthPolicyEdgeData,
-        CaddyProxyConfig,
-        CanvasPosition,
-        DnsRecordEdgeData,
-        DockerStackConfig,
-        HttpUpstreamEdgeData,
-        RackDefinition,
-        T3EnvironmentConfig,
-        bounded_slug,
-    )
 
-    # 1. Secret scanning catches secret_ref, *_token_id, empty-user/non-HTTP URLs, and _-prefixed keys
     for bad_obj in (
         {"secret_ref": "PlaintextMasterPassword123"},
         {"api_token_id": "MyPlaintextApiTokenValue!"},
@@ -1166,7 +1168,18 @@ def test_secret_url_planner_and_profile_edge_cases() -> None:
     assert redact_sensitive({"secret_ref": "PlaintextMasterPassword123"}) == {"secret_ref": "[REDACTED]"}
     assert redact_sensitive({"token_id": "Bad Secret!"}) == {"token_id": "[REDACTED]"}
 
-    # 2. Universal model secret scanning & http(s)-only URL scheme enforcement (blocking javascript: XSS)
+
+def test_models_reject_inline_secrets_and_non_http_urls() -> None:
+    from homelab_fleet.domain.topology import (
+        AuthPolicyEdgeData,
+        DnsRecordEdgeData,
+        DockerStackConfig,
+        HttpUpstreamEdgeData,
+        RackDefinition,
+        T3EnvironmentConfig,
+        bounded_slug,
+    )
+
     with pytest.raises(ValidationError):
         AppServiceConfig(host_node_id="workstation-1", port=8080, launch_url="javascript:alert(1)")
     with pytest.raises(ValidationError):
@@ -1211,7 +1224,11 @@ def test_secret_url_planner_and_profile_edge_cases() -> None:
     assert len(bounded_slug("toggle-", "a" * 60, "-1700000000000")) <= 63
     assert len(bounded_slug("host-", "b" * 62)) <= 63
 
-    # 3. Planner preflight regressions: VM DUPLICATE_IP, scoped/active Authelia bypasses, cross-edge cycles
+
+def test_planner_blocks_vm_duplicate_ip_missing_auth_and_cross_edge_cycles() -> None:
+    from homelab_fleet.domain.planner import canonical_topology_hash
+    from homelab_fleet.domain.topology import AuthPolicyEdgeData, CaddyProxyConfig, HttpUpstreamEdgeData
+
     base = default_topology()
     assert len(canonical_topology_hash(base)) == 64
 
@@ -1367,7 +1384,12 @@ def test_secret_url_planner_and_profile_edge_cases() -> None:
     assert cross_cycle_plan.blocked is True
     assert any(d.code == "DEPENDENCY_CYCLE" for d in cross_cycle_plan.diagnostics)
 
-    # Delete step includes deleted edge details; IPv6 blade port + localhost bind overlap; canvas_pos emits step
+
+def test_planner_delete_steps_cut_vertices_and_empty_profile_tombstones() -> None:
+    from homelab_fleet.domain.planner import _binds_overlap, _upstream_ports_of
+    from homelab_fleet.domain.topology import AutheliaAuthConfig, CanvasPosition
+
+    base = default_topology()
     del_r2c2_graph = TopologyGraph(
         racks=base.racks,
         nodes=[n for n in base.nodes if n.id not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}],
@@ -1472,8 +1494,7 @@ def test_secret_url_planner_and_profile_edge_cases() -> None:
     assert isinstance(AutheliaAuthConfig(host_node_id="brain-1"), AutheliaAuthConfig)
 
 
-def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> None:
-    # 1. Secret scanner catches WireGuard PresharedKey, short & long HTTP Basic, CLI flags, JWT, webhooks, URL auth
+def test_secret_scanner_blocks_cli_headers_webhooks_and_token_metadata_smuggling() -> None:
     fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b21teSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
     for secret_sample in (
         "[Peer]\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
@@ -1548,7 +1569,8 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
         }
     )
 
-    # 2. Preflight flags unknown node.profile_id with PROFILE_RESOLUTION_ERROR instead of silently skipping
+
+def test_planner_flags_unknown_profile_and_allows_dns_depends_on_without_false_cycle() -> None:
     base = default_topology()
     typo_nodes = [
         node.model_copy(update={"profile_id": "nonexistent-profile-typo"}) if node.id == "brain-1" else node
@@ -1569,7 +1591,7 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
     assert typo_plan.blocked is True
     assert any(diag.code == "PROFILE_RESOLUTION_ERROR" and "brain-1" in diag.node_ids for diag in typo_plan.diagnostics)
 
-    # 3. Pi-hole DNS record -> app_service + app_service --depends_on--> pihole-1 does NOT create a false cycle
+    # Pi-hole DNS record -> app_service + app_service --depends_on--> pihole-1 does NOT create a false cycle
     dns_comfy = TopologyEdge(
         id="dns-comfy",
         source_node="pihole-1",
@@ -1599,7 +1621,7 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
     assert dns_app_plan.blocked is False
     assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in dns_app_plan.diagnostics)
 
-    # 4. Dependency cycle emits a single deduplicated DEPENDENCY_CYCLE diagnostic (not duplicated across phases)
+    # Dependency cycle emits a single deduplicated DEPENDENCY_CYCLE diagnostic (not duplicated across phases)
     app_x = FleetNode(
         id="cyc-x",
         label="Cycle X",
@@ -1657,7 +1679,7 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
     cycle_diags = [d for d in dedup_cycle_plan.diagnostics if d.code == "DEPENDENCY_CYCLE"]
     assert len(cycle_diags) == 1
 
-    # 5. Purely additive changes use Deploy/Update phase titles, never misleading "Contract ..."
+    # Purely additive changes use Deploy/Update phase titles, never misleading "Contract ..."
     added_app = FleetNode(
         id="notes-app",
         label="Notes",
@@ -1691,7 +1713,9 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
     assert all("Contract" not in phase.title for phase in add_only_plan.phases)
     assert any(phase.title.startswith("Deploy ") for phase in add_only_plan.phases)
 
-    # 6. Seeded topology canvas coordinates have zero card overlaps and strictly left-to-right edges
+
+def test_seed_canvas_positions_never_overlap_and_edges_flow_left_to_right() -> None:
+    base = default_topology()
     node_map = base.node_map()
     card_w, card_h = 208.0, 160.0
     for node in base.nodes:
@@ -1709,7 +1733,9 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
         assert src.canvas_pos is not None and dst.canvas_pos is not None
         assert src.canvas_pos.x < dst.canvas_pos.x, f"seed edge {edge.id} is not left-to-right"
 
-    # 7. PROFILE_CONFIG_MISMATCH and DUPLICATE_HTTP_HOSTNAME preflight diagnostics
+
+def test_planner_flags_profile_config_mismatch_and_usb_bundle_filters_unlisted_keys() -> None:
+    base = default_topology()
     mismatch_profiles = {
         **default_profiles(),
         "ubuntu-server-base": default_profiles()["ubuntu-server-base"].model_copy(
@@ -1746,7 +1772,7 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
     assert dup_http_plan.blocked is True
     assert any(d.code == "DUPLICATE_HTTP_HOSTNAME" for d in dup_http_plan.diagnostics)
 
-    # 8. USB profile.resolved.json allowlists known fields and omits arbitrary custom override keys
+    # USB profile.resolved.json allowlists known fields and omits arbitrary custom override keys
     brain = base.node_map()["brain-1"]
     resolved_custom = resolve_profile(
         "ubuntu-server-base",
@@ -2215,15 +2241,9 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
     assert "ENROLL_OK" not in reissued_old_leaf.stdout
 
 
-def test_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: pytest.TempPathFactory) -> None:
-    """Verify PHC/TrueNAS/CLI/raw-key scanners, hardware allowlist, trailing-dot HTTP routes, and /proc/mounts."""
-    import subprocess
-    from pathlib import Path
-
-    from homelab_fleet.domain.provisioning import _cidata_copy_script
+def test_secret_scanner_blocks_phc_hashes_truenas_keys_and_raw_wg_private_keys() -> None:
     from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, redact_sensitive
 
-    # 1. Domain-native secret formats rejected & redacted
     raw_wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
     secret_samples = [
         "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
@@ -2244,7 +2264,8 @@ def test_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: 
     # Public keys remain permitted
     assert_no_inline_secrets({"wireguard_public_key": raw_wg_priv, "ssh_authorized_keys": [DUMMY_PUBKEY]}, "enroll")
 
-    # 2. Strict hardware allowlist strips arbitrary nested keys from both profile.resolved.json and truenas-seed.json
+
+def test_usb_bundle_sanitizes_hardware_allowlist_and_validates_zfs_pools() -> None:
     base = default_topology()
     blade = base.node_map()["truenas-r1-c2"]
     resolved_blade = resolve_profile(
@@ -2305,7 +2326,9 @@ def test_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: 
             ),
         )
 
-    # 3. HttpUpstreamEdgeData normalizes trailing dots and rejects non-RFC1123 hostnames
+
+def test_http_upstream_normalizes_trailing_dots_and_blocks_duplicate_hostnames() -> None:
+    base = default_topology()
     edge_dot = HttpUpstreamEdgeData(hostname="Tavern.Home.Arpa.", upstream_port=8000)
     assert edge_dot.hostname == "tavern.home.arpa"
     with pytest.raises(ValueError, match="RFC 1123"):
@@ -2332,7 +2355,13 @@ def test_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: 
     )
     assert any(d.code == "DUPLICATE_HTTP_HOSTNAME" for d in dup_plan.diagnostics)
 
-    # 4. /proc/mounts octal unescaping handles mountpoints containing spaces (\040), tabs (\011), and \ (\134)
+
+def test_cidata_mount_script_unescapes_proc_mounts_octal_sequences(tmp_path: pytest.TempPathFactory) -> None:
+    import subprocess
+    from pathlib import Path
+
+    from homelab_fleet.domain.provisioning import _cidata_copy_script
+
     work = Path(str(tmp_path))
     fake_mounts = work / "mounts"
     fake_mounts.write_text("/dev/sdb1 /mnt/ci\\040data\\011tab\\134dir vfat ro 0 0\n", encoding="utf-8")
@@ -2352,9 +2381,7 @@ def test_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: 
     assert awk_out.removesuffix("X") == "/mnt/ci data\ttab\\dir"
 
 
-def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
-    """Verify R9 fixes: profile/mixin text scan, yescrypt/md5/WG keys, SSH comments, draft override sync, URL/DNS."""
-    from homelab_fleet.domain.provisioning import validate_hub_url
+def test_secret_scanner_checks_profile_text_yescrypt_wg_keys_and_ssh_comments() -> None:
     from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, redact_sensitive
     from homelab_fleet.domain.topology import SecretRef
 
@@ -2362,7 +2389,7 @@ def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
     yescrypt = "$y$j9T$AbCdEfGhIjKlMnOpQrStUv$1234567890abcdefghijklmnopqrstuvwxYZ0123456"
     md5crypt = "$1$salt1234$abcdefghijklmnopqrstuv"
 
-    # 1. Profile & mixin title/description reject raw secrets
+    # Profile & mixin title/description reject raw secrets
     with pytest.raises(ValueError, match="raw secret material"):
         NodeProfile(
             id="bad-prof",
@@ -2384,7 +2411,7 @@ def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
             description=f"[Interface]\nPrivateKey = {raw_wg_priv}",
         )
 
-    # 2. Yescrypt, md5-crypt, standalone WG key (even under non-`key` field or SecretRef.ref), and SSH comments
+    # Yescrypt, md5-crypt, standalone WG key (even under non-`key` field or SecretRef.ref), and SSH comments
     for sample in (yescrypt, md5crypt, raw_wg_priv):
         assert find_secret_violation(sample) is not None, f"missed {sample}"
         assert redact_sensitive(sample) == "[REDACTED]"
@@ -2407,7 +2434,8 @@ def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
     assert_no_inline_secrets({"wireguard_public_key": raw_wg_priv}, "enroll")
     assert redact_sensitive({"wireguard_public_key": raw_wg_priv}) == {"wireguard_public_key": raw_wg_priv}
 
-    # 3. Draft explicit override/mixin mismatching typed node.config fields triggers PROFILE_CONFIG_MISMATCH
+
+def test_planner_flags_draft_override_mismatch_while_allowing_typed_config_edits() -> None:
     base = default_topology()
     brain = base.node_map()["brain-1"]
     overridden_brain = brain.model_copy(update={"overrides": {"os_family": "debian", "ssh_port": 2222}})
@@ -2451,7 +2479,10 @@ def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
     )
     assert not any(d.code == "PROFILE_CONFIG_MISMATCH" for d in typed_edit_plan.diagnostics)
 
-    # 4. Canonical lowercase hub_url and RFC 1123 DnsRecordEdgeData.fqdn
+
+def test_hub_url_and_dns_fqdn_canonicalize_case_and_trailing_dots() -> None:
+    from homelab_fleet.domain.provisioning import validate_hub_url
+
     assert validate_hub_url("HTTPS://Fleet.Home.Arpa/") == "https://fleet.home.arpa"
     assert validate_hub_url("HTTP://127.0.0.1:8780/") == "http://127.0.0.1:8780"
     assert DnsRecordEdgeData(fqdn="App.Home.Arpa.").fqdn == "app.home.arpa"
@@ -2459,27 +2490,22 @@ def test_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
         DnsRecordEdgeData(fqdn="bad fqdn/slash")
 
 
-def test_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
-    """Verify R10 fixes: dict-key secrets, hyphen tokens, CLI/NFKC/JSON patterns, and USB config precedence."""
-    import json
-
+def test_secret_scanner_blocks_secret_dict_keys_cli_flags_and_fullwidth_unicode() -> None:
     from pydantic import JsonValue
 
-    from homelab_fleet.domain.provisioning import _cidata_copy_script
     from homelab_fleet.domain.secrets import (
         assert_no_inline_secrets,
         find_secret_violation,
         redact_sensitive,
         scrub_secrets_in_text,
     )
-    from homelab_fleet.domain.topology import AuthPolicyEdgeData
 
     raw_wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
     truenas_key = "1-" + "Ab3Cd4Ef5Gh6Ij7K" * 4
     yescrypt = "$y$j9T$AbCdEfGhIjKlMnOpQrStUv$1234567890abcdefghijklmnopqrstuvwxYZ0123456"
     age_key = "AGE-SECRET-KEY-1" + "Q" * 58
 
-    # 1. Secret-bearing dict keys (even with null values or nested inside lists) rejected & redacted
+    # Secret-bearing dict keys (even with null values or nested inside lists) rejected & redacted
     key_payloads: tuple[JsonValue, ...] = (
         {raw_wg_priv: True},
         {truenas_key: 1},
@@ -2496,7 +2522,7 @@ def test_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
         assert yescrypt not in str(redacted)
         assert "hunter2" not in str(redacted)
 
-    # 2. Hyphen-prefixed tokens, expanded CLI flags, AGE keys, JSON-escaped, and fullwidth Unicode NFKC
+    # Hyphen-prefixed tokens, expanded CLI flags, AGE keys, JSON-escaped, and fullwidth Unicode NFKC
     for sample in (
         "lab-sk-ant-1234567890abcdef",
         "proj-ghp_1234567890abcdefghijklmnop",
@@ -2510,12 +2536,18 @@ def test_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
         '{\\"password\\": \\"hunter2\\"}',
         "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44=hunter2",
     ):
-        assert find_secret_violation(sample) is not None, f"missed R10 secret sample: {sample}"
+        assert find_secret_violation(sample) is not None, f"missed secret sample: {sample}"
 
     scrubbed = scrub_secrets_in_text(f"err: key lab-sk-ant-1234567890abcdef and {raw_wg_priv}")
     assert "sk-ant-" not in scrubbed and raw_wg_priv not in scrubbed and "[REDACTED]" in scrubbed
 
-    # 3. Typed node.config (os_family, ssh_user) cannot silently diverge from base profile in planner OR USB bundles
+
+def test_typed_node_config_precedence_in_planner_and_debian_usb_bundles() -> None:
+    import json
+
+    from homelab_fleet.domain.provisioning import _cidata_copy_script
+    from homelab_fleet.domain.topology import AuthPolicyEdgeData
+
     base = default_topology()
     vm_bad = FleetNode(
         id="vm-worker-1",
@@ -2576,13 +2608,11 @@ def test_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
     assert resolved_json["values"]["ssh_user"] == "debian"
     assert any(p["path"] == "os_family" and p["source_id"] == "node.config" for p in resolved_json["provenance"])
 
-    # 4. AuthPolicyEdgeData trailing dot normalization and CIDATA \012 unescaping
     assert AuthPolicyEdgeData(domain_pattern="vault.home.arpa.").domain_pattern == "vault.home.arpa"
     assert "\\012" in _cidata_copy_script("/target")
 
 
-def test_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> None:
-    """Verify R11 fixes: Unicode/ZWSP dict keys, Tailscale/provider tokens, live-node demotion risk, 256-bit plan_id."""
+def test_secret_scanner_blocks_unicode_zwsp_keys_and_provider_tokens() -> None:
     from pydantic import JsonValue
 
     from homelab_fleet.domain.secrets import (
@@ -2626,7 +2656,7 @@ def test_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> No
         "POSTGRES_PASSWORD hunter2",
         f"{zwsp_pw}=hunter2",
     ):
-        assert find_secret_violation(sample) is not None, f"missed R11 secret sample: {sample!r}"
+        assert find_secret_violation(sample) is not None, f"missed secret sample: {sample!r}"
 
     scrubbed = scrub_secrets_in_text(f"bad psk=TopSecretPsk cookie=sess123 {fullwidth_pw}=hunter2 {ts_key}")
     assert "TopSecretPsk" not in scrubbed
@@ -2634,7 +2664,8 @@ def test_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> No
     assert "hunter2" not in scrubbed
     assert ts_key not in scrubbed
 
-    # Live-node demotion (live -> planned or decommissioned) MUST classify at least `high` (requires approval)
+
+def test_planner_escalates_live_blade_demotion_and_uses_256bit_plan_id() -> None:
     base = default_topology()
     blade_live = base.node_map()["truenas-r1-c1"]
     for target_lifecycle in ("planned", "decommissioned"):
@@ -2663,11 +2694,9 @@ def test_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest() -> No
         assert len(suffix) == 64 and all(c in "0123456789abcdef" for c in suffix)
 
 
-def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
-    """Verify R12 domain fixes: query/space short keys, PEM body scrub, confusables, profile kind, kind-swap risk."""
+def test_secret_scanner_blocks_short_query_keys_confusables_and_pem_bodies() -> None:
     from pydantic import JsonValue
 
-    from homelab_fleet.domain.provisioning import _cidata_copy_script
     from homelab_fleet.domain.secrets import (
         assert_no_inline_secrets,
         find_secret_violation,
@@ -2675,7 +2704,6 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
         scrub_secrets_in_text,
     )
 
-    # 1. Claude B1: short keys (`pass`/`pwd`/`pw`/`pin`/`community`) after `?`, `&`, or space caught everywhere
     for sample in (
         "https://nas.lan/api?user=admin&pass=hunter2",
         "https://router.lan/login?pin=4829",
@@ -2685,7 +2713,7 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
         "user:MyPass99@db.home.arpa:5432",
         "g\u0301hp_1234567890abcdefghijklmnop",
     ):
-        assert find_secret_violation(sample) is not None, f"missed R12 secret sample: {sample!r}"
+        assert find_secret_violation(sample) is not None, f"missed secret sample: {sample!r}"
         scrubbed = scrub_secrets_in_text(sample)
         assert "hunter2" not in scrubbed and "4829" not in scrubbed and "4815162342" not in scrubbed
         assert "Secret99" not in scrubbed and "MyPass99" not in scrubbed
@@ -2697,7 +2725,6 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
     ):
         assert find_secret_violation(safe) is None, f"false positive on {safe!r}"
 
-    # 2. Claude NB4/NB5: confusable Cyrillic key, plural tokens, extra sensitive keys, raw WG in list, full PEM scrub
     raw_wg = "A" * 43 + "="
     bad_dicts: tuple[JsonValue, ...] = (
         {"passw\u043erd": "hunter2"},
@@ -2723,7 +2750,10 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
     scrubbed_pem = scrub_secrets_in_text(f"err: {pem}")
     assert "SUPERSECRETBODYLINE" not in scrubbed_pem and "[REDACTED]" in scrubbed_pem
 
-    # 3. Claude B3: truenas_blade CANNOT use a linux_host profile (planner blocks + resolve_profile rejects)
+
+def test_profile_kind_mismatch_and_node_kind_swap_escalate_safely() -> None:
+    from homelab_fleet.domain.provisioning import _cidata_copy_script
+
     base = default_topology()
     blade = base.node_map()["truenas-r1-c1"]
     bad_profile_blade = blade.model_copy(update={"profile_id": "ubuntu-server-base"})
@@ -2754,7 +2784,7 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
     assert bad_prof_plan.blocked is True
     assert any(d.code == "PROFILE_RESOLUTION_ERROR" for d in bad_prof_plan.diagnostics)
 
-    # 4. Claude B4: Swapping a node's kind under the same ID (truenas_blade -> linux_host) MUST classify >= high
+    # Swapping a node's kind under the same ID (truenas_blade -> linux_host) MUST classify >= high
     swapped_node = FleetNode(
         id="truenas-r1-c1",
         label="Swapped Blade",
@@ -2786,11 +2816,11 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
     )
     assert swap_plan.highest_risk in {"high", "control_plane_critical"}
 
-    # 5. Grok NB2: CIDATA mount path preserves trailing newline via sentinel X stripping
+    # CIDATA mount path preserves trailing newline via sentinel X stripping
     assert 'printf "%sX", p' in _cidata_copy_script("/target")
     assert "${EXISTING_MNT%X}" in _cidata_copy_script("/target")
 
-    # 6. build_usb_bundle directly rejects a ResolvedProfile whose node_kind mismatches node.kind
+    # build_usb_bundle directly rejects a ResolvedProfile whose node_kind mismatches node.kind
     resolved_linux = resolve_profile(
         "ubuntu-server-base",
         default_profiles(),
@@ -2813,25 +2843,15 @@ def test_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
         )
 
 
-def test_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade_risk() -> None:
-    """Verify Round 13 domain fixes: repr-escaped/ZWSP scrubbing, U+0501 confusable, no raw echo, live blade risk."""
+def test_secret_scrubber_handles_escaped_sequences_and_confusable_keys() -> None:
     from pydantic import JsonValue
 
-    from homelab_fleet.domain.secrets import format_validation_error, scrub_secrets_in_text
-    from homelab_fleet.domain.topology import (
-        parse_http_url,
-        validate_cidr,
-        validate_hostname,
-        validate_ip,
-        validate_linux_user,
-        validate_slug,
-    )
+    from homelab_fleet.domain.secrets import scrub_secrets_in_text
 
     ant_key = "sk-ant-api03-Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe"
     ghp_tok = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     ghp_zwsp_repr = "ghp_\\u200bA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
-    # 1. Claude B1: scrub_secrets_in_text catches repr-escaped \t/\n/\u200b/\U0000200b and real zero-width chars
     for leaky_text in (
         f"input_value='\\t{ant_key}'",
         f"input_value='\\n{ghp_tok}'",
@@ -2847,20 +2867,31 @@ def test_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade_risk() 
         assert "hunter2" not in scrubbed
         assert "[REDACTED]" in scrubbed
 
-    # Non-secret shadow cases stay untouched (empty string, Basic non-b64, SSH pubkey, sudo NOPASSWD)
+    # Non-secret shadow cases stay untouched
     assert scrub_secrets_in_text("") == ""
     assert scrub_secrets_in_text("Basic not-b64!!") == "Basic not-b64!!"
     assert "NOPASSWD: ALL" in scrub_secrets_in_text("ALL=(ALL) NOPASSWD: ALL")
     ssh_line = f"ssh-ed25519 {'A' * 43}= operator@box"
     assert scrub_secrets_in_text(ssh_line) == ssh_line
 
-    # 2. Claude NB6: Extended lookalike confusables (Cyrillic U+0501 komi de in password key) rejected & redacted
     confusable_dict: dict[str, JsonValue] = {"passwor\u0501": "hunter2"}
     with pytest.raises(ValueError):
         assert_no_inline_secrets(confusable_dict, "overrides")
     assert redact_sensitive(confusable_dict) == {"passwor\u0501": "[REDACTED]"}
 
-    # 3. Claude B1: Primitive domain validators NEVER echo raw untrusted values in ValueError messages
+
+def test_domain_validators_never_echo_raw_secrets_in_errors() -> None:
+    from homelab_fleet.domain.secrets import format_validation_error
+    from homelab_fleet.domain.topology import (
+        parse_http_url,
+        validate_cidr,
+        validate_hostname,
+        validate_ip,
+        validate_linux_user,
+        validate_slug,
+    )
+
+    ant_key = "sk-ant-api03-Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe"
     raw_secret = f"\t{ant_key}"
     for validator_call in (
         lambda: validate_slug(raw_secret, "node_id"),
@@ -2892,7 +2923,8 @@ def test_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade_risk() 
     assert "Zq9Xw8Vu7Ts6" not in formatted
     assert "invalid OpenSSH public key format" in formatted
 
-    # 4. Claude NB1: Mutating live truenas-r1-c1 (zfs_pools) MUST classify >= high, while planned blade stays medium
+
+def test_planner_classifies_live_blade_mutation_high_and_planned_blade_medium() -> None:
     base = default_topology()
     live_blade = base.node_map()["truenas-r1-c1"]
     assert isinstance(live_blade.config, TrueNasBladeConfig)
@@ -3121,7 +3153,7 @@ def test_truenas_appliance_guardrail_blocks_mutable_os_keys_everywhere() -> None
     from homelab_fleet.domain.provisioning import allowlisted_resolved_profile
     from homelab_fleet.domain.topology import TrueNasBladeConfig
 
-    with pytest.raises(ValidationError, match="mutable-OS"):
+    with pytest.raises(ValidationError, match="non-appliance"):
         NodeProfile(
             id="bad-truenas-prof",
             title="Bad TrueNAS Profile",
@@ -3129,7 +3161,7 @@ def test_truenas_appliance_guardrail_blocks_mutable_os_keys_everywhere() -> None
             values={"packages": ["nginx"], "arcus_profile": "server-worker"},
         )
 
-    with pytest.raises(ValidationError, match="mutable-OS"):
+    with pytest.raises(ValidationError, match="non-appliance"):
         HardwareMixin(
             id="bad-truenas-mixin",
             title="Bad TrueNAS Mixin",
@@ -3139,7 +3171,7 @@ def test_truenas_appliance_guardrail_blocks_mutable_os_keys_everywhere() -> None
 
     base_blade = default_topology().node_map()["truenas-r1-c2"]
     assert isinstance(base_blade.config, TrueNasBladeConfig)
-    with pytest.raises(ValidationError, match="mutable-OS"):
+    with pytest.raises(ValidationError, match="non-appliance"):
         FleetNode.model_validate(
             {
                 **base_blade.model_dump(mode="json"),
@@ -3147,7 +3179,7 @@ def test_truenas_appliance_guardrail_blocks_mutable_os_keys_everywhere() -> None
             }
         )
 
-    with pytest.raises(ProfileError, match="mutable-OS"):
+    with pytest.raises(ProfileError, match="non-appliance"):
         resolve_profile(
             "blade-truenas-scale",
             default_profiles(),
@@ -3338,3 +3370,180 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     )
     assert res_fail.returncode != 0
     assert "Traceback" not in res_fail.stderr
+
+
+def test_secret_scanner_blocks_auth_headers_fat_arrows_ruby_double_percent_and_postcondition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Authorization headers, => assignments, Ruby symbols, %2570, CLI flags, and scrub postcondition hold."""
+    import homelab_fleet.domain.secrets as secrets_mod
+    from homelab_fleet.domain.secrets import (
+        assert_no_inline_secrets,
+        find_secret_violation,
+        scrub_identifier,
+        scrub_secrets_in_text,
+    )
+
+    samples = (
+        ("Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b", "9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"),
+        (
+            'curl -H "Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"',
+            "9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b",
+        ),
+        ("Proxy-Authorization: Token Hunter2ProxySecret", "Hunter2ProxySecret"),
+        ("Authorization=Digest Hunter2DigestSecret", "Hunter2DigestSecret"),
+        ("'password' => 'Hunter2Leaked'", "Hunter2Leaked"),
+        ("password => Hunter2Leaked", "Hunter2Leaked"),
+        ('{:password => "Hunter2RubySecret"}', "Hunter2RubySecret"),
+        ("Bearer abc123", "abc123"),
+        ("SSHPASS=Hunter2Sshpass", "Hunter2Sshpass"),
+        ("cmd --auth-token Hunter2Tok --client-secret Hunter2Cs", "Hunter2Tok"),
+        ("cmd --pass Hunter2Short --pw Hunter2Pw", "Hunter2Short"),
+        ("%2570assword=Hunter2DoublePct", "Hunter2DoublePct"),
+        ("https://s3.local/obj?X-Amz-Signature=Hunter2Sig", "Hunter2Sig"),
+    )
+    for sample, secret_val in samples:
+        assert find_secret_violation(sample) is not None, f"ingress missed {sample!r}"
+        scrubbed = scrub_secrets_in_text(sample)
+        assert secret_val not in scrubbed, f"egress leaked {secret_val!r} in {scrubbed!r}"
+        assert find_secret_violation(scrubbed) is None, f"postcondition violated for {sample!r} -> {scrubbed!r}"
+
+    with pytest.raises(ValueError, match="inline secret"):
+        assert_no_inline_secrets({"access_key": "plain-value"}, "cfg")
+
+    assert scrub_identifier("'password' => 'Hunter2Leaked'") == "'[REDACTED]'"
+    assert scrub_identifier("safe-node-id") == "'safe-node-id'"
+
+    # Postcondition fallback scrubs only offending lines (and collapses whole text if multi-line match remains)
+    with monkeypatch.context() as mp:
+        mp.setattr(secrets_mod, "_scrub_single_form", lambda s: s)
+        mp.setattr(secrets_mod, "_scrub_shadow_spans", lambda s: s)
+        assert scrub_secrets_in_text("safe line\npassword=Hunter2Fallback\n") == "safe line\n[REDACTED]\n"
+        assert scrub_secrets_in_text("password:\n  Hunter2Multiline") == "[REDACTED]"
+
+
+def test_truenas_allowlist_t3_override_sync_and_register_blade_non_json_safety(tmp_path: Path) -> None:
+    """TrueNAS allowlist rejects case/extra keys, t3 overrides sync with config, and register-blade handles bad JSON."""
+    import json
+    import subprocess
+
+    from homelab_fleet.domain.profiles import NodeProfile
+
+    # 1. Case-variant / unlisted keys blocked on TrueNAS profiles
+    for bad_key in ("Packages", "apt_packages", "post_init_script", "init_scripts"):
+        with pytest.raises(ValidationError, match="non-appliance"):
+            NodeProfile(
+                id="bad-tn-key",
+                title="Bad TrueNAS Key",
+                node_kind="truenas_blade",
+                values={bad_key: "nope"},
+            )
+
+    # 2. Override on t3-desktop contradicting typed balance_weight triggers PROFILE_CONFIG_MISMATCH error
+    base = default_topology()
+    t3_node = base.node_map()["t3-desktop"]
+    conflicting_t3 = t3_node.model_copy(update={"overrides": {"balance_weight": "prefer"}})
+    plan = build_plan(
+        base,
+        Draft(
+            draft_id="t3-override-mismatch",
+            title="Conflicting T3 override",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[conflicting_t3 if n.id == "t3-desktop" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert plan.blocked
+    assert any(d.code == "PROFILE_CONFIG_MISMATCH" and "balance_weight" in d.message for d in plan.diagnostics)
+
+    # 3. brain-1 seed profile resolution & USB bundle agree on keep_lightweight=True
+    brain = base.node_map()["brain-1"]
+    resolved_brain = resolve_profile(
+        "ubuntu-server-base",
+        default_profiles(),
+        default_mixins(),
+        overrides=brain.overrides,
+        defaults=node_kind_defaults("linux_host"),
+        expected_kind="linux_host",
+    )
+    assert resolved_brain.values["keep_lightweight"] is True
+    hub_bundle = build_usb_bundle(
+        brain,
+        resolved_brain,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-brain-lw",
+            node_id=brain.id,
+            hub_url="http://127.0.0.1:18789",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="enr_tok_" + "F" * 32,
+        ),
+    )
+    assert json.loads(hub_bundle.files["profile.resolved.json"])["values"]["keep_lightweight"] is True
+
+    # 4. register-blade.sh checks TLS pin before midclt and handles non-JSON midclt stdout without traceback
+    blade = base.node_map()["truenas-r1-c2"]
+    resolved_blade = resolve_profile(
+        "blade-truenas-scale",
+        default_profiles(),
+        default_mixins(),
+        params=blade.params,
+        defaults=node_kind_defaults("truenas_blade"),
+        expected_kind="truenas_blade",
+    )
+    https_bundle = build_usb_bundle(
+        blade,
+        resolved_blade,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-blade-tls-order",
+            node_id=blade.id,
+            hub_url="https://fleet.home.arpa",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="enr_tok_" + "G" * 32,
+        ),
+    )
+    https_script = https_bundle.files["bootstrap/register-blade.sh"]
+    assert https_script.index("openssl s_client") < https_script.index("network.configuration.update")
+
+    http_bundle = build_usb_bundle(
+        blade,
+        resolved_blade,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-blade-badjson",
+            node_id=blade.id,
+            hub_url="http://127.0.0.1:18789",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="enr_tok_" + "H" * 32,
+        ),
+    )
+    bundle_dir = tmp_path / "badjson-bundle"
+    (bundle_dir / "bootstrap").mkdir(parents=True)
+    for rel, content in http_bundle.files.items():
+        (bundle_dir / rel).write_text(content, encoding="utf-8")
+    bin_dir = tmp_path / "badjson-bin"
+    bin_dir.mkdir()
+    midclt_stub = bin_dir / "midclt"
+    midclt_stub.write_text('#!/usr/bin/env bash\necho "Error: not authenticated"\nexit 0\n', encoding="utf-8")
+    midclt_stub.chmod(0o755)
+    res_bad = subprocess.run(
+        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    assert "Invalid JSON returned by midclt user.query" in res_bad.stderr
+    assert "Traceback" not in res_bad.stderr

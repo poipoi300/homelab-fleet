@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { fieldsOf, isVisible, type JsonSchema, labelOf, type ResolvedField } from "./schema";
 
 export interface SchemaFormProps {
@@ -97,9 +97,15 @@ function ArrayFieldControl({
   const serialized = Array.isArray(value) ? value.map(String).join(", ") : "";
   const [draft, setDraft] = useState(serialized);
   const [invalidNote, setInvalidNote] = useState<string | null>(null);
+  const lastCommittedRef = useRef<string | null>(null);
 
   useEffect(() => {
     setDraft(serialized);
+    if (lastCommittedRef.current === serialized) {
+      lastCommittedRef.current = null;
+      return;
+    }
+    lastCommittedRef.current = null;
     setInvalidNote(null);
   }, [serialized]);
 
@@ -114,25 +120,31 @@ function ArrayFieldControl({
       const nums = rawParts
         .filter((part) => /^-?\d+$/.test(part))
         .map((part) => Number.parseInt(part, 10));
+      const nextSerialized = nums.join(", ");
+      lastCommittedRef.current = nextSerialized;
       setInvalidNote(
         invalid.length > 0 ? `Ignored non-integer values: ${invalid.join(", ")}` : null,
       );
-      setDraft(nums.join(", "));
+      setDraft(nextSerialized);
       onChange(nums);
       return;
     }
     if (itemType === "number") {
       const invalid = rawParts.filter((part) => Number.isNaN(Number(part)));
       const nums = rawParts.map(Number).filter((num) => !Number.isNaN(num));
+      const nextSerialized = nums.join(", ");
+      lastCommittedRef.current = nextSerialized;
       setInvalidNote(
         invalid.length > 0 ? `Ignored non-numeric values: ${invalid.join(", ")}` : null,
       );
-      setDraft(nums.join(", "));
+      setDraft(nextSerialized);
       onChange(nums);
       return;
     }
+    const nextSerialized = rawParts.join(", ");
+    lastCommittedRef.current = nextSerialized;
     setInvalidNote(null);
-    setDraft(rawParts.join(", "));
+    setDraft(nextSerialized);
     onChange(rawParts);
   };
 

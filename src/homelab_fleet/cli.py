@@ -100,10 +100,10 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
         finally:
             await runtime.stop()
     except ActionError as error:
-        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}")
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}", file=sys.stderr)
         return 1
     except _CLI_STORAGE_ERRORS as error:
-        print(f"error (500): {_format_cli_error(error)}")
+        print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
         return 1
 
 
@@ -127,10 +127,10 @@ async def _run_approve(draft_id: str, topology_hash: str, data_dir: Path | None)
         finally:
             await runtime.stop()
     except ActionError as error:
-        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}")
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}", file=sys.stderr)
         return 1
     except _CLI_STORAGE_ERRORS as error:
-        print(f"error (500): {_format_cli_error(error)}")
+        print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
         return 1
 
 
@@ -162,10 +162,10 @@ async def _run_apply(
         finally:
             await runtime.stop()
     except ActionError as error:
-        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}")
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}", file=sys.stderr)
         return 1
     except _CLI_STORAGE_ERRORS as error:
-        print(f"error (500): {_format_cli_error(error)}")
+        print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
         return 1
 
 
@@ -193,6 +193,16 @@ async def _preflight_serve_store(paths: DataPaths) -> None:
         await runtime.stop()
 
 
+def _parse_port(raw: str) -> int:
+    try:
+        port = int(raw)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"invalid port {raw!r}: must be an integer in 1..65535") from error
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port {port} is out of range (expected 1..65535)")
+    return port
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="homelab-fleet", description="API-first homelab & fleet control plane.")
     parser.add_argument("--data-dir", type=Path, default=None, help="Override data directory.")
@@ -200,7 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     serve_cmd = sub.add_parser("serve", help="Run the HTTP/WebSocket API and built WebUI.")
     serve_cmd.add_argument("--host", default="127.0.0.1")
-    serve_cmd.add_argument("--port", type=int, default=8780)
+    serve_cmd.add_argument("--port", type=_parse_port, default=8780)
     serve_cmd.add_argument("--allow-host", action="append", default=[], help="Additional allowed Host/Origin names.")
     serve_cmd.add_argument("--trusted-proxy", action="append", default=[], help="Trusted reverse-proxy IP for SSO.")
     serve_cmd.add_argument(

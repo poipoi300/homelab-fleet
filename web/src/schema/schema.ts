@@ -110,12 +110,55 @@ export function resolve(
   return { schema: current, nullable };
 }
 
+const ACRONYMS: Record<string, string> = {
+  api: "API",
+  bmc: "BMC",
+  cidr: "CIDR",
+  dhcp: "DHCP",
+  dns: "DNS",
+  fqdn: "FQDN",
+  http: "HTTP",
+  https: "HTTPS",
+  id: "ID",
+  ids: "IDs",
+  ip: "IP",
+  ipmi: "IPMI",
+  ips: "IPs",
+  lan: "LAN",
+  mcp: "MCP",
+  os: "OS",
+  poe: "PoE",
+  sha256: "SHA256",
+  ssh: "SSH",
+  sso: "SSO",
+  t3: "T3",
+  tcp: "TCP",
+  tls: "TLS",
+  ttl: "TTL",
+  udp: "UDP",
+  url: "URL",
+  usb: "USB",
+  vlan: "VLAN",
+  vlans: "VLANs",
+  vpn: "VPN",
+  zfs: "ZFS",
+};
+
 export function humanize(name: string): string {
   const spaced = name
     .replace(/_/g, " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .trim();
-  return spaced.charAt(0).toUpperCase() + spaced.slice(1).toLowerCase();
+  const words = spaced.split(/\s+/).filter(Boolean);
+  return words
+    .map((word, index) => {
+      const lower = word.toLowerCase();
+      const acronym = ACRONYMS[lower];
+      if (acronym) return acronym;
+      if (index === 0) return lower.charAt(0).toUpperCase() + lower.slice(1);
+      return lower;
+    })
+    .join(" ");
 }
 
 export function labelOf(name: string, schema: JsonSchema): string {

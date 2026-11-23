@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from homelab_fleet.core.descriptors import describe
 from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.core.service import TIER_ORDER, ActionError, CapabilityTier
-from homelab_fleet.domain.secrets import scrub_secrets_in_text
+from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -67,7 +67,7 @@ class FleetMcpServer:
         if name == "fleet_state":
             service_id = arguments.get("service_id")
             if not isinstance(service_id, str) or service_id not in self.runtime.services:
-                safe_sid = scrub_secrets_in_text(repr(service_id))
+                safe_sid = scrub_identifier(service_id)
                 await self.runtime.record_audit(
                     actor=self.actor,
                     channel="mcp",
@@ -91,29 +91,31 @@ class FleetMcpServer:
             return snap
 
         if "__" not in name:
+            safe_name = scrub_identifier(name)
             await self.runtime.record_audit(
                 actor=self.actor,
                 channel="mcp",
                 tier=self.tier,
-                action=f"mcp.{name}",
-                summary=f"Unknown MCP tool {name!r}",
+                action=f"mcp.{scrub_secrets_in_text(name)}",
+                summary=f"Unknown MCP tool {safe_name}",
                 outcome="error:404",
             )
-            raise ActionError(f"unknown MCP tool {name!r}", status=404)
+            raise ActionError(f"unknown MCP tool {safe_name}", status=404)
         service_id, raw_action = name.split("__", 1)
         action_id = raw_action.replace("_", "-")
         try:
             bound = self.runtime.action(service_id, action_id)
         except ActionError:
+            safe_name = scrub_identifier(name)
             await self.runtime.record_audit(
                 actor=self.actor,
                 channel="mcp",
                 tier=self.tier,
-                action=f"{service_id}.{action_id}",
-                summary=f"Unknown MCP action {name!r}",
+                action=scrub_secrets_in_text(f"{service_id}.{action_id}"),
+                summary=f"Unknown MCP action {safe_name}",
                 outcome="error:404",
             )
-            raise
+            raise ActionError(f"unknown action {safe_name}", status=404) from None
 
         if bound.meta.interactive_only:
             await self.runtime.record_audit(

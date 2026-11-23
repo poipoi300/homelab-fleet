@@ -14,7 +14,7 @@ from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
-from homelab_fleet.domain.secrets import redact_sensitive
+from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier
 from homelab_fleet.domain.topology import Draft, TopologyGraph
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.services.profiles import ProfilesService
@@ -174,7 +174,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             profile_version = snap_ver
         draft = drafts.get(draft_id)
         if draft is None:
-            raise ActionError(f"unknown draft {draft_id!r}", status=404)
+            raise ActionError(f"unknown draft {scrub_identifier(draft_id)}", status=404)
         plan = build_plan(
             committed,
             draft,
@@ -317,6 +317,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
 
             committed = await self._topology.commit_draft(
                 draft.draft_id,
+                expected_revision=plan.committed_revision,
                 expected_graph=draft.graph,
                 expected_topology_hash=plan.topology_hash,
                 expected_profile_version=profile_version,

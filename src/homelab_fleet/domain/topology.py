@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+from collections.abc import Iterable
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
@@ -639,17 +640,24 @@ class BladeBayPlacement(BaseModel):
 RackPlacement = Annotated[UUnitPlacement | BladeBayPlacement, Field(discriminator="kind")]
 
 
-TRUENAS_FORBIDDEN_PROFILE_KEYS: frozenset[str] = frozenset(
+TRUENAS_ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
     {
-        "packages",
-        "arcus_profile",
-        "os_family",
-        "ssh_user",
-        "ssh_port",
-        "keep_lightweight",
-        "docker_compose_stack",
+        "hostname",
+        "custom_hostname",
+        "management_ip",
+        "api_url",
+        "bmc_node_id",
+        "zfs_pools",
+        "hardware",
+        "timezone",
+        "slog_device",
     }
 )
+
+
+def find_disallowed_truenas_keys(keys: Iterable[str]) -> list[str]:
+    """Return sorted keys outside the canonical TrueNAS SCALE appliance allowlist."""
+    return sorted(key for key in keys if key not in TRUENAS_ALLOWED_PROFILE_KEYS)
 
 
 class FleetNode(BaseModel):
@@ -717,11 +725,11 @@ class FleetNode(BaseModel):
     def _check_node_no_secrets(self) -> FleetNode:
         assert_no_inline_secrets(self.model_dump(mode="python"), "node")
         if self.kind == "truenas_blade":
-            forbidden = sorted(set(self.overrides) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
-            if forbidden:
+            disallowed = find_disallowed_truenas_keys(self.overrides)
+            if disallowed:
                 raise ValueError(
-                    "TrueNAS SCALE is an immutable appliance and forbids mutable-OS override keys: "
-                    f"{', '.join(forbidden)}"
+                    "TrueNAS SCALE is an immutable appliance and forbids non-appliance override keys: "
+                    f"{', '.join(disallowed)}"
                 )
         return self
 

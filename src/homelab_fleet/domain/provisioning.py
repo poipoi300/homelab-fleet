@@ -612,6 +612,7 @@ def build_usb_bundle(
                         "management_ip": management_ip,
                         "ssh_user": ssh_user,
                         "arcus_profile": arcus_profile,
+                        "keep_lightweight": node.config.keep_lightweight,
                         "packages": packages,
                     },
                 ),
@@ -837,13 +838,22 @@ def build_usb_bundle(
             'test -f "$ENROLLMENT_FILE"\n'
             "TLS_DIR=$(mktemp -d)\n"
             "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
+            f"{tls_pin_check}"
             "SSH_KEYS=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
             'print("\\n".join(s.get("ssh_authorized_keys", [])))\' "$SEED_FILE")\n'
             'ADMIN_UID=""\n'
             'if [[ -n "$SSH_KEYS" ]]; then\n'
             '  USER_QUERY_JSON=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\')\n'
-            "  ADMIN_UID=$(python3 -c 'import json,sys; rows=json.loads(sys.argv[1]); "
-            'by_name={r.get("username"): r["id"] for r in rows if isinstance(r, dict) and "id" in r}; '
+            "  ADMIN_UID=$(python3 -c 'import json,sys\n"
+            "try:\n"
+            "  rows=json.loads(sys.argv[1])\n"
+            "except ValueError:\n"
+            '  sys.stderr.write("Invalid JSON returned by midclt user.query\\n")\n'
+            "  sys.exit(1)\n"
+            "if not isinstance(rows, list):\n"
+            '  sys.stderr.write("Unexpected payload returned by midclt user.query\\n")\n'
+            "  sys.exit(1)\n"
+            'by_name={r.get("username"): r["id"] for r in rows if isinstance(r, dict) and "id" in r}\n'
             'print(by_name.get("truenas_admin", by_name.get("admin", "")))\' "$USER_QUERY_JSON")\n'
             '  if [[ -z "$ADMIN_UID" ]]; then\n'
             '    echo "Failed to resolve TrueNAS admin user for SSH key installation" >&2\n'
@@ -859,7 +869,6 @@ def build_usb_bundle(
             '"$SSH_KEYS")\n'
             '  midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'
             "fi\n"
-            f"{tls_pin_check}"
             "python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
             'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"]}))\' '

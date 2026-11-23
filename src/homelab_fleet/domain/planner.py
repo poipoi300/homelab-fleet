@@ -312,17 +312,6 @@ def find_cut_vertices(graph: TopologyGraph) -> list[str]:
 
 
 _IDENTITY_PROFILE_SYNC_FIELDS: frozenset[str] = frozenset({"management_ip", "hostname", "os_family", "ssh_user"})
-_PROFILE_CONFIG_SYNC_FIELDS: tuple[str, ...] = (
-    "management_ip",
-    "hostname",
-    "ssh_user",
-    "ssh_port",
-    "os_family",
-    "arcus_profile",
-    "keep_lightweight",
-    "api_url",
-    "zfs_pools",
-)
 _LAYER_RANK: dict[str, int] = {"default": 0, "profile": 1, "mixin": 2, "override": 3}
 
 
@@ -411,7 +400,9 @@ def _preflight(
                 )
             )
         else:
-            for sync_field in _PROFILE_CONFIG_SYNC_FIELDS:
+            for sync_field in sorted(type(node.config).model_fields):
+                if sync_field == "kind":
+                    continue
                 layer = explicit_layers.get(sync_field)
                 if layer is None or not hasattr(node.config, sync_field):
                     continue

@@ -39,8 +39,10 @@ API_URL=http://127.0.0.1:8780 bun run --cwd web dev
 Other CLI entrypoints:
 
 ```sh
-uv run homelab-fleet plan --format text          # Run preflight simulator on current draft
-uv run homelab-fleet mcp --tier plan_only        # Start MCP stdio server for coding agents
+uv run homelab-fleet plan --format text                      # Run preflight simulator on current draft
+uv run homelab-fleet approve --draft-id <id> --topology-hash <sha256>
+HOMELAB_FLEET_APPROVAL_TOKEN=apr_... uv run homelab-fleet apply --draft-id <id> --topology-hash <sha256>
+uv run homelab-fleet mcp --tier plan_only                    # Start MCP stdio server for coding agents
 uv run homelab-fleet openapi --output web/openapi.json
 ```
 

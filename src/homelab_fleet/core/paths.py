@@ -32,5 +32,7 @@ class DataPaths:
         return self.root / "bundles"
 
     def ensure(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.bundles_dir.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root.chmod(0o700)
+        self.bundles_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.bundles_dir.chmod(0o700)

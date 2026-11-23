@@ -33,6 +33,7 @@ from homelab_fleet.domain.provisioning import (
     build_usb_bundle,
     validate_hub_url,
 )
+from homelab_fleet.domain.secrets import scrub_identifier
 from homelab_fleet.domain.seed import default_mixins, default_profiles
 from homelab_fleet.domain.topology import Draft, FleetNode, TopologyGraph, node_kind_defaults, validate_slug
 from homelab_fleet.domain.ui import ui
@@ -252,7 +253,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         await self.reload_from_db()
         base_profile = self._profiles.get(request.profile_id)
         if base_profile is None:
-            raise ActionError(f"unknown profile {request.profile_id!r}", status=400)
+            raise ActionError(f"unknown profile {scrub_identifier(request.profile_id)}", status=400)
         try:
             return resolve_profile(
                 request.profile_id,
@@ -539,7 +540,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         profiles_map, mixins_map = self.apply_snapshot(raw_profiles, raw_mixins)
         node = committed.node_map().get(node_id)
         if node is None:
-            raise ActionError(f"unknown node {node_id!r}", status=404)
+            raise ActionError(f"unknown node {scrub_identifier(node_id)}", status=404)
         profile_id = node.profile_id
         if profile_id is None:
             raise ActionError(f"node {node_id!r} has no profile_id assigned", status=400)

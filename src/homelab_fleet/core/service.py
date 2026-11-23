@@ -28,8 +28,9 @@ class ActionError(Exception):
     """User-facing action failure rendered as an HTTP/MCP error."""
 
     def __init__(self, message: str, status: int = 400) -> None:
-        super().__init__(message)
-        self.message = message
+        safe = scrub_secrets_in_text(message)
+        super().__init__(safe)
+        self.message = safe
         self.status = status
 
 

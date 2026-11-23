@@ -61,7 +61,7 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "bearer-header",
-        re.compile(r"(?i)(?:Authorization\s*:\s*Bearer\s+\S+|(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,})"),
+        re.compile(r"(?i)(?:Authorization\s*:\s*Bearer\s+\S+|(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{4,})"),
     ),
     ("basic-auth-header", _BASIC_AUTH_RE),
     ("truenas-api-key", re.compile(r"(?<![A-Za-z0-9])[1-9][0-9]{0,4}-[A-Za-z0-9]{40,}(?![A-Za-z0-9])")),
@@ -105,9 +105,12 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "cli-secret-flag",
-        re.compile(r"(?i)(?:^|\s)--(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:\s+|=)[^\s\"'`]+"),
+        re.compile(
+            r"(?i)(?:(?:^|\s)--(?:password|passwd|passphrase|pass|pw|secret|client[_-]?secret|"
+            r"token|auth[_-]?token|api[_-]?key)(?:\s+|=)[^\s\"'`]+|\bSSHPASS=[^\s\"'`]+)"
+        ),
     ),
-    ("url-auth-param", re.compile(r"(?i)[?&#](?:auth|key|sig)=[^\s&#\"']+")),
+    ("url-auth-param", re.compile(r"(?i)[?&#](?:auth|key|sig|x-amz-signature)=[^\s&#\"']+")),
     (
         "url-encoded-secret",
         re.compile(
@@ -126,19 +129,23 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;#/])\\?[\"']?("
+            r"(?im)(?:^|[\s{,&?;#/\"'])(?:\\?[\"']|:)?("
             r"[a-z0-9_.-]*?(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|senha|parola|"
             r"parola[ _-]?d'?ordine|wachtwoord|haslo|hasło|losenord|lösenord|salasana|private[ _-]?key|"
             r"priv[ _-]?key|pre[ _-]?shared[ _-]?key|psk|api[ _-]?key|auth[ _-]?key|secret[ _-]?key|"
             r"access[ _-]?key|wifi[ _-]?key|totp(?:[ _-]?seed)?|mfa[ _-]?seed|"
             r"recovery[ _-]?(?:codes?|key)|luks[ _-]?key|unlock[ _-]?key|mot[ _-]?de[ _-]?passe|kennwort|"
             r"signing[ _-]?key|encryption[ _-]?key|hmac[ _-]?key|cookie|authelia[ _-]?session|"
-            r"session[ _-]?(?:id|token|cookie)|snmp[ _-]?community|"
+            r"session[ _-]?(?:id|token|cookie)|snmp[ _-]?community|proxy[ _-]?authorization|authorization|"
+            r"client[ _-]?secret|auth[ _-]?token|sshpass|x[ _-]?amz[ _-]?signature|"
             r"tokens?|secret|credentials?|bearer|master[ _-]?key|webpassword)"
             r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
             r"|(?:пароль|пapoль|パスワード|密码)"
             r")\\?[\"']?"
-            r"\s*[:=]\s*\\?[\"']?([|>][+-]?[ \t]*\r?\n[ \t]+[^\r\n]+|[^\s\"',}&;#\\]+)",
+            r"\s*(?:=>|[:=])\s*\\?[\"']?"
+            r"([|>][+-]?[ \t]*\r?\n[ \t]+[^\r\n]+"
+            r"|(?:Token|Digest|Basic|Bearer|ApiKey|AWS4-HMAC-SHA256|OAuth|MAC)\s+[^\r\n\"',}&;#]+"
+            r"|[^\s\"',}&;#\\>]+)",
         ),
     ),
     (
@@ -247,12 +254,18 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "psk",
     "apikey",
     "authkey",
+    "accesskey",
+    "secretkey",
     "apitoken",
     "authtoken",
     "accesstoken",
+    "clientsecret",
+    "sshpass",
+    "xamzsignature",
     "credential",
     "bearer",
     "authorization",
+    "proxyauthorization",
     "cookie",
     "signingkey",
     "encryptionkey",
@@ -602,6 +615,15 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
             if 0x20 <= cp <= 0x7E:
                 decoded = chr(cp)
                 orig_end = i + 3
+                if (
+                    decoded == "%"
+                    and orig_end + 2 <= n
+                    and all(c in _HEX_DIGITS for c in text[orig_end : orig_end + 2])
+                ):
+                    nested_cp = int(text[orig_end : orig_end + 2], 16)
+                    if 0x20 <= nested_cp <= 0x7E:
+                        decoded = chr(nested_cp)
+                        orig_end = orig_end + 2
         elif ch == "&":
             entity_match = _HTML_ENTITY_RE.match(text, i)
             if entity_match is not None:
@@ -677,9 +699,28 @@ def _scrub_shadow_spans(text: str) -> str:
 
 
 def scrub_secrets_in_text(text: str) -> str:
-    """Replace any secret-shaped spans (including repr escapes and NFKC/zero-width obfuscation) with `[REDACTED]`."""
+    """Replace any secret-shaped spans with `[REDACTED]`, guaranteeing no residual secret match remains."""
     cleaned = _scrub_single_form(text)
-    return _scrub_shadow_spans(cleaned)
+    cleaned = _scrub_shadow_spans(cleaned)
+    if find_secret_violation(cleaned) is not None:
+        lines = cleaned.splitlines(keepends=True)
+        scrubbed_lines = [
+            ("[REDACTED]\n" if line.endswith("\n") else "[REDACTED]")
+            if find_secret_violation(line) is not None
+            else line
+            for line in lines
+        ]
+        cleaned = "".join(scrubbed_lines)
+        if find_secret_violation(cleaned) is not None:
+            return "[REDACTED]"
+    return cleaned
+
+
+def scrub_identifier(raw: object) -> str:
+    """Safely format an untrusted identifier before quoting, redacting raw secret inputs upfront."""
+    if isinstance(raw, str) and find_secret_violation(raw) is not None:
+        return "'[REDACTED]'"
+    return scrub_secrets_in_text(repr(raw))
 
 
 def format_validation_error(error: ValidationError) -> str:

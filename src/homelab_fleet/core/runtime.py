@@ -18,7 +18,7 @@ from homelab_fleet.core.db import AuditEntry, Database
 from homelab_fleet.core.events import Event, EventBus, EventEnvelope, Severity
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, CapabilityTier, Service
-from homelab_fleet.domain.secrets import format_validation_error, redact_sensitive
+from homelab_fleet.domain.secrets import format_validation_error, redact_sensitive, scrub_secrets_in_text
 
 
 class ConfigReloaded(Event):
@@ -250,9 +250,9 @@ class Runtime:
     ) -> AuditEntry | None:
         if self._db is None:
             return None
-        clean_actor = str(redact_sensitive(actor))
-        clean_action = str(redact_sensitive(action))
-        clean_summary = str(redact_sensitive(summary))
+        clean_actor = scrub_secrets_in_text(str(redact_sensitive(actor)))
+        clean_action = scrub_secrets_in_text(str(redact_sensitive(action)))
+        clean_summary = scrub_secrets_in_text(str(redact_sensitive(summary)))
         return await self._db.record_audit(
             actor=clean_actor,
             channel=channel,

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.planner import build_plan
+from homelab_fleet.domain.secrets import scrub_identifier
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
@@ -334,7 +335,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             expected_prof_ver = snap_prof_ver
         node = graph.node_map().get(request.node_id)
         if node is None:
-            raise ActionError(f"unknown service node {request.node_id!r}", status=404)
+            raise ActionError(f"unknown service node {scrub_identifier(request.node_id)}", status=404)
         if not isinstance(node.config, AppServiceConfig):
             raise ActionError(f"node {request.node_id!r} is not a toggleable app_service", status=400)
         if not node.config.controllable:

@@ -93,7 +93,7 @@ export function NodeCanvasView({
   const [edgeBmcChannel, setEdgeBmcChannel] = useState("lanplus");
   const [edgeKeepaliveS, setEdgeKeepaliveS] = useState("25");
   const [edgeHardDep, setEdgeHardDep] = useState(true);
-  const [zoomMode, setZoomMode] = useState<"fit" | "75" | "100">("100");
+  const [zoomMode, setZoomMode] = useState<"fit" | "75" | "100">("fit");
   const [viewportWidth, setViewportWidth] = useState<number>(800);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
 
@@ -231,8 +231,9 @@ export function NodeCanvasView({
       .map((item) => item.trim())
       .filter((item) => /^\d+$/.test(item))
       .map((item) => Number.parseInt(item, 10));
-    const parsedSpeed = Number.parseInt(edgeSpeedMbps, 10);
-    const parsedKeepalive = Number.parseInt(edgeKeepaliveS, 10);
+    const parsedSpeed = edgeSpeedMbps.trim() === "" ? null : Number.parseInt(edgeSpeedMbps, 10);
+    const parsedKeepalive =
+      edgeKeepaliveS.trim() === "" ? null : Number.parseInt(edgeKeepaliveS, 10);
     const dataMap: Record<EdgeKind, TopologyEdge["data"]> = {
       ethernet: {
         kind: "ethernet",
@@ -240,7 +241,7 @@ export function NodeCanvasView({
         vlan_id: Number.parseInt(edgeVlanId, 10) || 1,
         trunk_vlans: trunkVlans,
         poe: edgePoe,
-        speed_mbps: Number.isNaN(parsedSpeed) ? 1000 : parsedSpeed,
+        speed_mbps: parsedSpeed !== null && !Number.isNaN(parsedSpeed) ? parsedSpeed : null,
       },
       manages_bmc: { kind: "manages_bmc", channel: edgeBmcChannel.trim() || "lanplus" },
       dns_record: {
@@ -266,7 +267,8 @@ export function NodeCanvasView({
       wireguard_peer: {
         kind: "wireguard_peer",
         allowed_ips: allowedIps.length > 0 ? allowedIps : ["10.8.0.10/32"],
-        keepalive_s: Number.isNaN(parsedKeepalive) ? 25 : parsedKeepalive,
+        keepalive_s:
+          parsedKeepalive !== null && !Number.isNaN(parsedKeepalive) ? parsedKeepalive : null,
       },
       hosts_workload: { kind: "hosts_workload", isolation: edgeIsolation },
       depends_on: { kind: "depends_on", hard: edgeHardDep },
@@ -310,7 +312,7 @@ export function NodeCanvasView({
       const socks = (drv?.sockets ?? []).filter((sock) => sock.direction === direction);
       const sockIndex = socks.findIndex((sock) => sock.id === socketId);
       if (sockIndex < 0) return 38;
-      return 62 + sockIndex * 18;
+      return 70 + sockIndex * 18;
     };
     const labelForEdge = (edge: TopologyEdge): string => {
       const data = edge.data;
@@ -333,7 +335,7 @@ export function NodeCanvasView({
       list.push(edge);
       pairBuckets.set(pairKey, list);
     }
-    return visibleEdges.flatMap((edge) => {
+    const rawEdges = visibleEdges.flatMap((edge) => {
       const src = nodeMap.get(edge.source_node);
       const dst = nodeMap.get(edge.target_node);
       if (!src || !dst) return [];
@@ -343,7 +345,7 @@ export function NodeCanvasView({
           : `${edge.target_node}::${edge.source_node}`;
       const siblings = pairBuckets.get(pairKey) ?? [edge];
       const idx = siblings.indexOf(edge);
-      const offset = (idx - (siblings.length - 1) / 2) * 14;
+      const offset = (idx - (siblings.length - 1) / 2) * 26;
       const srcPos = src.canvas_pos ?? { x: 0, y: 0 };
       const dstPos = dst.canvas_pos ?? { x: 0, y: 0 };
       const srcSockY = socketOffsetFor(src, edge.source_socket, "out");
@@ -384,6 +386,39 @@ export function NodeCanvasView({
       const label = labelForEdge(edge);
       const pillWidth = Math.max(48, label.length * 6.8 + 12);
       return [{ edge, path, labelX, labelY, label, pillWidth }];
+    });
+    const placed: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    const collides = (x: number, y: number, w: number) => {
+      const halfW = w / 2 + 3;
+      const halfH = 12;
+      return placed.some(
+        (box) =>
+          x - halfW < box.x2 && x + halfW > box.x1 && y - halfH < box.y2 && y + halfH > box.y1,
+      );
+    };
+    return rawEdges.map((item) => {
+      let y = item.labelY;
+      if (collides(item.labelX, y, item.pillWidth)) {
+        for (let step = 1; step <= 8; step += 1) {
+          const down = item.labelY + step * 24;
+          if (!collides(item.labelX, down, item.pillWidth)) {
+            y = down;
+            break;
+          }
+          const up = item.labelY - step * 24;
+          if (up >= 14 && !collides(item.labelX, up, item.pillWidth)) {
+            y = up;
+            break;
+          }
+        }
+      }
+      placed.push({
+        x1: item.labelX - item.pillWidth / 2 - 3,
+        y1: y - 12,
+        x2: item.labelX + item.pillWidth / 2 + 3,
+        y2: y + 12,
+      });
+      return y === item.labelY ? item : { ...item, labelY: y };
     });
   }, [visibleEdges, nodeMap, driverMap]);
 

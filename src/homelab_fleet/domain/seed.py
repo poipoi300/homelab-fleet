@@ -150,7 +150,7 @@ def default_topology() -> TopologyGraph:
             label="Brain & Interconnect (.2)",
             control_plane_role="hub",
             profile_id="ubuntu-server-base",
-            overrides={"arcus_profile": "server-brain"},
+            overrides={"arcus_profile": "server-brain", "keep_lightweight": True},
             config=LinuxHostConfig(
                 hostname="brain-1",
                 os_family="ubuntu",

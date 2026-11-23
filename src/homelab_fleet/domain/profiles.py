@@ -11,8 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, m
 
 from homelab_fleet.domain.secrets import assert_no_inline_secrets
 from homelab_fleet.domain.topology import (
-    TRUENAS_FORBIDDEN_PROFILE_KEYS,
     NodeKind,
+    find_disallowed_truenas_keys,
     validate_no_control_chars,
     validate_slug,
 )
@@ -56,9 +56,9 @@ class NodeProfile(BaseModel):
     @model_validator(mode="after")
     def _check_truenas_appliance_keys(self) -> NodeProfile:
         if self.node_kind == "truenas_blade":
-            forbidden = sorted(set(self.values) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
-            if forbidden:
-                raise ValueError("TrueNAS SCALE profiles forbid mutable-OS keys: " + ", ".join(forbidden))
+            disallowed = find_disallowed_truenas_keys(self.values)
+            if disallowed:
+                raise ValueError("TrueNAS SCALE profiles forbid non-appliance keys: " + ", ".join(disallowed))
         return self
 
 
@@ -93,9 +93,9 @@ class HardwareMixin(BaseModel):
     @model_validator(mode="after")
     def _check_truenas_appliance_keys(self) -> HardwareMixin:
         if "truenas_blade" in self.applies_to:
-            forbidden = sorted(set(self.values) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
-            if forbidden:
-                raise ValueError("mixins targeting TrueNAS SCALE forbid mutable-OS keys: " + ", ".join(forbidden))
+            disallowed = find_disallowed_truenas_keys(self.values)
+            if disallowed:
+                raise ValueError("mixins targeting TrueNAS SCALE forbid non-appliance keys: " + ", ".join(disallowed))
         return self
 
 
@@ -307,10 +307,10 @@ def resolve_profile(
         merged = _merge_dicts(merged, dict(overrides), "", "override", node_id, provenance)
 
     if root_kind == "truenas_blade":
-        forbidden = sorted(set(merged) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
-        if forbidden:
+        disallowed = find_disallowed_truenas_keys(merged)
+        if disallowed:
             raise ProfileError(
-                "TrueNAS SCALE is an immutable appliance and forbids mutable-OS keys: " + ", ".join(forbidden)
+                "TrueNAS SCALE is an immutable appliance and forbids non-appliance keys: " + ", ".join(disallowed)
             )
 
     if params:
