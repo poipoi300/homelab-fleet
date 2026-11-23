@@ -501,7 +501,8 @@ export function NodeCanvasView({
                           setSaveError(null);
                           const targetDraftId = activeDraft.draft_id;
                           const targetNodeId = selected.id;
-                          const nextConfig = (editedConfig ??
+                          const submittedConfig = editedConfig;
+                          const nextConfig = (submittedConfig ??
                             selected.config) as FleetNode["config"];
                           void onSaveNodeToDraft(targetDraftId, {
                             ...selected,
@@ -512,7 +513,9 @@ export function NodeCanvasView({
                                 activeDraftIdRef.current === targetDraftId &&
                                 selectedIdRef.current === targetNodeId
                               ) {
-                                setEditedConfig(null);
+                                setEditedConfig((current) =>
+                                  current === submittedConfig ? null : current,
+                                );
                               }
                               setSaveMessage(`Updated ${targetNodeId} in draft.`);
                             })

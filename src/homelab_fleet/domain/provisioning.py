@@ -43,11 +43,11 @@ class BundleSecurityError(ValueError):
 def _validate_url_host_and_port(url: str, *, label: str, allowed_schemes: frozenset[str], require_path: bool) -> str:
     _scheme, _host, _port, path, query, fragment = parse_http_url(url, label, allowed_schemes=allowed_schemes)
     if query or fragment:
-        raise ValueError(f"invalid {label} {url!r}: query strings and fragments are not permitted")
+        raise ValueError(f"invalid {label}: query strings and fragments are not permitted")
     if require_path and (not path or path == "/"):
-        raise ValueError(f"invalid {label} {url!r}: repository path is required")
+        raise ValueError(f"invalid {label}: repository path is required")
     if not _SAFE_URL_PATH_RE.fullmatch(path):
-        raise ValueError(f"invalid {label} {url!r}: path contains disallowed characters")
+        raise ValueError(f"invalid {label}: path contains disallowed characters")
     return url
 
 
@@ -73,7 +73,7 @@ def _validate_debian_packages(packages: list[str]) -> list[str]:
     for pkg in packages:
         validate_no_control_chars(pkg, "packages")
         if not _DEBIAN_PACKAGE_RE.fullmatch(pkg):
-            raise ValueError(f"invalid Debian package name {pkg!r} (must match ^[a-z0-9][a-z0-9+.-]{{0,127}}$)")
+            raise ValueError("invalid Debian package name (must match ^[a-z0-9][a-z0-9+.-]{0,127}$)")
         if pkg not in seen:
             seen.add(pkg)
             cleaned.append(pkg)
@@ -141,7 +141,7 @@ class BundleRequest(BaseModel):
     @classmethod
     def _check_version(cls, value: str) -> str:
         if not _SEMVER_TAG_RE.fullmatch(value):
-            raise ValueError(f"arcus_version {value!r} must be a pinned semver tag like 'v0.4.0' (never 'latest')")
+            raise ValueError("arcus_version must be a pinned semver tag like 'v0.4.0' (never 'latest')")
         return value
 
     @field_validator("dotfiles_repo_url")
@@ -165,7 +165,7 @@ class BundleRequest(BaseModel):
             if "PRIVATE KEY" in text:
                 raise ValueError("ssh_authorized_keys must contain public keys only, never private keys")
             if not _SSH_PUBKEY_RE.fullmatch(text):
-                raise ValueError(f"invalid OpenSSH public key format: {text[:32]!r}")
+                raise ValueError("invalid OpenSSH public key format")
             assert_no_inline_secrets(text, "ssh_authorized_keys")
             cleaned.append(text)
         return cleaned
@@ -284,7 +284,7 @@ def _validate_zfs_pools(pools: list[str]) -> list[str]:
     for pool in pools:
         validate_no_control_chars(pool, "zfs_pools")
         if not _ZFS_POOL_RE.fullmatch(pool):
-            raise ValueError(f"invalid ZFS pool name {pool!r} (must match ^[A-Za-z][A-Za-z0-9._-]{{0,63}}$)")
+            raise ValueError("invalid ZFS pool name (must match ^[A-Za-z][A-Za-z0-9._-]{0,63}$)")
         cleaned.append(pool)
     return cleaned
 

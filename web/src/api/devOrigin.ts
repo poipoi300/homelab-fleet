@@ -16,6 +16,7 @@ export function buildAllowedDevOrigins(hostname: string, port: number): Set<stri
   const origins = new Set<string>();
   for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
     origins.add(`http://${host}:${port}`);
+    if (port === 80) origins.add(`http://${host}`);
   }
   return origins;
 }

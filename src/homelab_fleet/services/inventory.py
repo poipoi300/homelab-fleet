@@ -8,10 +8,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
-from homelab_fleet.domain.secrets import scrub_secrets_in_text
+from homelab_fleet.domain.secrets import format_validation_error
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     CanvasPosition,
@@ -64,6 +64,11 @@ class ImportDiscoveredInput(BaseModel):
         default_factory=list,
         json_schema_extra=ui(help="Subset of discovered suggested_id values to import; empty imports all new."),
     )
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class InventoryService(Service[InventoryConfig, InventoryState]):
@@ -222,7 +227,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             )
         except ValidationError as error:
             raise ActionError(
-                f"cannot import discovered services into draft: {scrub_secrets_in_text(str(error))}",
+                f"cannot import discovered services into draft: {format_validation_error(error)}",
                 status=422,
             ) from error
         return await self._topology.save_draft(draft, create_only=True)

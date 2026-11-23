@@ -5,6 +5,9 @@ import {
   ApiError,
   applyStreamMessage,
   callServiceAction,
+  type Draft,
+  type DriverDescriptor,
+  type FleetNode,
   type FleetStates,
   fetchDescriptors,
   fetchServiceConfig,
@@ -2651,5 +2654,270 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         "committed",
       ),
     );
+  });
+
+  test("Round 13 fixes: ProfilesView grid-cols-1/min-w-0, external delete clears ghost draft, in-flight edits survive save, SchemaForm groups, port-80 dev origin, and persisted approval receipt", async () => {
+    // 1. Neon NB2: buildAllowedDevOrigins includes bare port-80 origins symmetrically with hosts
+    const origins80 = buildAllowedDevOrigins("127.0.0.1", 80);
+    expect(origins80.has("http://127.0.0.1")).toBe(true);
+    expect(origins80.has("http://localhost")).toBe(true);
+    expect(origins80.has("http://[::1]")).toBe(true);
+
+    // 2. Neon B1: ProfilesView provenance list uses grid-cols-1 + min-w-0 to prevent 390px overflow
+    const resolvedMock = {
+      profile_id: "ubuntu-t3-worker",
+      node_kind: "linux_host" as const,
+      chain: ["ubuntu-server-base", "ubuntu-t3-worker"],
+      applied_mixins: [],
+      values: {
+        packages: ["ca-certificates", "curl", "git", "openssl", "wireguard-tools", "tmux", "jq"],
+      },
+      provenance: [
+        { path: "packages", layer_kind: "profile" as const, source_id: "ubuntu-t3-worker" },
+      ],
+    };
+    const { container: profContainer } = render(
+      <ProfilesView
+        profiles={[
+          {
+            id: "ubuntu-t3-worker",
+            title: "Ubuntu T3 Worker",
+            node_kind: "linux_host",
+            extends: "ubuntu-server-base",
+            description: "Worker",
+            values: {},
+          },
+        ]}
+        mixins={[]}
+        nodes={SAMPLE_NODES as unknown as FleetNode[]}
+        onResolveProfile={async () => resolvedMock}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Inspect provenance" }));
+    await waitFor(() => expect(screen.getByText("Field Provenance:")).toBeTruthy());
+    const provList = profContainer.querySelector("ul.grid");
+    expect(provList?.className).toContain("grid-cols-1");
+    expect(provList?.querySelector("li")?.className).toContain("min-w-0");
+    cleanup();
+
+    // 3. Neon NB3: SchemaForm renders x-ui.group headings cleanly
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            management_ip: { type: "string", "x-ui": { group: "Network" } },
+            hostname: { type: "string", "x-ui": { group: "Identity" } },
+          },
+        }}
+        value={{ management_ip: "192.168.2.4", hostname: "truenas-r1-c1" }}
+        onChange={() => {}}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "Network" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Identity" })).toBeTruthy();
+    cleanup();
+
+    // 4. Neon B3: NodeCanvasView in-flight save does NOT clobber subsequent unsaved edits
+    let resolveSave: (() => void) | null = null;
+    const sampleFleetNodes = SAMPLE_NODES as unknown as FleetNode[];
+    const draftForClobber: Draft = {
+      draft_id: "inflight-d",
+      title: "In-flight edit",
+      base_revision: 1,
+      source: "ui",
+      created_at: 1,
+      topology_hash: "a".repeat(64),
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: sampleFleetNodes, edges: [] },
+    };
+    const driversForClobber =
+      ((SAMPLE_STATES.drivers?.state ?? {}) as { drivers?: DriverDescriptor[] }).drivers ?? [];
+    render(
+      <NodeCanvasView
+        nodes={sampleFleetNodes}
+        edges={[]}
+        drafts={[draftForClobber]}
+        drivers={driversForClobber}
+        onSaveNodeToDraft={() =>
+          new Promise<void>((resolve) => {
+            resolveSave = resolve;
+          })
+        }
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "inflight-d" },
+    });
+    const ipInput = screen.getByLabelText("Management ip") as HTMLInputElement;
+    fireEvent.change(ipInput, { target: { value: "192.168.2.9" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() => expect(resolveSave).not.toBeNull());
+    // Edit again while Save #1 is still in flight
+    fireEvent.change(ipInput, { target: { value: "192.168.2.10" } });
+    expect(ipInput.value).toBe("192.168.2.10");
+    act(() => {
+      resolveSave?.();
+    });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Updated"));
+    expect(ipInput.value).toBe("192.168.2.10");
+    cleanup();
+
+    // 5. Neon B2 + NB4: External delete clears optimistic ghost draft (both WS-seen & coalesced), and approval receipt persists across tab switch
+    let wsR13: {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      send: (data: string) => void;
+      close: () => void;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsR13 {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = () => {};
+      close = () => {};
+      constructor(_url: string) {
+        wsR13 = this;
+      }
+    } as unknown as typeof WebSocket;
+
+    const hashA = "c".repeat(64);
+    const hashB = "d".repeat(64);
+    const makeDraft = (id: string, hash: string): Draft => ({
+      draft_id: id,
+      title: `Draft ${id}`,
+      base_revision: 1,
+      source: "ui",
+      created_at: 10,
+      topology_hash: hash,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: sampleFleetNodes, edges: [] },
+    });
+    let serverDrafts: Draft[] = [makeDraft("keep-draft", hashA)];
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.endsWith("/api/services/topology/state")) {
+        return new Response(
+          JSON.stringify({
+            rev: 5,
+            state: {
+              committed: {
+                schema_version: 1,
+                revision: 1,
+                racks: [],
+                nodes: SAMPLE_NODES,
+                edges: [],
+              },
+              drafts: serverDrafts,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/config")) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify(makeDraft("ghost-draft", hashB)), { status: 200 });
+      }
+      if (url.includes("/actions/simulate")) {
+        return new Response(
+          JSON.stringify({
+            plan_id: `plan-keep-draft-${hashA}`,
+            draft_id: "keep-draft",
+            base_revision: 1,
+            committed_revision: 1,
+            generated_at: 20,
+            topology_hash: hashA,
+            blocked: false,
+            highest_risk: "high",
+            cut_vertices: [],
+            diagnostics: [],
+            phases: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/mint-approval")) {
+        return new Response(
+          JSON.stringify({
+            approval_token: "apr_persisted_token",
+            plan_id: `plan-keep-draft-${hashA}`,
+            topology_hash: hashA,
+            issued_by: "operator",
+            expires_at: 9999999999,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsR13).not.toBeNull());
+    act(() => {
+      wsR13?.onopen?.();
+      wsR13?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "drivers", rev: 1, state: SAMPLE_STATES.drivers?.state ?? { drivers: [] } },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 1,
+                  racks: [],
+                  nodes: SAMPLE_NODES,
+                  edges: [],
+                },
+                drafts: serverDrafts,
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            { service: "profiles", rev: 1, state: { profiles: [], mixins: [] } },
+          ],
+        }),
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+
+    // Create ghost-draft locally, while server externally deletes it (not in serverDrafts)
+    fireEvent.change(screen.getByPlaceholderText("add-caddy-route"), {
+      target: { value: "ghost-draft" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Describe the change..."), {
+      target: { value: "Ghost" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
+    await waitFor(() => expect(screen.getByText("Draft ghost-draft")).toBeTruthy());
+    // Bounded reconciliation fetch confirms server lacks ghost-draft -> disappears cleanly!
+    await waitFor(() => expect(screen.queryByText("Draft ghost-draft")).toBeNull(), {
+      timeout: 1500,
+    });
+
+    // Simulate keep-draft, mint approval, switch to Node Canvas and back -> approval receipt persists!
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Mint Approval Token" })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(screen.getByText(/Ready to apply/i)).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    await waitFor(() => expect(screen.getByText(/Ready to apply/i)).toBeTruthy());
+    expect((screen.getByRole("button", { name: "Apply Plan" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    serverDrafts = [];
   });
 });

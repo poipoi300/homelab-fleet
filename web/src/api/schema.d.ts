@@ -453,6 +453,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/profiles/actions/reset-enrollment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reset node enrollment binding
+         * @description Revoke active tokens and clear a node's bound enrollment/WireGuard identity for OS reinstall.
+         */
+        post: operations["profiles_reset_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/profiles/actions/resolve": {
         parameters: {
             query?: never;
@@ -694,7 +714,7 @@ export interface paths {
         put?: never;
         /**
          * Delete node from draft
-         * @description Remove a node and its incident edges from a staged draft.
+         * @description Remove a node (and optionally its paired BMC) plus incident edges from a staged draft.
          */
         post: operations["topology_delete_node"];
         delete?: never;
@@ -1188,6 +1208,11 @@ export interface components {
         };
         /** DeleteNodeInput */
         DeleteNodeInput: {
+            /**
+             * Cascade Paired Bmc
+             * @default false
+             */
+            cascade_paired_bmc: boolean;
             /** Draft Id */
             draft_id: string;
             /** Node Id */
@@ -2088,6 +2113,11 @@ export interface components {
             one_time_token: string;
             /** Wireguard Public Key */
             wireguard_public_key?: string | null;
+        };
+        /** ResetEnrollmentInput */
+        ResetEnrollmentInput: {
+            /** Node Id */
+            node_id: string;
         };
         /** ResolveProfileInput */
         ResolveProfileInput: {
@@ -3381,6 +3411,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProvisioningBundle"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    profiles_reset_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResetEnrollmentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
                 };
             };
             /** @description Validation Error */

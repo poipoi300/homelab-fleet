@@ -16,6 +16,7 @@ export function PlanView({
   lastPlan,
   plansByDraft = {},
   staleDraftIds = [],
+  receiptsByDraft,
   onCreateDraft,
   onSimulate,
   onMintApproval,
@@ -26,6 +27,7 @@ export function PlanView({
   lastPlan: ExecutionPlan | null;
   plansByDraft?: Record<string, ExecutionPlan>;
   staleDraftIds?: string[];
+  receiptsByDraft?: Record<string, ApprovalReceipt>;
   onCreateDraft?: (draftId: string, title: string) => Promise<void>;
   onSimulate: (draftId: string) => Promise<ExecutionPlan | null>;
   onMintApproval?: (
@@ -45,7 +47,7 @@ export function PlanView({
   const [selectedDraftId, setSelectedDraftId] = useState<string | null>(
     lastPlan?.draft_id ?? drafts[0]?.draft_id ?? null,
   );
-  const [receipt, setReceipt] = useState<ApprovalReceipt | null>(null);
+  const [localReceipt, setLocalReceipt] = useState<ApprovalReceipt | null>(null);
   const [applyBanner, setApplyBanner] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
@@ -53,6 +55,10 @@ export function PlanView({
     ? (drafts.find((draft) => draft.draft_id === selectedDraftId) ?? null)
     : null;
   const activeDraftId = selectedDraft?.draft_id ?? null;
+  const receipt =
+    activeDraftId && receiptsByDraft !== undefined
+      ? (receiptsByDraft[activeDraftId] ?? localReceipt)
+      : localReceipt;
   const selectedIsStale = activeDraftId !== null && staleDraftIds.includes(activeDraftId);
   const lastPlanMatchesSelected =
     selectedDraft !== null &&
@@ -245,7 +251,7 @@ export function PlanView({
                       activePlan.topology_hash,
                       activePlan.plan_id,
                     )
-                      .then((minted) => setReceipt(minted))
+                      .then((minted) => setLocalReceipt(minted))
                       .catch((err: unknown) => setPlanError(String(err)));
                   }}
                   className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-1 text-xs font-medium text-[var(--fleet-warn-text)] hover:brightness-95"
@@ -266,7 +272,7 @@ export function PlanView({
                       tokenMatchesPlan ? receipt?.approval_token : undefined,
                     )
                       .then((result) => {
-                        setReceipt(null);
+                        setLocalReceipt(null);
                         setSelectedDraftId(null);
                         setApplyBanner(
                           `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`,

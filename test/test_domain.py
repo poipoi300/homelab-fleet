@@ -2809,3 +2809,133 @@ def test_round12_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> No
                 one_time_token="short-lived-bootstrap-token-value",
             ),
         )
+
+
+def test_round13_escaped_secret_scrubbing_confusables_no_raw_echo_and_live_blade_risk() -> None:
+    """Verify Round 13 domain fixes: repr-escaped/ZWSP scrubbing, U+0501 confusable, no raw echo, live blade risk."""
+    from pydantic import JsonValue
+
+    from homelab_fleet.domain.secrets import format_validation_error, scrub_secrets_in_text
+    from homelab_fleet.domain.topology import (
+        parse_http_url,
+        validate_cidr,
+        validate_hostname,
+        validate_ip,
+        validate_linux_user,
+        validate_slug,
+    )
+
+    ant_key = "sk-ant-api03-Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe"
+    ghp_tok = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    ghp_zwsp_repr = "ghp_\\u200bA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+    # 1. Claude B1: scrub_secrets_in_text catches repr-escaped \t/\n/\u200b/\U0000200b and real zero-width chars
+    for leaky_text in (
+        f"input_value='\\t{ant_key}'",
+        f"input_value='\\n{ghp_tok}'",
+        f"input_value='{ghp_zwsp_repr}'",
+        f"input_value='ghp_\\U0000200b{ghp_tok[4:]}'",
+        f"input_value='ghp_\u200b{ghp_tok[4:]}'",
+        f"input_value='\\x09{ant_key}'",
+        "url: ?pass=hunter2\\n",
+    ):
+        scrubbed = scrub_secrets_in_text(leaky_text)
+        assert "Zq9Xw8Vu7Ts6" not in scrubbed
+        assert "A1b2C3d4E5f6" not in scrubbed
+        assert "hunter2" not in scrubbed
+        assert "[REDACTED]" in scrubbed
+
+    # Non-secret shadow cases stay untouched (empty string, Basic non-b64, SSH pubkey, sudo NOPASSWD)
+    assert scrub_secrets_in_text("") == ""
+    assert scrub_secrets_in_text("Basic not-b64!!") == "Basic not-b64!!"
+    assert "NOPASSWD: ALL" in scrub_secrets_in_text("ALL=(ALL) NOPASSWD: ALL")
+    ssh_line = f"ssh-ed25519 {'A' * 43}= operator@box"
+    assert scrub_secrets_in_text(ssh_line) == ssh_line
+
+    # 2. Claude NB6: Extended lookalike confusables (Cyrillic U+0501 komi de in password key) rejected & redacted
+    confusable_dict: dict[str, JsonValue] = {"passwor\u0501": "hunter2"}
+    with pytest.raises(ValueError):
+        assert_no_inline_secrets(confusable_dict, "overrides")
+    assert redact_sensitive(confusable_dict) == {"passwor\u0501": "[REDACTED]"}
+
+    # 3. Claude B1: Primitive domain validators NEVER echo raw untrusted values in ValueError messages
+    raw_secret = f"\t{ant_key}"
+    for validator_call in (
+        lambda: validate_slug(raw_secret, "node_id"),
+        lambda: parse_http_url(f"not-a-url-{ant_key}", "api_url"),
+        lambda: parse_http_url(f"https://example.com/{ant_key} trailing", "api_url"),
+        lambda: parse_http_url(f"https://user:{ant_key}@192.168.2.4/", "api_url"),
+        lambda: parse_http_url(f"https://[bad:{ant_key}]/", "api_url"),
+        lambda: parse_http_url(f"https://192.168.2.4:abc{ant_key}/", "api_url"),
+        lambda: validate_hostname(f"bad host {ant_key}", "hostname"),
+        lambda: validate_linux_user(f"1{ant_key}"),
+        lambda: validate_ip(raw_secret),
+        lambda: validate_cidr(raw_secret),
+    ):
+        with pytest.raises(ValueError) as exc:
+            validator_call()
+        assert "Zq9Xw8Vu7Ts6" not in str(exc.value)
+
+    for bad_repo in (
+        f"https://github.com/org/repo?token={ant_key}",
+        "https://github.com/",
+    ):
+        with pytest.raises(ValidationError) as repo_exc:
+            BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA, dotfiles_repo_url=bad_repo)
+        assert "Zq9Xw8Vu7Ts6" not in format_validation_error(repo_exc.value)
+
+    with pytest.raises(ValidationError) as pub_exc:
+        BundleRequest(ssh_authorized_keys=[ant_key], arcus_sha256=DUMMY_SHA)
+    formatted = format_validation_error(pub_exc.value)
+    assert "Zq9Xw8Vu7Ts6" not in formatted
+    assert "invalid OpenSSH public key format" in formatted
+
+    # 4. Claude NB1: Mutating live truenas-r1-c1 (zfs_pools) MUST classify >= high, while planned blade stays medium
+    base = default_topology()
+    live_blade = base.node_map()["truenas-r1-c1"]
+    assert isinstance(live_blade.config, TrueNasBladeConfig)
+    edited_live = live_blade.model_copy(
+        update={"config": live_blade.config.model_copy(update={"zfs_pools": ["tank", "nvme-fast"]})}
+    )
+    live_plan = build_plan(
+        base,
+        Draft(
+            draft_id="edit-live-blade",
+            title="Edit live blade ZFS pools",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[edited_live if n.id == "truenas-r1-c1" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert live_plan.highest_risk in {"high", "control_plane_critical"}
+
+    planned_blade = base.node_map()["truenas-r1-c2"]
+    assert isinstance(planned_blade.config, TrueNasBladeConfig)
+    edited_planned = planned_blade.model_copy(
+        update={"config": planned_blade.config.model_copy(update={"zfs_pools": ["tank", "scratch"]})}
+    )
+    planned_plan = build_plan(
+        base,
+        Draft(
+            draft_id="edit-planned-blade",
+            title="Edit planned blade ZFS pools",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[edited_planned if n.id == "truenas-r1-c2" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert planned_plan.highest_risk == "medium"

@@ -864,6 +864,8 @@ def _classify_single(node: FleetNode, operation: StepOperation, cut_vertices: se
         or node.id in cut_vertices
     ):
         return "control_plane_critical"
+    if node.kind == "truenas_blade" and node.lifecycle == "live":
+        return "high"
     if node.kind in {"truenas_blade", "ipmi_bmc", "linux_host"}:
         return "high" if operation == "delete" else "medium"
     if isinstance(node.config, AppServiceConfig) and not node.config.controllable:

@@ -995,6 +995,15 @@
       "DeleteNodeInput": {
         "additionalProperties": false,
         "properties": {
+          "cascade_paired_bmc": {
+            "default": false,
+            "title": "Cascade Paired Bmc",
+            "type": "boolean",
+            "x-ui": {
+              "help": "Also remove a paired IPMI/Redfish BMC node when deleting its target host or blade.",
+              "widget": "toggle"
+            }
+          },
           "draft_id": {
             "title": "Draft Id",
             "type": "string",
@@ -3457,6 +3466,23 @@
         "title": "RedeemEnrollmentInput",
         "type": "object"
       },
+      "ResetEnrollmentInput": {
+        "additionalProperties": false,
+        "properties": {
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "node_id"
+        ],
+        "title": "ResetEnrollmentInput",
+        "type": "object"
+      },
       "ResolveProfileInput": {
         "additionalProperties": false,
         "properties": {
@@ -5758,6 +5784,48 @@
         ]
       }
     },
+    "/api/services/profiles/actions/reset-enrollment": {
+      "post": {
+        "description": "Revoke active tokens and clear a node's bound enrollment/WireGuard identity for OS reinstall.",
+        "operationId": "profiles_reset_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetEnrollmentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset node enrollment binding",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
     "/api/services/profiles/actions/resolve": {
       "post": {
         "description": "Compute concrete config and per-field provenance for a profile + mixins + overrides.",
@@ -6258,7 +6326,7 @@
     },
     "/api/services/topology/actions/delete-node": {
       "post": {
-        "description": "Remove a node and its incident edges from a staged draft.",
+        "description": "Remove a node (and optionally its paired BMC) plus incident edges from a staged draft.",
         "operationId": "topology_delete_node",
         "requestBody": {
           "content": {

@@ -307,7 +307,14 @@ class OriginGuard:
                         scope, receive, send
                     )
                     return
-            origin = headers.get("origin")
+            origins = headers.getlist("origin")
+            if len(origins) > 1:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                await PlainTextResponse("Forbidden origin", status_code=403)(scope, receive, send)
+                return
+            origin = origins[0] if origins else None
             if origin is not None:
                 parsed = origin_scheme_host_port(origin)
                 expected_scheme, expected_port = _request_effective_scheme_and_port(

@@ -173,16 +173,16 @@ export function ProfilesView({
       </div>
 
       {resolved ? (
-        <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+        <div className="min-w-0 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
+            <h2 className="min-w-0 break-all text-sm font-semibold text-[var(--fleet-text)]">
               Field Provenance: <code className="font-mono">{resolved.profile_id}</code>
             </h2>
-            <span className="font-mono text-xs text-[var(--fleet-muted)]">
+            <span className="min-w-0 break-words font-mono text-xs text-[var(--fleet-muted)]">
               chain: {resolved.chain.join(" -> ")}
             </span>
           </div>
-          <ul className="mt-3 grid gap-x-4 gap-y-2 sm:grid-cols-2">
+          <ul className="mt-3 grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
             {resolved.provenance.map((entry) => {
               const resolvedValue = formatResolvedValue(
                 lookupResolvedValue(resolved.values as Record<string, unknown>, entry.path),
@@ -190,7 +190,7 @@ export function ProfilesView({
               return (
                 <li
                   key={entry.path}
-                  className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-2 text-xs"
+                  className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-2 text-xs"
                 >
                   <div className="min-w-0 flex-1">
                     <code className="block break-all font-mono text-[var(--fleet-text)]">

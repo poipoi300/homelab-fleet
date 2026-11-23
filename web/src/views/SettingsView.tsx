@@ -17,9 +17,14 @@ export function SettingsView({
     return props && Object.keys(props).length > 0;
   });
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>(configs);
+  const draftsRef = useRef<Record<string, Record<string, unknown>>>(configs);
   const dirtyRef = useRef<Set<string>>(new Set());
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
 
   useEffect(() => {
     setDrafts((prev) => {
@@ -65,9 +70,12 @@ export function SettingsView({
             onSubmit={(event) => {
               event.preventDefault();
               setError(null);
-              void onSave(desc.id, current)
+              const submitted = current;
+              void onSave(desc.id, submitted)
                 .then(() => {
-                  dirtyRef.current.delete(desc.id);
+                  if (draftsRef.current[desc.id] === submitted) {
+                    dirtyRef.current.delete(desc.id);
+                  }
                   setStatus(`Saved ${desc.title} settings.`);
                 })
                 .catch((err: unknown) => {

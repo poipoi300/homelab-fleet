@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import platform
 import re
 import socket
@@ -238,32 +239,52 @@ def _format_url_host(raw_host: str) -> str:
     return host
 
 
+def _walk_forge_manifests(root: Path, *, skip_dirs: frozenset[str], max_depth: int = 3) -> list[Path]:
+    """Walk `root` up to `max_depth` without following directory symlinks or entering skipped directories."""
+    resolved_root = root.resolve()
+    found: list[Path] = []
+    seen_real: set[Path] = set()
+    queue: list[tuple[Path, int]] = [(root, 0)]
+
+    while queue:
+        current, depth = queue.pop(0)
+        manifest = current / "forge.project.toml"
+        if manifest.is_file() and not manifest.is_symlink():
+            real_manifest = manifest.resolve()
+            rel_parts = (
+                real_manifest.relative_to(resolved_root).parts[:-1]
+                if real_manifest.is_relative_to(resolved_root)
+                else real_manifest.parts[:-1]
+            )
+            if not any(part in skip_dirs for part in rel_parts) and real_manifest not in seen_real:
+                seen_real.add(real_manifest)
+                found.append(manifest)
+
+        if depth >= max_depth:
+            continue
+        for entry in sorted(os.scandir(current), key=lambda e: e.name):
+            if entry.name in skip_dirs:
+                continue
+            if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                queue.append((Path(entry.path), depth + 1))
+    return found
+
+
 def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "workstation-1") -> list[DiscoveredService]:
     """Scan directories (up to depth 3) for `forge.project.toml` manifests and extract services."""
     discovered: list[DiscoveredService] = []
     seen_ids: set[str] = set()
-    skip_dirs = {".git", ".venv", "venv", "node_modules", "dist", "build", "target", "__pycache__"}
+    seen_manifests: set[Path] = set()
+    skip_dirs = frozenset({".git", ".venv", "venv", "node_modules", "dist", "build", "target", "__pycache__"})
 
     for root in roots:
         if not root.is_dir():
             continue
-        seen_paths: set[Path] = set()
-        candidates: list[Path] = []
-        for path in (
-            root / "forge.project.toml",
-            *sorted(root.glob("*/forge.project.toml")),
-            *sorted(root.glob("*/*/forge.project.toml")),
-            *sorted(root.glob("*/*/*/forge.project.toml")),
-        ):
-            rel_parts = path.relative_to(root).parts[:-1]
-            if any(part in skip_dirs for part in rel_parts):
+        for manifest_path in _walk_forge_manifests(root, skip_dirs=skip_dirs, max_depth=3):
+            real_manifest = manifest_path.resolve()
+            if real_manifest in seen_manifests:
                 continue
-            if path not in seen_paths:
-                seen_paths.add(path)
-                candidates.append(path)
-        for manifest_path in candidates:
-            if not manifest_path.is_file():
-                continue
+            seen_manifests.add(real_manifest)
             try:
                 data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):

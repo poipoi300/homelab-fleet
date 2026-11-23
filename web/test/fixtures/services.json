@@ -5572,11 +5572,20 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Remove a node and its incident edges from a staged draft.",
+        "description": "Remove a node (and optionally its paired BMC) plus incident edges from a staged draft.",
         "id": "delete-node",
         "input_schema": {
           "additionalProperties": false,
           "properties": {
+            "cascade_paired_bmc": {
+              "default": false,
+              "title": "Cascade Paired Bmc",
+              "type": "boolean",
+              "x-ui": {
+                "help": "Also remove a paired IPMI/Redfish BMC node when deleting its target host or blade.",
+                "widget": "toggle"
+              }
+            },
             "draft_id": {
               "title": "Draft Id",
               "type": "string",
@@ -17959,6 +17968,57 @@
         },
         "query": true,
         "title": "Preview USB provisioning bundle"
+      },
+      {
+        "confirm": true,
+        "danger": true,
+        "description": "Revoke active tokens and clear a node's bound enrollment/WireGuard identity for OS reinstall.",
+        "id": "reset-enrollment",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "node_id": {
+              "title": "Node Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "node"
+              }
+            }
+          },
+          "required": [
+            "node_id"
+          ],
+          "title": "ResetEnrollmentInput",
+          "type": "object"
+        },
+        "interactive_only": true,
+        "min_tier": "full_operator",
+        "output_schema": {
+          "description": "Simple success action response.",
+          "properties": {
+            "message": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Message"
+            },
+            "ok": {
+              "default": true,
+              "title": "Ok",
+              "type": "boolean"
+            }
+          },
+          "title": "Done",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Reset node enrollment binding"
       },
       {
         "confirm": false,

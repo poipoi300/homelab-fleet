@@ -157,6 +157,17 @@ class RevokeEnrollmentInput(BaseModel):
     token_id: str = Field(min_length=8)
 
 
+class ResetEnrollmentInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str = Field(json_schema_extra=ui(bind="node"))
+
+    @field_validator("node_id")
+    @classmethod
+    def _check_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_id")
+
+
 class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     id = "profiles"
     title = "Profiles & Provisioning"
@@ -332,6 +343,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             if after_vals != before_vals:
                 if node.lifecycle == "live" and (
                     node.kind in _SPINE_NODE_KINDS
+                    or node.kind == "truenas_blade"
                     or node.control_plane_role in {"hub", "operator", "critical_path"}
                     or node.id in cut_set
                 ):
@@ -357,6 +369,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     continue
                 if (
                     node.kind not in _SPINE_NODE_KINDS
+                    and node.kind != "truenas_blade"
                     and node.control_plane_role not in {"hub", "operator", "critical_path"}
                     and node.id not in draft_cut_set
                 ):
@@ -669,3 +682,24 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         if updated != 1:
             raise ActionError(f"active enrollment token {request.token_id!r} not found", status=404)
         return Done(ok=True, message=f"Revoked enrollment token {request.token_id}")
+
+    @action(
+        title="Reset node enrollment binding",
+        danger=True,
+        confirm=True,
+        min_tier="full_operator",
+        interactive_only=True,
+    )
+    async def reset_enrollment(self, request: ResetEnrollmentInput) -> Done:
+        """Revoke active tokens and clear a node's bound enrollment/WireGuard identity for OS reinstall."""
+        try:
+            revoked, cleared = await self.runtime.db.reset_node_enrollment_atomic(
+                node_id=request.node_id, now=time.time()
+            )
+        except EnrollmentError as error:
+            raise ActionError(error.message, status=error.status) from error
+        status_note = "cleared bound identity" if cleared else "no prior binding"
+        return Done(
+            ok=True,
+            message=f"Reset enrollment for {request.node_id}: {status_note}, revoked {revoked} active token(s)",
+        )

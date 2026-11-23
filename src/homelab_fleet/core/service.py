@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, get_type_hints
 from pydantic import BaseModel, ValidationError
 
 from homelab_fleet.core.events import Event
+from homelab_fleet.domain.secrets import format_validation_error
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
@@ -112,7 +113,9 @@ class Service[ConfigT: BaseModel, StateT: BaseModel]:
         try:
             loaded = self.Config.model_validate(stored)
         except ValidationError as error:
-            self.runtime.log.warning("config for %s invalid, falling back to defaults: %s", self.id, error)
+            self.runtime.log.warning(
+                "config for %s invalid, falling back to defaults: %s", self.id, format_validation_error(error)
+            )
             return False
         if loaded == self.config:
             return False

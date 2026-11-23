@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,10 +19,19 @@ from homelab_fleet.core.descriptors import describe
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import ActionError, CapabilityTier
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
+from homelab_fleet.domain.secrets import format_validation_error, scrub_secrets_in_text
 from homelab_fleet.mcp_server.server import FleetMcpServer
 from homelab_fleet.server import build_app, build_runtime
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
+
+_CLI_STORAGE_ERRORS = (RuntimeError, ValidationError, sqlite3.DatabaseError, json.JSONDecodeError)
+
+
+def _format_cli_error(error: Exception) -> str:
+    if isinstance(error, ValidationError):
+        return format_validation_error(error)
+    return scrub_secrets_in_text(str(error))
 
 
 def _write_json(path: Path | None, document: object) -> None:
@@ -89,10 +99,10 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
         finally:
             await runtime.stop()
     except ActionError as error:
-        print(f"error ({error.status}): {error.message}")
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}")
         return 1
-    except (RuntimeError, ValidationError) as error:
-        print(f"error (500): {error}")
+    except _CLI_STORAGE_ERRORS as error:
+        print(f"error (500): {_format_cli_error(error)}")
         return 1
 
 
@@ -116,10 +126,10 @@ async def _run_approve(draft_id: str, topology_hash: str, data_dir: Path | None)
         finally:
             await runtime.stop()
     except ActionError as error:
-        print(f"error ({error.status}): {error.message}")
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}")
         return 1
-    except (RuntimeError, ValidationError) as error:
-        print(f"error (500): {error}")
+    except _CLI_STORAGE_ERRORS as error:
+        print(f"error (500): {_format_cli_error(error)}")
         return 1
 
 
@@ -151,10 +161,10 @@ async def _run_apply(
         finally:
             await runtime.stop()
     except ActionError as error:
-        print(f"error ({error.status}): {error.message}")
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}")
         return 1
-    except (RuntimeError, ValidationError) as error:
-        print(f"error (500): {error}")
+    except _CLI_STORAGE_ERRORS as error:
+        print(f"error (500): {_format_cli_error(error)}")
         return 1
 
 
@@ -169,9 +179,17 @@ async def _run_mcp(tier: CapabilityTier, actor: str, data_dir: Path | None) -> i
             return 0
         finally:
             await runtime.stop()
-    except (RuntimeError, ValidationError) as error:
-        print(f"error (500): {error}", file=sys.stderr)
+    except _CLI_STORAGE_ERRORS as error:
+        print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
         return 1
+
+
+async def _preflight_serve_store(paths: DataPaths) -> None:
+    runtime = build_runtime(paths)
+    try:
+        await runtime.start()
+    finally:
+        await runtime.stop()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -242,6 +260,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":
         paths = DataPaths(args.data_dir.resolve()) if args.data_dir else DataPaths.default()
+        try:
+            asyncio.run(_preflight_serve_store(paths))
+        except _CLI_STORAGE_ERRORS as error:
+            print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
+            return 1
         allowed = [*LOOPBACK_HOSTS, *args.allow_host]
         app = build_app(
             paths=paths,

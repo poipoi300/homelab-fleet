@@ -56,7 +56,7 @@ CanvasLayer = Literal["physical", "network", "apps"]
 def validate_slug(value: str, label: str = "id") -> str:
     """Validate stable lowercase slug identifiers."""
     if not SLUG_RE.fullmatch(value):
-        raise ValueError(f"{label} {value!r} must match ^[a-z0-9][a-z0-9-]{{0,62}}$")
+        raise ValueError(f"{label} must match ^[a-z0-9][a-z0-9-]{{0,62}}$")
     return value
 
 
@@ -100,31 +100,31 @@ def parse_http_url(
     """Pure URL parser returning `(scheme, host, port, path, query, fragment)` with strict host/port validation."""
     cleaned = validate_no_control_chars(value, label).strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise ValueError(f"{label} {value!r} must be a valid URL without whitespace")
+        raise ValueError(f"{label} must be a valid URL without whitespace")
     match = _HTTP_URL_RE.fullmatch(cleaned)
     if match is None:
-        raise ValueError(f"{label} {value!r} must be a valid URL")
+        raise ValueError(f"{label} must be a valid URL")
     scheme = match.group(1).lower()
     if scheme not in allowed_schemes:
-        raise ValueError(f"{label} {value!r} must use one of {sorted(allowed_schemes)}")
+        raise ValueError(f"{label} must use one of {sorted(allowed_schemes)}")
     if match.group(2) is not None:
-        raise ValueError(f"{label} {value!r} must not embed credentials")
+        raise ValueError(f"{label} must not embed credentials")
     raw_host = match.group(3)
     host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
     try:
         host = ipaddress.ip_address(host).compressed
     except ValueError:
         if raw_host.startswith("["):
-            raise ValueError(f"{label} {value!r} has an invalid IPv6 literal") from None
+            raise ValueError(f"{label} has an invalid IPv6 literal") from None
         host = validate_hostname(host, label)
     port_raw = match.group(4)
     port: int | None = None
     if port_raw is not None:
         if not port_raw.isdigit():
-            raise ValueError(f"{label} {value!r} has an invalid port")
+            raise ValueError(f"{label} has an invalid port")
         port = int(port_raw)
         if not 1 <= port <= 65535:
-            raise ValueError(f"{label} {value!r} port {port} out of range 1..65535")
+            raise ValueError(f"{label} port {port} out of range 1..65535")
     path = match.group(5) or ""
     query = match.group(6) or ""
     fragment = match.group(7) or ""
@@ -144,7 +144,7 @@ def validate_hostname(value: str, label: str = "hostname") -> str:
     validate_no_control_chars(value, label)
     normalized = value.lower()
     if len(normalized) > 253 or not HOSTNAME_RE.fullmatch(normalized):
-        raise ValueError(f"{label} {value!r} must be a valid RFC 1123 hostname")
+        raise ValueError(f"{label} must be a valid RFC 1123 hostname")
     return normalized
 
 
@@ -152,18 +152,24 @@ def validate_linux_user(value: str) -> str:
     """Validate a safe POSIX username."""
     validate_no_control_chars(value, "ssh_user")
     if not LINUX_USER_RE.fullmatch(value):
-        raise ValueError(f"ssh_user {value!r} must match ^[A-Za-z_][A-Za-z0-9_.-]{{0,31}}$")
+        raise ValueError("ssh_user must match ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
     return value
 
 
 def validate_ip(value: str) -> str:
     """Validate an IPv4 or IPv6 literal and return its canonical form."""
-    return str(ipaddress.ip_address(value))
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as error:
+        raise ValueError("invalid IPv4 or IPv6 address") from error
 
 
 def validate_cidr(value: str) -> str:
     """Validate an IPv4 or IPv6 network CIDR."""
-    return str(ipaddress.ip_network(value, strict=False))
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError as error:
+        raise ValueError("invalid IPv4 or IPv6 CIDR") from error
 
 
 class SecretRef(BaseModel):
@@ -234,10 +240,11 @@ class GatewayConfig(BaseModel):
     @field_validator("lan_cidr")
     @classmethod
     def _check_cidr(cls, value: str) -> str:
-        net = ipaddress.ip_network(value, strict=False)
+        canonical = validate_cidr(value)
+        net = ipaddress.ip_network(canonical, strict=False)
         if net.prefixlen == 0:
             raise ValueError("lan_cidr cannot be a default route (/0)")
-        return str(net)
+        return canonical
 
 
 class UniFiSwitchConfig(BaseModel):

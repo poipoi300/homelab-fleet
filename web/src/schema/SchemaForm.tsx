@@ -305,16 +305,49 @@ export function SchemaForm({ schema, value, onChange, omit = [] }: SchemaFormPro
 
   const setField = (name: string, next: unknown) => onChange({ ...value, [name]: next });
 
+  const hasGroups = regular.some((field) => Boolean(field.ui.group));
+  const groupedRegular: { group: string | null; fields: ResolvedField[] }[] = [];
+  if (hasGroups) {
+    const byGroup = new Map<string, ResolvedField[]>();
+    for (const field of regular) {
+      const groupName = field.ui.group ?? "General";
+      const list = byGroup.get(groupName) ?? [];
+      list.push(field);
+      byGroup.set(groupName, list);
+    }
+    for (const [group, fields] of byGroup) {
+      groupedRegular.push({ group, fields });
+    }
+  } else {
+    groupedRegular.push({ group: null, fields: regular });
+  }
+
   return (
     <div className="flex flex-col gap-3">
-      {regular.map((field) => (
-        <FieldRow
-          key={field.name}
-          field={field}
-          rootSchema={schema}
-          value={value[field.name]}
-          onChange={(next) => setField(field.name, next)}
-        />
+      {groupedRegular.map((section, idx) => (
+        <div
+          key={section.group ?? "__default"}
+          className={
+            section.group && idx > 0
+              ? "flex flex-col gap-3 border-t border-[var(--fleet-border)] pt-3"
+              : "flex flex-col gap-3"
+          }
+        >
+          {section.group ? (
+            <h3 className="text-xs font-semibold tracking-wide text-[var(--fleet-muted)] uppercase">
+              {section.group}
+            </h3>
+          ) : null}
+          {section.fields.map((field) => (
+            <FieldRow
+              key={field.name}
+              field={field}
+              rootSchema={schema}
+              value={value[field.name]}
+              onChange={(next) => setField(field.name, next)}
+            />
+          ))}
+        </div>
       ))}
       {advanced.length > 0 ? (
         <div className="flex flex-col gap-2 pt-1">

@@ -677,8 +677,9 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
 
         # Topology draft CRUD + monotonic reset_seed
         with pytest.raises(ActionError) as bad_slug:
-            await topology.create_draft(CreateDraftInput(draft_id="BAD SLUG", title="Invalid"))
+            await runtime.invoke("topology", "create-draft", {"draft_id": "BAD SLUG", "title": "Invalid"})
         assert bad_slug.value.status == 422
+        assert "BAD SLUG" not in bad_slug.value.message
 
         await topology.create_draft(CreateDraftInput(draft_id="crud-draft", title="CRUD Test"))
         with pytest.raises(ActionError) as dup_draft:
@@ -3055,3 +3056,316 @@ def test_round12_keyless_enroll_422_redaction_xfh_reset_race_and_nonblocking(tmp
             await rt.stop()
 
     asyncio.run(verify_async_r12())
+
+
+def test_round13_secret_echo_blade_bmc_delete_enrollment_cli_discovery_and_origin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression suite for all Round 13 blocking and high-impact non-blocking fixes."""
+    import sqlite3
+
+    from starlette.types import Message, Receive, Scope, Send
+
+    from homelab_fleet.api.access import OriginGuard
+    from homelab_fleet.domain.profiles import HardwareMixin
+    from homelab_fleet.domain.topology import TrueNasBladeConfig
+    from homelab_fleet.services.profiles import ProfilesConfig, ResetEnrollmentInput
+
+    ant_key = "sk-ant-api03-Zq9Xw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe"
+    ghp_zwsp = "ghp_\u200bA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+    # 1. Claude B1 + Neon NB1: HTTP 422, /api/enroll, and duplicate Origin header guard
+    app = build_app(paths=DataPaths(tmp_path / "r13-http"), static_dir=Path("/nonexistent"))
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        for bad_title in (f"\t{ant_key}", f"\n{ghp_zwsp}", ghp_zwsp):
+            resp = client.post(
+                "/api/services/topology/actions/create-draft",
+                json={"draft_id": "sec-r13", "title": bad_title},
+            )
+            assert resp.status_code == 422
+            assert "Zq9Xw8Vu7Ts6" not in resp.text
+            assert "A1b2C3d4E5f6" not in resp.text
+
+        enroll_resp = client.post(
+            "/api/enroll",
+            json={"node_id": f"\t{ant_key}", "one_time_token": "tok-" + "a" * 32},
+        )
+        assert enroll_resp.status_code == 422
+        assert "Zq9Xw8Vu7Ts6" not in enroll_resp.text
+
+        # Duplicate Origin headers MUST be rejected with HTTP 403 and WS close 1008
+        dup_origin = client.get(
+            "/api/services",
+            headers=[("origin", "http://127.0.0.1:8780"), ("origin", "https://evil.example")],
+        )
+        assert dup_origin.status_code == 403
+
+    async def verify_ws_dup_origin() -> None:
+        sent: list[Message] = []
+
+        async def _noop_app(_scope: Scope, _recv: Receive, _send: Send) -> None:
+            return None
+
+        async def _recv() -> Message:
+            return {"type": "websocket.connect"}
+
+        async def _send(msg: Message) -> None:
+            sent.append(msg)
+
+        guard = OriginGuard(_noop_app, allowed_hosts=frozenset({"127.0.0.1"}))
+        ws_scope: Scope = {
+            "type": "websocket",
+            "scheme": "ws",
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8780),
+            "headers": [
+                (b"host", b"127.0.0.1:8780"),
+                (b"origin", b"http://127.0.0.1:8780"),
+                (b"origin", b"https://evil.example"),
+            ],
+        }
+        await guard(ws_scope, _recv, _send)
+        assert sent == [{"type": "websocket.close", "code": 1008}]
+
+    asyncio.run(verify_ws_dup_origin())
+
+    # 2. Async service + MCP + SQLite enrollment lifecycle & blade+BMC delete checks
+    async def verify_async_r13() -> None:
+        rt = build_runtime(DataPaths(tmp_path / "r13-rt"))
+        await rt.start()
+        try:
+            topo = rt.services["topology"]
+            profs = rt.services["profiles"]
+            inv = rt.services["inventory"]
+            assert isinstance(topo, TopologyService)
+            assert isinstance(profs, ProfilesService)
+            assert isinstance(inv, InventoryService)
+
+            await profs.update_config(
+                ProfilesConfig(hub_url="https://fleet.home.arpa", hub_cert_sha256=DUMMY_SHA, enrollment_ttl_s=3600)
+            )
+            mcp = FleetMcpServer(rt, tier="full_operator", actor="agent-r13")
+
+            # MCP errors never echo escaped/zero-width secrets
+            for payload in (
+                {"draft_id": "mcp-sec-1", "title": f"\t{ant_key}"},
+                {"draft_id": "mcp-sec-2", "title": ghp_zwsp},
+            ):
+                rpc = await mcp.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "topology__create_draft", "arguments": payload},
+                    }
+                )
+                assert rpc is not None
+                assert rpc["result"]["isError"] is True
+                txt = rpc["result"]["content"][0]["text"]
+                assert "Zq9Xw8Vu7Ts6" not in txt
+                assert "A1b2C3d4E5f6" not in txt
+
+            # Claude NB1: MCP full_operator CANNOT edit mixin-quiet-fans (attached to live truenas-r1-c1)
+            quiet = profs.mixins_map()["mixin-quiet-fans"]
+            assert isinstance(quiet, HardwareMixin)
+            with pytest.raises(ActionError) as mixin_err:
+                await mcp.call_tool(
+                    "profiles__upsert_mixin",
+                    {
+                        "mixin": quiet.model_copy(
+                            update={"values": {"hardware": {"fan_policy": "performance"}}}
+                        ).model_dump(mode="json")
+                    },
+                )
+            assert mixin_err.value.status == 403
+
+            # Claude NB1: MCP full_operator CANNOT apply live truenas-r1-c1 zfs_pools change without approval
+            live_blade = topo.committed.node_map()["truenas-r1-c1"]
+            assert isinstance(live_blade.config, TrueNasBladeConfig)
+            await mcp.call_tool("topology__create_draft", {"draft_id": "mcp-live-blade", "title": "Edit live blade"})
+            await mcp.call_tool(
+                "topology__upsert_node",
+                {
+                    "draft_id": "mcp-live-blade",
+                    "node": live_blade.model_copy(
+                        update={"config": live_blade.config.model_copy(update={"zfs_pools": ["tank", "extra"]})}
+                    ).model_dump(mode="json"),
+                },
+            )
+            sim_live = await mcp.call_tool("planner__simulate", {"draft_id": "mcp-live-blade"})
+            assert sim_live["highest_risk"] == "high"
+            with pytest.raises(ActionError) as blade_apply_err:
+                await mcp.call_tool(
+                    "planner__apply",
+                    {"draft_id": "mcp-live-blade", "expected_topology_hash": sim_live["topology_hash"]},
+                )
+            assert blade_apply_err.value.status == 403
+            await topo.delete_draft(DraftRef(draft_id="mcp-live-blade"))
+
+            # Claude NB2: Deleting a planned BMC unlinks its blade, and cascade_paired_bmc deletes both atomically
+            await topo.create_draft(CreateDraftInput(draft_id="del-pair-seq", title="Delete BMC then blade"))
+            after_bmc_del = await topo.delete_node(
+                DeleteNodeInput(draft_id="del-pair-seq", node_id="truenas-r2-c2-ipmi")
+            )
+            blade_r2c2 = after_bmc_del.graph.node_map()["truenas-r2-c2"]
+            assert isinstance(blade_r2c2.config, TrueNasBladeConfig)
+            assert blade_r2c2.config.bmc_node_id is None
+            after_blade_del = await topo.delete_node(DeleteNodeInput(draft_id="del-pair-seq", node_id="truenas-r2-c2"))
+            assert "truenas-r2-c2" not in after_blade_del.graph.node_map()
+            await topo.delete_draft(DraftRef(draft_id="del-pair-seq"))
+
+            await topo.create_draft(CreateDraftInput(draft_id="del-pair-cascade", title="Cascade delete blade+BMC"))
+            after_cascade = await topo.delete_node(
+                DeleteNodeInput(draft_id="del-pair-cascade", node_id="truenas-r2-c2", cascade_paired_bmc=True)
+            )
+            assert "truenas-r2-c2" not in after_cascade.graph.node_map()
+            assert "truenas-r2-c2-ipmi" not in after_cascade.graph.node_map()
+            await topo.delete_draft(DraftRef(draft_id="del-pair-cascade"))
+
+            # Claude NB3: Re-minting a USB bundle supersedes (revokes) previous unused token for that node
+            bundle_req = BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA)
+            b1 = await profs.build_usb_bundle(BuildUsbBundleInput(node_id="truenas-r1-c2", bundle=bundle_req))
+            tok1 = json.loads(b1.files["enrollment.json"])["one_time_token"]
+            b2 = await profs.build_usb_bundle(BuildUsbBundleInput(node_id="truenas-r1-c2", bundle=bundle_req))
+            tok2 = json.loads(b2.files["enrollment.json"])["one_time_token"]
+            with pytest.raises(ActionError) as rev_old:
+                await profs.redeem_enrollment_token(RedeemEnrollmentInput(node_id="truenas-r1-c2", one_time_token=tok1))
+            assert rev_old.value.status == 403
+            res2 = await profs.redeem_enrollment_token(
+                RedeemEnrollmentInput(
+                    node_id="truenas-r1-c2",
+                    one_time_token=tok2,
+                    wireguard_public_key=DUMMY_WG_PUBKEY,
+                )
+            )
+            assert res2.wireguard_public_key_stored is True
+
+            # Claude NB4: reset-enrollment is interactive-only (blocked over MCP) and unlocks OS reinstall re-enroll
+            assert "profiles__reset_enrollment" not in {t.name for t in mcp.list_tools()}
+            with pytest.raises(ActionError) as mcp_reset_err:
+                await mcp.call_tool("profiles__reset_enrollment", {"node_id": "truenas-r1-c2"})
+            assert mcp_reset_err.value.status == 403
+
+            reset_done = await profs.reset_enrollment(ResetEnrollmentInput(node_id="truenas-r1-c2"))
+            assert reset_done.ok is True
+            with pytest.raises(ActionError) as unknown_reset_err:
+                await profs.reset_enrollment(ResetEnrollmentInput(node_id="missing-node"))
+            assert unknown_reset_err.value.status == 404
+            b3 = await profs.build_usb_bundle(BuildUsbBundleInput(node_id="truenas-r1-c2", bundle=bundle_req))
+            tok3 = json.loads(b3.files["enrollment.json"])["one_time_token"]
+            fresh_wg = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+            res3 = await profs.redeem_enrollment_token(
+                RedeemEnrollmentInput(
+                    node_id="truenas-r1-c2",
+                    one_time_token=tok3,
+                    wireguard_public_key=fresh_wg,
+                )
+            )
+            assert res3.wireguard_public_key_stored is True
+
+            # Claude NB3: Swapping a node's kind revokes its active enrollment token AND clears enrolled_nodes
+            b_kind = await profs.build_usb_bundle(BuildUsbBundleInput(node_id="truenas-r2-c1", bundle=bundle_req))
+            tok_kind = json.loads(b_kind.files["enrollment.json"])["one_time_token"]
+            await topo.create_draft(CreateDraftInput(draft_id="swap-r2c1-kind", title="Swap blade to linux"))
+            await topo.delete_node(DeleteNodeInput(draft_id="swap-r2c1-kind", node_id="truenas-r2-c1-ipmi"))
+            swapped = FleetNode(
+                id="truenas-r2-c1",
+                label="Swapped Linux Host",
+                lifecycle="planned",
+                profile_id="ubuntu-server-base",
+                config=LinuxHostConfig(
+                    hostname="truenas-r2-c1",
+                    os_family="ubuntu",
+                    management_ip="192.168.2.8",
+                    ssh_user="operator",
+                ),
+            )
+            await topo.upsert_node(UpsertNodeInput(draft_id="swap-r2c1-kind", node=swapped))
+            sim_swap = await rt.invoke("planner", "simulate", {"draft_id": "swap-r2c1-kind"})
+            swap_hash = sim_swap.model_dump()["topology_hash"]
+            swap_apr = await rt.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": "swap-r2c1-kind", "expected_topology_hash": swap_hash},
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            await rt.invoke(
+                "planner",
+                "apply",
+                {
+                    "draft_id": "swap-r2c1-kind",
+                    "expected_topology_hash": swap_hash,
+                    "approval_token": swap_apr.model_dump()["approval_token"],
+                },
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            with pytest.raises(ActionError) as kind_rev_err:
+                await profs.redeem_enrollment_token(
+                    RedeemEnrollmentInput(node_id="truenas-r2-c1", one_time_token=tok_kind)
+                )
+            assert kind_rev_err.value.status == 403
+
+            # Grok NB5: Discovery skips directory symlinks (alias -> node_modules and self-loop) without duplicates
+            sym_root = tmp_path / "sym-scan"
+            (sym_root / "real-app").mkdir(parents=True)
+            (sym_root / "node_modules" / "dep").mkdir(parents=True)
+            toml_body = (
+                'schema = 1\n[project]\nid = "{pid}"\nname = "{pid}"\nsummary = "S"\nkind = "app"\n'
+                'languages = ["python"]\n[v1]\nsource = "github-milestone"\ngithub_milestone = "V1"\n'
+                '[[services]]\nid = "svc"\nlabel = "Svc"\nargv = ["python"]\n'
+                'port = {{ policy = "pinned", port = 9911 }}\nready = {{ kind = "http", path = "/health" }}\n'
+            )
+            (sym_root / "real-app" / "forge.project.toml").write_text(toml_body.format(pid="realapp"), encoding="utf-8")
+            (sym_root / "node_modules" / "dep" / "forge.project.toml").write_text(
+                toml_body.format(pid="hidden-dep"), encoding="utf-8"
+            )
+            (sym_root / "alias-modules").symlink_to(sym_root / "node_modules", target_is_directory=True)
+            (sym_root / "self-loop").symlink_to(sym_root, target_is_directory=True)
+            await inv.update_config(
+                InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(sym_root), str(sym_root)])
+            )
+            sym_scanned = await inv.scan(NoInput())
+            assert [s.suggested_id for s in sym_scanned.discovered_services] == ["realapp-svc"]
+        finally:
+            await rt.stop()
+
+    asyncio.run(verify_async_r13())
+
+    # 3. Grok NB1-NB4: CLI clean error exits on corrupt DB, corrupt JSON, negative user_version, serve preflight
+    corrupt_dir = tmp_path / "corrupt-sqlite"
+    corrupt_dir.mkdir(parents=True)
+    DataPaths(corrupt_dir).database.write_text("not a sqlite database file", encoding="utf-8")
+    assert cli_main(["--data-dir", str(corrupt_dir), "plan"]) == 1
+    out = capsys.readouterr()
+    assert "error (500):" in out.out
+
+    bad_json_dir = tmp_path / "bad-json-db"
+    assert cli_main(["--data-dir", str(bad_json_dir), "plan"]) == 0
+    capsys.readouterr()
+    conn = sqlite3.connect(DataPaths(bad_json_dir).database)
+    conn.execute("UPDATE kv SET value = '{not-json' WHERE namespace = 'topology' AND key = 'committed'")
+    conn.commit()
+    conn.close()
+    assert cli_main(["--data-dir", str(bad_json_dir), "plan"]) == 1
+    out = capsys.readouterr()
+    assert "error (500):" in out.out
+
+    neg_ver_dir = tmp_path / "neg-ver-db"
+    assert cli_main(["--data-dir", str(neg_ver_dir), "plan"]) == 0
+    capsys.readouterr()
+    conn = sqlite3.connect(DataPaths(neg_ver_dir).database)
+    conn.execute("PRAGMA user_version = -1")
+    conn.commit()
+    conn.close()
+    assert cli_main(["--data-dir", str(neg_ver_dir), "plan"]) == 1
+    out = capsys.readouterr()
+    assert "outside supported range" in out.out
+
+    # `serve` preflight exits 1 cleanly without uvicorn stacktrace on invalid DB
+    assert cli_main(["--data-dir", str(neg_ver_dir), "serve"]) == 1
+    out = capsys.readouterr()
+    assert "error (500):" in out.err

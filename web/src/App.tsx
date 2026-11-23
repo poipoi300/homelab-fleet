@@ -25,6 +25,7 @@ import {
   type FleetStates,
   fetchDescriptors,
   fetchServiceConfig,
+  fetchServiceState,
   type HardwareMixin,
   type NodeProfile,
   type ProvisioningBundle,
@@ -88,6 +89,8 @@ interface CachedDraftPlan {
 interface OptimisticDraftEntry {
   draft: Draft;
   supersededHashes: string[];
+  seenOnServer: boolean;
+  stagedAt: number;
 }
 
 export function App({
@@ -107,6 +110,7 @@ export function App({
     {},
   );
   const [cachedPlans, setCachedPlans] = useState<Record<string, CachedDraftPlan>>({});
+  const [approvalReceipts, setApprovalReceipts] = useState<Record<string, ApprovalReceipt>>({});
   const [descriptors, setDescriptors] = useState<ServiceDescriptor[]>(initialDescriptors);
   const descriptorsRef = useRef<ServiceDescriptor[]>(initialDescriptors);
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>(initialConfigs);
@@ -125,6 +129,16 @@ export function App({
       const keys = Object.keys(prev);
       if (keys.every((id) => liveIds.has(id))) return prev;
       const next: Record<string, CachedDraftPlan> = {};
+      for (const id of keys) {
+        const entry = prev[id];
+        if (entry && liveIds.has(id)) next[id] = entry;
+      }
+      return next;
+    });
+    setApprovalReceipts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => liveIds.has(id))) return prev;
+      const next: Record<string, ApprovalReceipt> = {};
       for (const id of keys) {
         const entry = prev[id];
         if (entry && liveIds.has(id)) next[id] = entry;
@@ -218,6 +232,8 @@ export function App({
         } catch {
           return;
         }
+        const prevTopo = statesRef.current.topology?.state as Partial<TopologyState> | undefined;
+        const prevDraftIds = new Set((prevTopo?.drafts ?? []).map((draft) => draft.draft_id));
         const result = applyStreamMessage(statesRef.current, message);
         statesRef.current = result.states;
         setStates(result.states);
@@ -225,6 +241,7 @@ export function App({
           setOptimisticDrafts({});
         } else if (message.kind === "state" && message.patch.service === "topology") {
           const topoAfter = result.states.topology?.state as Partial<TopologyState> | undefined;
+          const afterCommittedRev = topoAfter?.committed?.revision ?? 0;
           const incomingById = new Map(
             (topoAfter?.drafts ?? []).map((draft) => [draft.draft_id, draft]),
           );
@@ -236,6 +253,16 @@ export function App({
             for (const [id, entry] of entries) {
               const incoming = incomingById.get(id);
               if (incoming === undefined) {
+                // Drop immediately if the draft was already present on the server (so this patch deleted/applied it)
+                // or if committed revision advanced past the draft's base revision.
+                if (
+                  entry.seenOnServer ||
+                  prevDraftIds.has(id) ||
+                  afterCommittedRev > entry.draft.base_revision
+                ) {
+                  mutated = true;
+                  continue;
+                }
                 next[id] = entry;
                 continue;
               }
@@ -244,7 +271,12 @@ export function App({
                 incoming.topology_hash !== entry.draft.topology_hash &&
                 entry.supersededHashes.includes(incoming.topology_hash);
               if (stillBehind) {
-                next[id] = entry;
+                if (!entry.seenOnServer) {
+                  mutated = true;
+                  next[id] = { ...entry, seenOnServer: true };
+                } else {
+                  next[id] = entry;
+                }
                 continue;
               }
               mutated = true;
@@ -283,11 +315,70 @@ export function App({
     };
   }, [disableLiveFetch]);
 
+  useEffect(() => {
+    if (disableLiveFetch) return;
+    const unconfirmed = Object.values(optimisticDrafts).filter((entry) => !entry.seenOnServer);
+    if (unconfirmed.length === 0) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      const fetchStartedAt = Date.now();
+      void fetchServiceState("topology")
+        .then((snap) => {
+          if (cancelled) return;
+          const prevTopoRev = statesRef.current.topology?.rev ?? -1;
+          if (snap.rev > prevTopoRev) {
+            const nextStates = { ...statesRef.current, topology: snap };
+            statesRef.current = nextStates;
+            setStates(nextStates);
+          }
+          const serverDrafts = (snap.state as Partial<TopologyState> | undefined)?.drafts ?? [];
+          const serverById = new Map(serverDrafts.map((draft) => [draft.draft_id, draft]));
+          setOptimisticDrafts((prev) => {
+            let mutated = false;
+            const next: Record<string, OptimisticDraftEntry> = {};
+            for (const [id, entry] of Object.entries(prev)) {
+              const serverDraft = serverById.get(id);
+              if (!serverDraft) {
+                if (!entry.seenOnServer && entry.stagedAt <= fetchStartedAt) {
+                  mutated = true;
+                  continue;
+                }
+                next[id] = entry;
+                continue;
+              }
+              if (
+                serverDraft.topology_hash &&
+                serverDraft.topology_hash === entry.draft.topology_hash
+              ) {
+                mutated = true;
+                continue;
+              }
+              if (!entry.seenOnServer) {
+                mutated = true;
+                next[id] = { ...entry, seenOnServer: true };
+                continue;
+              }
+              next[id] = entry;
+            }
+            return mutated ? next : prev;
+          });
+        })
+        .catch(() => {
+          // Transient fetch failures recover on subsequent WS patches or reconnect hello.
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [disableLiveFetch, optimisticDrafts]);
+
   const stageOptimisticDraft = (updatedDraft: Draft) => {
     if (!updatedDraft?.draft_id || !updatedDraft.graph) return;
     const topo = statesRef.current.topology?.state as Partial<TopologyState> | undefined;
     const existing = (topo?.drafts ?? []).find((d) => d.draft_id === updatedDraft.draft_id);
     const serverHash = existing?.topology_hash ?? null;
+    const alreadyOnServer = Boolean(existing);
     setOptimisticDrafts((prev) => {
       const prior = prev[updatedDraft.draft_id];
       const superseded = new Set<string>(prior?.supersededHashes ?? []);
@@ -299,6 +390,8 @@ export function App({
         [updatedDraft.draft_id]: {
           draft: updatedDraft,
           supersededHashes: Array.from(superseded),
+          seenOnServer: Boolean(prior?.seenOnServer || alreadyOnServer),
+          stagedAt: Date.now(),
         },
       };
     });
@@ -565,6 +658,7 @@ export function App({
               lastPlan={plannerState.last_plan ?? null}
               plansByDraft={plansByDraft}
               staleDraftIds={staleDraftIds}
+              receiptsByDraft={approvalReceipts}
               onCreateDraft={async (draftId, title) => {
                 setError(null);
                 const created = await callServiceAction<Draft>("topology", "create-draft", {
@@ -596,11 +690,17 @@ export function App({
               }}
               onMintApproval={async (draftId, expectedTopologyHash, expectedPlanId) => {
                 setError(null);
-                return await callServiceAction<ApprovalReceipt>("planner", "mint-approval", {
-                  draft_id: draftId,
-                  expected_topology_hash: expectedTopologyHash,
-                  expected_plan_id: expectedPlanId,
-                });
+                const minted = await callServiceAction<ApprovalReceipt>(
+                  "planner",
+                  "mint-approval",
+                  {
+                    draft_id: draftId,
+                    expected_topology_hash: expectedTopologyHash,
+                    expected_plan_id: expectedPlanId,
+                  },
+                );
+                setApprovalReceipts((prev) => ({ ...prev, [draftId]: minted }));
+                return minted;
               }}
               onApply={async (draftId, expectedTopologyHash, expectedPlanId, approvalToken) => {
                 setError(null);
@@ -612,6 +712,12 @@ export function App({
                 });
                 clearOptimisticDraft(draftId);
                 invalidateDraftPlan(draftId, { markStale: false });
+                setApprovalReceipts((prev) => {
+                  if (!(draftId in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[draftId];
+                  return next;
+                });
                 return result;
               }}
             />

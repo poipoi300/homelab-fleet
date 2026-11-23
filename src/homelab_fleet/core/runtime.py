@@ -18,7 +18,7 @@ from homelab_fleet.core.db import AuditEntry, Database
 from homelab_fleet.core.events import Event, EventBus, EventEnvelope, Severity
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, CapabilityTier, Service
-from homelab_fleet.domain.secrets import redact_sensitive, scrub_secrets_in_text
+from homelab_fleet.domain.secrets import format_validation_error, redact_sensitive
 
 
 class ConfigReloaded(Event):
@@ -316,12 +316,7 @@ class Runtime:
                     outcome="error:422",
                 )
             # Exclude raw `input_value` so rejected plaintext credentials never echo back to callers.
-            parts = [
-                f"{'.'.join(scrub_secrets_in_text(str(seg)) for seg in item.get('loc', ()))}: "
-                f"{scrub_secrets_in_text(str(item.get('msg', 'invalid value')))}"
-                for item in error.errors(include_url=False, include_input=False)
-            ]
-            summary = "; ".join(parts) or "invalid input"
+            summary = format_validation_error(error)
             raise ActionError(f"invalid input for {service_id}.{action_id}: {summary}", status=422) from error
 
         await self.sync_external_changes()

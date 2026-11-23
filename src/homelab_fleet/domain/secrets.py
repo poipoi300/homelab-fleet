@@ -8,7 +8,7 @@ import re
 import unicodedata
 from typing import Any
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 _BASIC_AUTH_RE = re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
 
@@ -221,7 +221,18 @@ _CONFUSABLE_MAP = str.maketrans(
         "\u0406": "I",
         "\u0455": "s",  # Cyrillic s
         "\u0405": "S",
+        "\u0458": "j",  # Cyrillic je
+        "\u0408": "J",
+        "\u0475": "v",  # Cyrillic izhitsa
+        "\u0474": "V",
         "\u04bb": "h",  # Cyrillic h
+        "\u04cf": "l",  # Cyrillic palochka
+        "\u04c0": "I",
+        "\u0501": "d",  # Cyrillic komi de
+        "\u0500": "D",
+        "\u051d": "w",  # Cyrillic we
+        "\u051c": "W",
+        "\u0261": "g",  # Latin script g
         "\u041d": "H",
         "\u041c": "M",
         "\u0422": "T",
@@ -230,8 +241,24 @@ _CONFUSABLE_MAP = str.maketrans(
         "\u03bf": "o",  # Greek omicron
         "\u039f": "O",
         "\u03b1": "a",  # Greek alpha
+        "\u0391": "A",
+        "\u0392": "B",
         "\u03b5": "e",  # Greek epsilon
+        "\u0395": "E",
+        "\u0397": "H",
+        "\u03b9": "i",  # Greek iota
+        "\u0399": "I",
+        "\u03ba": "k",  # Greek kappa
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u03bd": "v",  # Greek nu
         "\u03c1": "p",  # Greek rho
+        "\u03a1": "P",
+        "\u03c4": "t",  # Greek tau
+        "\u03a4": "T",
+        "\u03c7": "x",  # Greek chi
+        "\u03a7": "X",
     }
 )
 
@@ -399,12 +426,104 @@ def _scrub_single_form(text: str) -> str:
     return cleaned
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Decode repr escape sequences and fold Unicode/invisible chars while mapping each char to its original span."""
+    chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        orig_end = i + 1
+        decoded: str | None = None
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in ("t", "n", "r"):
+                decoded = " "
+                orig_end = i + 2
+            elif nxt == "x" and i + 4 <= n and all(c in _HEX_DIGITS for c in text[i + 2 : i + 4]):
+                cp = int(text[i + 2 : i + 4], 16)
+                decoded = chr(cp) if cp < 0x110000 else None
+                orig_end = i + 4
+            elif nxt == "u" and i + 6 <= n and all(c in _HEX_DIGITS for c in text[i + 2 : i + 6]):
+                cp = int(text[i + 2 : i + 6], 16)
+                decoded = chr(cp) if cp < 0x110000 else None
+                orig_end = i + 6
+            elif nxt == "U" and i + 10 <= n and all(c in _HEX_DIGITS for c in text[i + 2 : i + 10]):
+                cp = int(text[i + 2 : i + 10], 16)
+                decoded = chr(cp) if cp < 0x110000 else None
+                orig_end = i + 10
+        if decoded is None:
+            decoded = ch
+        folded = " " if len(decoded) == 1 and ord(decoded) < 0x20 else _fold_unicode(decoded)
+        for out_ch in folded:
+            chars.append(out_ch)
+            spans.append((i, orig_end))
+        i = orig_end
+    return "".join(chars), spans
+
+
+def _scrub_shadow_spans(text: str) -> str:
+    """Scrub secret spans detected on the escape-decoded + Unicode-folded shadow view back into `text`."""
+    shadow, spans = _build_shadow_view(text)
+    if not shadow:
+        return text
+    intervals: list[tuple[int, int]] = []
+    for label, pattern in _SECRET_VALUE_PATTERNS:
+        for match in pattern.finditer(shadow):
+            if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
+                continue
+            if label == "raw-base64-key":
+                prefix = shadow[: match.start()]
+                if _SSH_PUBKEY_PREFIX_RE.search(prefix) is not None:
+                    continue
+            if label == "inline-secret-assignment":
+                key_name = match.group(1)
+                val = match.group(2)
+                if val in _NON_SECRET_ASSIGNMENT_LITERALS or (key_name == "NOPASSWD" and val == "ALL"):
+                    continue
+                s_start, s_end = match.span(2)
+            else:
+                s_start, s_end = match.span()
+            if s_start < s_end and s_end <= len(spans):
+                intervals.append((spans[s_start][0], spans[s_end - 1][1]))
+    if not intervals:
+        return text
+    intervals.sort()
+    merged: list[tuple[int, int]] = [intervals[0]]
+    for start, end in intervals[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        out.append(text[cursor:start])
+        out.append("[REDACTED]")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def scrub_secrets_in_text(text: str) -> str:
-    """Replace any secret-shaped spans (including NFKC/zero-width obfuscated forms) with `[REDACTED]`."""
+    """Replace any secret-shaped spans (including repr escapes and NFKC/zero-width obfuscation) with `[REDACTED]`."""
     cleaned = _scrub_single_form(text)
-    if not cleaned.isascii() and find_secret_violation(cleaned) is not None:
-        cleaned = _scrub_single_form(_fold_unicode(cleaned))
-    return cleaned
+    return _scrub_shadow_spans(cleaned)
+
+
+def format_validation_error(error: ValidationError) -> str:
+    """Format a Pydantic ValidationError safely without raw `input_value` echoes and with secret scrubbing."""
+    parts = [
+        f"{'.'.join(scrub_secrets_in_text(str(seg)) for seg in item.get('loc', ()))}: "
+        f"{scrub_secrets_in_text(str(item.get('msg', 'invalid value')))}"
+        for item in error.errors(include_url=False, include_input=False)
+    ]
+    return "; ".join(parts) or "invalid input"
 
 
 def assert_no_inline_secrets(

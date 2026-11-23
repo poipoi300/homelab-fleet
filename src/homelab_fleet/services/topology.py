@@ -6,20 +6,23 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 from homelab_fleet.core.db import ApprovalConsumedError, TopologyConflictError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
-from homelab_fleet.domain.secrets import scrub_secrets_in_text
+from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error
 from homelab_fleet.domain.seed import default_topology
 from homelab_fleet.domain.topology import (
     Draft,
     FleetNode,
+    IpmiBmcConfig,
     TopologyEdge,
     TopologyGraph,
+    TrueNasBladeConfig,
     canonical_topology_hash,
+    validate_no_control_chars,
     validate_slug,
 )
 from homelab_fleet.domain.ui import ui
@@ -66,6 +69,18 @@ class CreateDraftInput(BaseModel):
     title: str = Field(min_length=1, max_length=140)
     source: Literal["ui", "cli", "mcp", "inventory_import"] = Field(default="ui", json_schema_extra=ui(widget="select"))
 
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
+
+    @field_validator("title")
+    @classmethod
+    def _check_title(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "draft.title")
+        assert_no_inline_secrets(cleaned, "draft.title")
+        return cleaned
+
 
 class DraftRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -85,6 +100,13 @@ class DeleteNodeInput(BaseModel):
 
     draft_id: str = Field(json_schema_extra=ui(bind="draft"))
     node_id: str = Field(json_schema_extra=ui(bind="node"))
+    cascade_paired_bmc: bool = Field(
+        default=False,
+        json_schema_extra=ui(
+            widget="toggle",
+            help="Also remove a paired IPMI/Redfish BMC node when deleting its target host or blade.",
+        ),
+    )
 
 
 class UpsertEdgeInput(BaseModel):
@@ -161,7 +183,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         try:
             return TopologyGraph.model_validate(raw)
         except ValidationError as error:
-            raise RuntimeError(f"stored topology failed validation: {error}") from error
+            raise RuntimeError(f"stored topology failed validation: {format_validation_error(error)}") from error
 
     @staticmethod
     def _validate_stored_draft(raw: JsonValue) -> Draft:
@@ -174,7 +196,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         try:
             return Draft.model_validate(raw)
         except ValidationError as error:
-            raise RuntimeError(f"stored draft failed validation: {error}") from error
+            raise RuntimeError(f"stored draft failed validation: {format_validation_error(error)}") from error
 
     async def reload_from_db(self) -> TopologyGraph:
         """Reload committed topology and drafts from SQLite at one consistent WAL snapshot."""
@@ -341,7 +363,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                 graph=self._committed.model_copy(deep=True),
             )
         except ValidationError as error:
-            raise ActionError(f"invalid draft: {error}", status=422) from error
+            raise ActionError(f"invalid draft: {format_validation_error(error)}", status=422) from error
         return await self.save_draft(draft, create_only=True)
 
     @action(title="Upsert node in draft", min_tier="plan_only")
@@ -361,7 +383,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                 )
             except ValidationError as error:
                 raise ActionError(
-                    f"invalid topology after node upsert: {scrub_secrets_in_text(str(error))}",
+                    f"invalid topology after node upsert: {format_validation_error(error)}",
                     status=422,
                 ) from error
 
@@ -369,16 +391,38 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
 
     @action(title="Delete node from draft", min_tier="plan_only")
     async def delete_node(self, request: DeleteNodeInput) -> Draft:
-        """Remove a node and its incident edges from a staged draft."""
+        """Remove a node (and optionally its paired BMC) plus incident edges from a staged draft."""
 
         def _mutate(draft: Draft) -> TopologyGraph:
-            if request.node_id not in draft.graph.node_map():
+            target_node = draft.graph.node_map().get(request.node_id)
+            if target_node is None:
                 raise ActionError(f"node {request.node_id!r} not in draft {request.draft_id!r}", status=404)
-            nodes = [node for node in draft.graph.nodes if node.id != request.node_id]
+            remove_ids: set[str] = {request.node_id}
+            if request.cascade_paired_bmc:
+                for candidate in draft.graph.nodes:
+                    if (
+                        isinstance(candidate.config, IpmiBmcConfig)
+                        and candidate.config.target_node_id == request.node_id
+                    ):
+                        remove_ids.add(candidate.id)
+            nodes: list[FleetNode] = []
+            for node in draft.graph.nodes:
+                if node.id in remove_ids:
+                    continue
+                if (
+                    isinstance(target_node.config, IpmiBmcConfig)
+                    and isinstance(node.config, TrueNasBladeConfig)
+                    and node.config.bmc_node_id == request.node_id
+                ):
+                    nodes.append(
+                        node.model_copy(update={"config": node.config.model_copy(update={"bmc_node_id": None})})
+                    )
+                else:
+                    nodes.append(node)
             edges = [
                 edge
                 for edge in draft.graph.edges
-                if edge.source_node != request.node_id and edge.target_node != request.node_id
+                if edge.source_node not in remove_ids and edge.target_node not in remove_ids
             ]
             try:
                 return TopologyGraph(
@@ -389,7 +433,9 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                     edges=edges,
                 )
             except ValidationError as error:
-                raise ActionError(f"cannot delete node {request.node_id!r}: {error}", status=422) from error
+                raise ActionError(
+                    f"cannot delete node {request.node_id!r}: {format_validation_error(error)}", status=422
+                ) from error
 
         return await self._mutate_draft(request.draft_id, _mutate)
 
@@ -409,7 +455,9 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                     edges=edges,
                 )
             except ValidationError as error:
-                raise ActionError(f"invalid topology after edge upsert: {error}", status=422) from error
+                raise ActionError(
+                    f"invalid topology after edge upsert: {format_validation_error(error)}", status=422
+                ) from error
 
         return await self._mutate_draft(request.draft_id, _mutate)
 
@@ -430,7 +478,9 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                     edges=edges,
                 )
             except ValidationError as error:
-                raise ActionError(f"cannot delete edge {request.edge_id!r}: {error}", status=422) from error
+                raise ActionError(
+                    f"cannot delete edge {request.edge_id!r}: {format_validation_error(error)}", status=422
+                ) from error
 
         return await self._mutate_draft(request.draft_id, _mutate)
 

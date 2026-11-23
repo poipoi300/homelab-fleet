@@ -147,9 +147,9 @@ class Database:
         async with self._connection.execute("PRAGMA user_version") as cursor:
             row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
-        if version > len(MIGRATIONS):
+        if version < 0 or version > len(MIGRATIONS):
             raise RuntimeError(
-                f"database schema user_version {version} is newer than supported version {len(MIGRATIONS)}"
+                f"database schema user_version {version} is outside supported range 0..{len(MIGRATIONS)}"
             )
         for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
             try:
@@ -476,29 +476,44 @@ class Database:
                     "value = excluded.value, updated_at = excluded.updated_at",
                     (next_graph_json, now),
                 )
-                # Revoke any active enrollment tokens for nodes deleted or transitioned to decommissioned.
+                # Revoke active enrollment tokens for deleted, decommissioned, or kind-changed nodes.
                 prev_nodes = json.loads(row["value"]).get("nodes", []) if row is not None else []
                 next_nodes = json.loads(next_graph_json).get("nodes", [])
-                prev_ids = {str(n["id"]) for n in prev_nodes if isinstance(n, dict) and isinstance(n.get("id"), str)}
+                prev_kinds = {
+                    str(n["id"]): str((n.get("config") or {}).get("kind", ""))
+                    for n in prev_nodes
+                    if isinstance(n, dict) and isinstance(n.get("id"), str)
+                }
                 next_lifecycles = {
                     str(n["id"]): str(n.get("lifecycle", ""))
                     for n in next_nodes
                     if isinstance(n, dict) and isinstance(n.get("id"), str)
                 }
-                deleted_node_ids = prev_ids - set(next_lifecycles)
-                revoke_node_ids = deleted_node_ids | {
-                    nid for nid, lifecycle in next_lifecycles.items() if lifecycle == "decommissioned"
+                next_kinds = {
+                    str(n["id"]): str((n.get("config") or {}).get("kind", ""))
+                    for n in next_nodes
+                    if isinstance(n, dict) and isinstance(n.get("id"), str)
                 }
+                deleted_node_ids = set(prev_kinds) - set(next_lifecycles)
+                kind_changed_node_ids = {
+                    nid for nid, old_kind in prev_kinds.items() if nid in next_kinds and next_kinds[nid] != old_kind
+                }
+                revoke_node_ids = (
+                    deleted_node_ids
+                    | kind_changed_node_ids
+                    | {nid for nid, lifecycle in next_lifecycles.items() if lifecycle == "decommissioned"}
+                )
+                clear_enrolled_ids = deleted_node_ids | kind_changed_node_ids
                 for revoke_id in sorted(revoke_node_ids):
                     await self._connection.execute(
                         "UPDATE enrollment_tokens SET revoked_at = ? "
                         "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
                         (now, revoke_id),
                     )
-                for deleted_id in sorted(deleted_node_ids):
+                for clear_id in sorted(clear_enrolled_ids):
                     await self._connection.execute(
                         "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
-                        (deleted_id,),
+                        (clear_id,),
                     )
                 if draft_id is not None:
                     await self._connection.execute(
@@ -591,12 +606,47 @@ class Database:
                                 "use interactive UI/CLI for re-provisioning",
                                 status=403,
                             )
+                # Supersede any prior active unconsumed enrollment tokens for this node so only one remains live.
+                await self._connection.execute(
+                    "UPDATE enrollment_tokens SET revoked_at = ? "
+                    "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                    (created_at, node_id),
+                )
                 await self._connection.execute(
                     "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
                     "VALUES (?, ?, ?, ?, ?)",
                     (token_id, node_id, token_hash, created_at, expires_at),
                 )
                 await self._connection.execute("COMMIT")
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
+
+    async def reset_node_enrollment_atomic(self, *, node_id: str, now: float) -> tuple[int, bool]:
+        """Atomically revoke active enrollment tokens and clear any bound enrollment identity for `node_id`."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as topo_cursor:
+                    topo_row = await topo_cursor.fetchone()
+                if topo_row is not None:
+                    committed_doc = json.loads(topo_row["value"])
+                    committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
+                    if not any(isinstance(n, dict) and n.get("id") == node_id for n in committed_nodes):
+                        raise EnrollmentError(f"unknown node {node_id!r}", status=404)
+                rev_cursor = await self._connection.execute(
+                    "UPDATE enrollment_tokens SET revoked_at = ? "
+                    "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                    (now, node_id),
+                )
+                del_cursor = await self._connection.execute(
+                    "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                    (node_id,),
+                )
+                await self._connection.execute("COMMIT")
+                return int(rev_cursor.rowcount), int(del_cursor.rowcount) > 0
             except BaseException:
                 await self._connection.execute("ROLLBACK")
                 raise
