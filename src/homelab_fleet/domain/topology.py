@@ -6,7 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
@@ -653,11 +653,30 @@ TRUENAS_ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
         "slog_device",
     }
 )
+_TRUENAS_ALLOWED_HARDWARE_KEYS: frozenset[str] = frozenset({"fan_policy", "nics"})
+_TRUENAS_ALLOWED_NIC_KEYS: frozenset[str] = frozenset({"id", "speed_mbps", "$remove"})
 
 
-def find_disallowed_truenas_keys(keys: Iterable[str]) -> list[str]:
-    """Return sorted keys outside the canonical TrueNAS SCALE appliance allowlist."""
-    return sorted(key for key in keys if key not in TRUENAS_ALLOWED_PROFILE_KEYS)
+def find_disallowed_truenas_keys(values: Mapping[str, object] | Iterable[str]) -> list[str]:
+    """Return sorted keys (including nested `hardware` keys) outside the canonical TrueNAS SCALE appliance allowlist."""
+    if not isinstance(values, Mapping):
+        return sorted(key for key in values if key not in TRUENAS_ALLOWED_PROFILE_KEYS)
+    disallowed: set[str] = {key for key in values if key not in TRUENAS_ALLOWED_PROFILE_KEYS}
+    hardware = values.get("hardware")
+    if hardware is not None:
+        if not isinstance(hardware, Mapping):
+            disallowed.add("hardware")
+        else:
+            for hw_key, hw_val in hardware.items():
+                if hw_key not in _TRUENAS_ALLOWED_HARDWARE_KEYS:
+                    disallowed.add(f"hardware.{hw_key}")
+                elif hw_key == "nics" and isinstance(hw_val, list):
+                    for nic in hw_val:
+                        if isinstance(nic, Mapping):
+                            for nic_key in nic:
+                                if nic_key not in _TRUENAS_ALLOWED_NIC_KEYS:
+                                    disallowed.add(f"hardware.nics.{nic_key}")
+    return sorted(disallowed)
 
 
 class FleetNode(BaseModel):

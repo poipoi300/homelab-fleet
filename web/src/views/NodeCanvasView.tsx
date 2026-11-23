@@ -384,41 +384,93 @@ export function NodeCanvasView({
         labelY = (y1 + y2) / 2;
       }
       const label = labelForEdge(edge);
-      const pillWidth = Math.max(48, label.length * 6.8 + 12);
-      return [{ edge, path, labelX, labelY, label, pillWidth }];
+      const pillWidth = Math.max(44, label.length * 6.0 + 10);
+      const span = Math.abs(dstPos.x - srcPos.x);
+      const candidateXs =
+        span > cardWidth + 120
+          ? [
+              labelX,
+              (Math.min(srcPos.x, dstPos.x) + cardWidth + labelX) / 2,
+              (labelX + Math.max(srcPos.x, dstPos.x)) / 2,
+              Math.min(srcPos.x, dstPos.x) + cardWidth + 46,
+              Math.max(srcPos.x, dstPos.x) - 46,
+            ]
+          : [labelX];
+      return [{ edge, path, labelX, labelY, candidateXs, label, pillWidth }];
     });
-    const placed: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
-    const collides = (x: number, y: number, w: number) => {
-      const halfW = w / 2 + 3;
-      const halfH = 12;
-      return placed.some(
+    const nodeBoxes = Array.from(nodeMap.values(), (node) => {
+      const pos = node.canvas_pos ?? { x: 0, y: 0 };
+      return { x1: pos.x, y1: pos.y, x2: pos.x + 208, y2: pos.y + 160 };
+    });
+    const pillBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    const hits = (
+      boxes: Array<{ x1: number; y1: number; x2: number; y2: number }>,
+      x: number,
+      y: number,
+      w: number,
+      pad = 2,
+    ) => {
+      const halfW = w / 2 + pad;
+      const halfH = 10 + pad;
+      return boxes.some(
         (box) =>
           x - halfW < box.x2 && x + halfW > box.x1 && y - halfH < box.y2 && y + halfH > box.y1,
       );
     };
     return rawEdges.map((item) => {
-      let y = item.labelY;
-      if (collides(item.labelX, y, item.pillWidth)) {
-        for (let step = 1; step <= 8; step += 1) {
-          const down = item.labelY + step * 24;
-          if (!collides(item.labelX, down, item.pillWidth)) {
-            y = down;
-            break;
+      let bestX = item.labelX;
+      let bestY = item.labelY;
+      let foundClear = false;
+      for (const cx of item.candidateXs) {
+        if (
+          !hits(pillBoxes, cx, item.labelY, item.pillWidth) &&
+          !hits(nodeBoxes, cx, item.labelY, item.pillWidth, 0)
+        ) {
+          bestX = cx;
+          bestY = item.labelY;
+          foundClear = true;
+          break;
+        }
+        for (let step = 1; step <= 14; step += 1) {
+          for (const cy of [item.labelY + step * 24, item.labelY - step * 24]) {
+            if (
+              cy >= 14 &&
+              !hits(pillBoxes, cx, cy, item.pillWidth) &&
+              !hits(nodeBoxes, cx, cy, item.pillWidth, 0)
+            ) {
+              bestX = cx;
+              bestY = cy;
+              foundClear = true;
+              break;
+            }
           }
-          const up = item.labelY - step * 24;
-          if (up >= 14 && !collides(item.labelX, up, item.pillWidth)) {
-            y = up;
+          if (foundClear) break;
+        }
+        if (foundClear) break;
+      }
+      if (!foundClear) {
+        for (let step = 1; step <= 20; step += 1) {
+          const cy = item.labelY + step * 24;
+          if (!hits(pillBoxes, bestX, cy, item.pillWidth)) {
+            bestY = cy;
             break;
           }
         }
       }
-      placed.push({
-        x1: item.labelX - item.pillWidth / 2 - 3,
-        y1: y - 12,
-        x2: item.labelX + item.pillWidth / 2 + 3,
-        y2: y + 12,
+      pillBoxes.push({
+        x1: bestX - item.pillWidth / 2 - 2,
+        y1: bestY - 12,
+        x2: bestX + item.pillWidth / 2 + 2,
+        y2: bestY + 12,
       });
-      return y === item.labelY ? item : { ...item, labelY: y };
+      return {
+        edge: item.edge,
+        path: item.path,
+        labelX: bestX,
+        labelY: bestY,
+        label: item.label,
+        pillWidth: item.pillWidth,
+      };
     });
   }, [visibleEdges, nodeMap, driverMap]);
 
@@ -686,7 +738,11 @@ export function NodeCanvasView({
                           value={
                             editedConfig ?? (selected.config as unknown as Record<string, unknown>)
                           }
-                          onChange={setEditedConfig}
+                          onChange={(next) => {
+                            setEditedConfig(next);
+                            setSaveMessage(null);
+                            setSaveError(null);
+                          }}
                           omit={["kind"]}
                         />
                         <button

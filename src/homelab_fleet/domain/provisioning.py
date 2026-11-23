@@ -836,15 +836,18 @@ def build_usb_bundle(
             'ENROLLMENT_FILE="${BUNDLE_DIR}/enrollment.json"\n'
             'test -f "$SEED_FILE"\n'
             'test -f "$ENROLLMENT_FILE"\n'
+            'test -f "${BUNDLE_DIR}/SHA256SUMS"\n'
+            '(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS >/dev/null)\n'
             "TLS_DIR=$(mktemp -d)\n"
             "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
             f"{tls_pin_check}"
             "SSH_KEYS=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
             'print("\\n".join(s.get("ssh_authorized_keys", [])))\' "$SEED_FILE")\n'
             'ADMIN_UID=""\n'
+            'MERGED_SSH_KEYS=""\n'
             'if [[ -n "$SSH_KEYS" ]]; then\n'
             '  USER_QUERY_JSON=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\')\n'
-            "  ADMIN_UID=$(python3 -c 'import json,sys\n"
+            "  ADMIN_INFO=$(python3 -c 'import json,sys\n"
             "try:\n"
             "  rows=json.loads(sys.argv[1])\n"
             "except ValueError:\n"
@@ -853,21 +856,22 @@ def build_usb_bundle(
             "if not isinstance(rows, list):\n"
             '  sys.stderr.write("Unexpected payload returned by midclt user.query\\n")\n'
             "  sys.exit(1)\n"
-            'by_name={r.get("username"): r["id"] for r in rows if isinstance(r, dict) and "id" in r}\n'
-            'print(by_name.get("truenas_admin", by_name.get("admin", "")))\' "$USER_QUERY_JSON")\n'
-            '  if [[ -z "$ADMIN_UID" ]]; then\n'
-            '    echo "Failed to resolve TrueNAS admin user for SSH key installation" >&2\n'
-            "    exit 1\n"
-            "  fi\n"
-            "fi\n"
-            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
-            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
-            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
-            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
-            'if [[ -n "$SSH_KEYS" ]]; then\n'
-            "  SSH_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({\"sshpubkey\": sys.argv[1]}))' "
-            '"$SSH_KEYS")\n'
-            '  midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'
+            'by_name={r.get("username"): r for r in rows if isinstance(r, dict) and "id" in r}\n'
+            'chosen=by_name.get("truenas_admin") or by_name.get("admin")\n'
+            "if not chosen:\n"
+            '  sys.stderr.write("Failed to resolve TrueNAS admin user for SSH key installation\\n")\n'
+            "  sys.exit(1)\n"
+            'existing=[k.strip() for k in str(chosen.get("sshpubkey") or "").splitlines() if k.strip()]\n'
+            "incoming=[k.strip() for k in sys.argv[2].splitlines() if k.strip()]\n"
+            "merged=[]\n"
+            "for k in existing + incoming:\n"
+            "  if k not in merged:\n"
+            "    merged.append(k)\n"
+            'print(json.dumps({"id": chosen["id"], "sshpubkey": "\\n".join(merged)}))\' '
+            '"$USER_QUERY_JSON" "$SSH_KEYS")\n'
+            '  ADMIN_UID=$(python3 -c \'import json,sys; print(json.loads(sys.argv[1])["id"])\' "$ADMIN_INFO")\n'
+            '  MERGED_SSH_KEYS=$(python3 -c \'import json,sys; print(json.dumps({"sshpubkey": '
+            'json.loads(sys.argv[1])["sshpubkey"]}))\' "$ADMIN_INFO")\n'
             "fi\n"
             "python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
@@ -877,6 +881,13 @@ def build_usb_bundle(
             '  -H "content-type: application/json" \\\n'
             "  --data-binary @-\n"
             'rm -f "$ENROLLMENT_FILE"\n'
+            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
+            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
+            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
+            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
+            'if [[ -n "$MERGED_SSH_KEYS" ]]; then\n'
+            '  midclt call user.update "$ADMIN_UID" "$MERGED_SSH_KEYS" >/dev/null\n'
+            "fi\n"
             'echo "Enrolled TrueNAS SCALE blade ${BLADE_HOSTNAME} (${MGMT_IP})."\n'
         )
         files = {

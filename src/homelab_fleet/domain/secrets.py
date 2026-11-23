@@ -17,9 +17,9 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "private-key",
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-            r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-            r"|(?:\r?\n[A-Za-z0-9+/=]{16,})*)"
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+            r"(?:[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+            r"|(?:\r?\n[A-Za-z0-9+/=]{16,256}){0,128})"
         ),
     ),
     (
@@ -28,57 +28,64 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("fleet-approval-token", re.compile(r"(?<![A-Za-z0-9])apr_[A-Za-z0-9_-]{24,}")),
     ("fleet-enrollment-token", re.compile(r"(?<![A-Za-z0-9])enr_tok_[A-Za-z0-9_-]{24,}")),
-    ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
-    ("wireguard-preshared-key", re.compile(r"(?im)^\s*PresharedKey\s*=\s*\S+")),
-    ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@")),
+    ("wireguard-private-key", re.compile(r"(?im)^[ \t]*PrivateKey[ \t]*=[ \t]*\S+")),
+    ("wireguard-preshared-key", re.compile(r"(?im)^[ \t]*PresharedKey[ \t]*=[ \t]*\S+")),
+    ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]{0,31}://[^/\s@]{0,128}:[^/\s@]{1,256}@")),
     (
         "dsn-embedded-credentials",
-        re.compile(r"(?<![A-Za-z0-9:/@])[A-Za-z0-9._-]{1,64}:[^\s/@:]{2,128}@[A-Za-z0-9.-]+:[0-9]{1,5}(?![A-Za-z0-9])"),
+        re.compile(
+            r"(?<![A-Za-z0-9:/@])[A-Za-z0-9._-]{1,64}:[^\s/@:]{2,128}@[A-Za-z0-9.-]{1,128}:[0-9]{1,5}(?![A-Za-z0-9])"
+        ),
     ),
     (
         "webhook-secret-url",
         re.compile(
-            r"https://(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|"
-            r"(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,})"
+            r"https://(?:hooks\.slack\.com/services/T[A-Z0-9]{4,32}/B[A-Z0-9]{4,32}/[A-Za-z0-9]{12,64}|"
+            r"(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]{8,32}/[A-Za-z0-9_-]{20,128})"
         ),
     ),
-    ("slack-token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}")),
-    ("telegram-bot-token", re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}")),
-    ("anthropic-key", re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{16,}")),
-    ("openai-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
-    ("xai-key", re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{16,}")),
-    ("github-pat", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}")),
+    ("slack-token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,128}")),
+    ("telegram-bot-token", re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,64}")),
+    ("anthropic-key", re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{16,160}")),
+    ("openai-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{20,160}")),
+    ("xai-key", re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{16,160}")),
+    ("github-pat", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,160}")),
     ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
     ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
-    ("op-service-token", re.compile(r"(?<![A-Za-z0-9])op_service_account_[A-Za-z0-9_-]{12,}")),
-    ("tailscale-auth-key", re.compile(r"(?<![A-Za-z0-9])tskey-(?:auth|api|client|ephemeral)-[A-Za-z0-9_-]{12,}")),
-    ("stripe-live-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,}")),
-    ("gitlab-pat", re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}")),
-    ("huggingface-token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}")),
+    ("op-service-token", re.compile(r"(?<![A-Za-z0-9])op_service_account_[A-Za-z0-9_-]{12,160}")),
+    ("tailscale-auth-key", re.compile(r"(?<![A-Za-z0-9])tskey-(?:auth|api|client|ephemeral)-[A-Za-z0-9_-]{12,128}")),
+    ("stripe-live-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,128}")),
+    ("gitlab-pat", re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,128}")),
+    ("huggingface-token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,128}")),
     (
         "age-secret-key",
         re.compile(r"(?i)(?<![A-Za-z0-9])AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}(?![A-Za-z0-9])"),
     ),
     (
         "bearer-header",
-        re.compile(r"(?i)(?:Authorization\s*:\s*Bearer\s+\S+|(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{4,})"),
+        re.compile(
+            r"(?i)(?:Authorization[ \t]*:[ \t]*Bearer[ \t]+\S+|(?<![A-Za-z0-9-])Bearer[ \t]+[A-Za-z0-9._~+/=-]{4,})"
+        ),
     ),
     ("basic-auth-header", _BASIC_AUTH_RE),
-    ("truenas-api-key", re.compile(r"(?<![A-Za-z0-9])[1-9][0-9]{0,4}-[A-Za-z0-9]{40,}(?![A-Za-z0-9])")),
-    ("jwt-token", re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("truenas-api-key", re.compile(r"(?<![A-Za-z0-9])[1-9][0-9]{0,4}-[A-Za-z0-9]{40,128}(?![A-Za-z0-9])")),
+    (
+        "jwt-token",
+        re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,512}\.eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}"),
+    ),
     (
         "password-hash",
         re.compile(
             r"(?:\$2[abyx]\$\d{2}\$[./A-Za-z0-9]{53}"
-            r"|\$apr1\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{22}"
+            r"|\$apr1\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{22}"
             r"|\$1\$[./A-Za-z0-9]{1,8}\$[./A-Za-z0-9]{22}"
-            r"|\$[56]\$[^\s:]+"
-            r"|\$y\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+"
-            r"|\$gy\$[^\s:$]+\$[^\s:$]+\$[^\s:$]+"
-            r"|\$7\$[./A-Za-z0-9$]+"
-            r"|\$argon2(?:id|i|d)\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=._-]+\$[A-Za-z0-9+/=._-]+"
-            r"|\$scrypt\$[^\s:$]+\$[A-Za-z0-9+/=._-]+\$[A-Za-z0-9+/=._-]+"
-            r"|\$?pbkdf2(?:[-_][a-z0-9]+)?\$\d+\$[^\s:$]+\$[^\s:$]+)"
+            r"|\$[56]\$[^\s:]{8,256}"
+            r"|\$y\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{1,64}\$[./A-Za-z0-9]{12,128}"
+            r"|\$gy\$[^\s:$]{1,16}\$[^\s:$]{1,64}\$[^\s:$]{12,128}"
+            r"|\$7\$[./A-Za-z0-9$]{12,256}"
+            r"|\$argon2(?:id|i|d)\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=._-]{4,128}\$[A-Za-z0-9+/=._-]{12,256}"
+            r"|\$scrypt\$[^\s:$]{4,64}\$[A-Za-z0-9+/=._-]{4,128}\$[A-Za-z0-9+/=._-]{12,256}"
+            r"|\$?pbkdf2(?:[-_][a-z0-9]{1,16})?\$\d+\$[^\s:$]{4,128}\$[^\s:$]{12,256})"
         ),
     ),
     ("raw-base64-key", re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")),
@@ -86,20 +93,20 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cli-inline-password",
         re.compile(
             r"(?i)\b(?:"
-            r"ipmitool\b[^\r\n]*?-P\s*\S+"
-            r"|mysql\b[^\r\n]*?-p[^\s]+"
-            r"|sshpass\b[^\r\n]*?-p\s*\S+"
-            r"|curl\b[^\r\n]*?(?:-u|--user)(?:\s+|=)[^\s:]+:[^\s]+"
-            r"|wg\s+set\b[^\r\n]*?\b(?:private-key|preshared-key)\s+\S+"
-            r"|smbclient\b[^\r\n]*?(?:-U|--user)(?:\s+|=)[^\s%]+%[^\s]+"
-            r"|pihole\b[^\r\n]*?(?:\bsetpassword\b\s+\S+|-a\s+-p\s+\S+)"
-            r"|redis-cli\b[^\r\n]*?(?:-a|--pass)\s*\S+"
-            r"|docker\s+login\b[^\r\n]*?(?:-p|--password)(?:\s+|=)\S+"
-            r"|htpasswd\b[^\r\n]*?-[a-zA-Z]*b[a-zA-Z]*\s+(?:\S+\s+){1,2}\S+"
-            r"|(?:echo|printf)\b[^\r\n]*?:[^\s|'\"]+[^\r\n]*\|\s*(?:sudo\s+)?chpasswd\b"
-            r"|(?:sudo\s+)?chpasswd\b[^\r\n]*<<<[^\r\n]*:[^\s'\"]+"
-            r"|(?:sudo\s+)?chpasswd\b[^\r\n]*<<[^\r\n]*\r?\n[^\r\n]*:[^\s]+"
-            r"|snmp(?:walk|get|set|bulkwalk)\b[^\r\n]*?-c\s*\S+"
+            r"ipmitool\b[^\r\n;|&]{0,200}[ \t]+-P[ \t]*\S+"
+            r"|mysql\b[^\r\n;|&]{0,200}[ \t]+-p[^\s]+"
+            r"|sshpass\b[^\r\n;|&]{0,120}[ \t]+-p[ \t]*\S+"
+            r"|curl\b[^\r\n;|&]{0,200}[ \t]+(?:-u[ \t]*|--user(?:[ \t]+|=))[^\s:'\"]{1,64}:[^\s]+"
+            r"|wg[ \t]+set\b[^\r\n;|&]{0,160}\b(?:private-key|preshared-key)[ \t]+\S+"
+            r"|smbclient\b[^\r\n;|&]{0,200}[ \t]+(?:-U[ \t]*|--user(?:[ \t]+|=))[^\s%'\"]{1,64}%[^\s]+"
+            r"|pihole\b[^\r\n;|&]{0,120}(?:\bsetpassword\b[ \t]+\S+|[ \t]+-a[ \t]+-p[ \t]*\S+)"
+            r"|redis-cli\b[^\r\n;|&]{0,200}[ \t]+(?:-a[ \t]*|--pass(?:[ \t]+|=))\S+"
+            r"|docker[ \t]+login\b[^\r\n;|&]{0,200}[ \t]+(?:-p[ \t]*|--password(?:[ \t]+|=))\S+"
+            r"|htpasswd\b[^\r\n;|&]{0,120}[ \t]+-[a-zA-Z]{0,8}b[a-zA-Z]{0,8}[ \t]+\S+[ \t]+\S+"
+            r"|(?:echo|printf)\b[^\r\n:|]{1,160}:[^\s|'\"]{1,128}[^|\r\n]{0,40}\|[ \t]*(?:sudo[ \t]+)?chpasswd\b"
+            r"|(?:sudo[ \t]+)?chpasswd\b[^\r\n;|&]{0,80}<<<[^\r\n:|]{0,120}:[^\s'\"]+"
+            r"|(?:sudo[ \t]+)?chpasswd\b[^\r\n;|&]{0,80}<<[^\r\n]{0,40}\r?\n[^\r\n:]{0,120}:[^\s]+"
+            r"|snmp(?:walk|get|set|bulkwalk)\b[^\r\n;|&]{0,200}[ \t]+-c[ \t]*\S+"
             r")"
         ),
     ),
@@ -107,7 +114,7 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cli-secret-flag",
         re.compile(
             r"(?i)(?:(?:^|\s)--(?:password|passwd|passphrase|pass|pw|secret|client[_-]?secret|"
-            r"token|auth[_-]?token|api[_-]?key)(?:\s+|=)[^\s\"'`]+|\bSSHPASS=[^\s\"'`]+)"
+            r"token|auth[_-]?token|api[_-]?key)(?:[ \t]+|=)[^\s\"'`]+|\bSSHPASS=[^\s\"'`]+)"
         ),
     ),
     ("url-auth-param", re.compile(r"(?i)[?&#](?:auth|key|sig|x-amz-signature)=[^\s&#\"']+")),
@@ -121,16 +128,16 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "env-secret-space",
         re.compile(
-            r"(?:^|[\s{,])\\?[\"']?(?:[A-Z0-9]+_)?(?:POSTGRES|MYSQL|MARIADB|REDIS|MONGO|AUTHELIA|SMTP|BITWARDEN|"
+            r"(?:^|[\s{,])\\?[\"']?(?:[A-Z0-9]{1,24}_)?(?:POSTGRES|MYSQL|MARIADB|REDIS|MONGO|AUTHELIA|SMTP|BITWARDEN|"
             r"TRUENAS|IPMI|PIHOLE|ADMIN|ROOT|DB|API|AUTH|JWT|SESSION|ENCRYPTION|SIGNING)_"
-            r"(?:PASSWORD|PASSWD|SECRET|TOKEN|KEY)\b\s+([^\s\"',}&;#\\]+)"
+            r"(?:PASSWORD|PASSWD|SECRET|TOKEN|KEY)\b[ \t]+([^\s\"',}&;#\\]+)"
         ),
     ),
     (
         "inline-secret-assignment",
         re.compile(
             r"(?im)(?:^|[\s{,&?;#/\"'])(?:\\?[\"']|:)?("
-            r"[a-z0-9_.-]*?(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|senha|parola|"
+            r"[a-z0-9_.-]{0,48}(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|senha|parola|"
             r"parola[ _-]?d'?ordine|wachtwoord|haslo|hasło|losenord|lösenord|salasana|private[ _-]?key|"
             r"priv[ _-]?key|pre[ _-]?shared[ _-]?key|psk|api[ _-]?key|auth[ _-]?key|secret[ _-]?key|"
             r"access[ _-]?key|wifi[ _-]?key|totp(?:[ _-]?seed)?|mfa[ _-]?seed|"
@@ -138,24 +145,60 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"signing[ _-]?key|encryption[ _-]?key|hmac[ _-]?key|cookie|authelia[ _-]?session|"
             r"session[ _-]?(?:id|token|cookie)|snmp[ _-]?community|proxy[ _-]?authorization|authorization|"
             r"client[ _-]?secret|auth[ _-]?token|sshpass|x[ _-]?amz[ _-]?signature|"
-            r"tokens?|secret|credentials?|bearer|master[ _-]?key|webpassword)"
-            r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
+            r"tokens?|secret|credentials?|bearer|master[ _-]?key|webpassword)(?:[_-]?[a-z0-9]{1,16})?"
+            r"|(?:[a-z0-9_.-]{0,48}[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
             r"|(?:пароль|пapoль|パスワード|密码)"
             r")\\?[\"']?"
-            r"\s*(?:=>|[:=])\s*\\?[\"']?"
-            r"([|>][+-]?[ \t]*\r?\n[ \t]+[^\r\n]+"
-            r"|(?:Token|Digest|Basic|Bearer|ApiKey|AWS4-HMAC-SHA256|OAuth|MAC)\s+[^\r\n\"',}&;#]+"
-            r"|[^\s\"',}&;#\\>]+)",
+            r"[ \t]*(?:=>|[:=])[ \t]*\\?[\"']?"
+            r"([|>][+-]?[ \t]*\r?\n[ \t]+[^\r\n]{1,512}"
+            r"|(?:Token|Digest|Basic|Bearer|ApiKey|AWS4-HMAC-SHA256|OAuth|MAC)[ \t]+[^\r\n\"',}&;#]{1,512}"
+            r"|[^\s\"',}&;#\\>]{1,512})",
         ),
+    ),
+    (
+        "netrc-inline-secret",
+        re.compile(r"(?i)\b(?:machine[ \t]+\S+[ \t]+)?login[ \t]+[^\s\"']+[ \t]+password[ \t]+([^\s\"'`,;!?]{3,256})"),
     ),
     (
         "inline-prose-secret",
         re.compile(
             r"(?i)\b(?:password|passwort|passwd|passphrase|passcode|secret|api[_ -]?key|auth[_ -]?key|"
-            r"senha|parola|wachtwoord|haslo|hasło|losenord|lösenord|salasana)\s+is\s+"
-            r"(?:[:=]\s*)?[\"'`]?([^\s\"'`.,;!?]{4,})",
+            r"senha|parola|wachtwoord|haslo|hasło|losenord|lösenord|salasana)[ \t]+is[ \t]+"
+            r"(?:[:=][ \t]*)?[\"'`]?([^\s\"'`.,;!?]{4,256})",
         ),
     ),
+)
+
+_SAFE_ASSIGNMENT_KEY_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "required",
+        "policy",
+        "mode",
+        "enabled",
+        "disabled",
+        "timeout",
+        "ttl",
+        "count",
+        "length",
+        "min",
+        "max",
+        "port",
+        "header",
+        "type",
+        "kind",
+        "format",
+        "algo",
+        "method",
+        "scheme",
+        "provider",
+        "status",
+        "state",
+        "prompt",
+        "hint",
+        "rotation",
+        "expiry",
+        "expires",
+    }
 )
 
 _NON_SECRET_ASSIGNMENT_LITERALS: frozenset[str] = frozenset(
@@ -461,6 +504,11 @@ def _looks_like_basic_auth_payload(payload: str) -> bool:
     return ":" in decoded or len(raw) >= 16
 
 
+def _is_safe_assignment_key(key_name: str) -> bool:
+    segs = _key_segments(key_name)
+    return len(segs) >= 2 and segs[-1] in _SAFE_ASSIGNMENT_KEY_SUFFIXES
+
+
 def _find_secret_in_single_form(
     text: str,
     *,
@@ -476,7 +524,7 @@ def _find_secret_in_single_form(
             if label == "raw-base64-key":
                 if allow_public_key_value:
                     continue
-                prefix = text[: match.start()]
+                prefix = text[max(0, match.start() - 64) : match.start()]
                 if _SSH_PUBKEY_PREFIX_RE.search(prefix) is not None:
                     continue
             if label == "inline-secret-assignment":
@@ -485,12 +533,13 @@ def _find_secret_in_single_form(
                 norm_key = _normalize_key(key_name)
                 if (
                     _is_safe_token_meta_value(norm_key, val)
+                    or _is_safe_assignment_key(key_name)
                     or norm_key in allowed_norm
                     or val in _NON_SECRET_ASSIGNMENT_LITERALS
                     or (key_name == "NOPASSWD" and val == "ALL")
                 ):
                     continue
-            if label == "inline-prose-secret":
+            if label in {"inline-prose-secret", "netrc-inline-secret"}:
                 val = match.group(1)
                 if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
                     continue
@@ -540,12 +589,16 @@ def _scrub_single_form(text: str) -> str:
             def _sub_assign(match: re.Match[str]) -> str:
                 key_name = match.group(1)
                 val = match.group(2)
-                if val in _NON_SECRET_ASSIGNMENT_LITERALS or (key_name == "NOPASSWD" and val == "ALL"):
+                if (
+                    _is_safe_assignment_key(key_name)
+                    or val in _NON_SECRET_ASSIGNMENT_LITERALS
+                    or (key_name == "NOPASSWD" and val == "ALL")
+                ):
                     return match.group(0)
                 return match.group(0).replace(val, "[REDACTED]")
 
             cleaned = pattern.sub(_sub_assign, cleaned)
-        elif label == "inline-prose-secret":
+        elif label in {"inline-prose-secret", "netrc-inline-secret"}:
 
             def _sub_prose(match: re.Match[str]) -> str:
                 val = match.group(1)
@@ -562,7 +615,7 @@ def _scrub_single_form(text: str) -> str:
         elif label == "raw-base64-key":
 
             def _sub_b64(match: re.Match[str], source: str = cleaned) -> str:
-                prefix = source[: match.start()]
+                prefix = source[max(0, match.start() - 64) : match.start()]
                 if _SSH_PUBKEY_PREFIX_RE.search(prefix) is not None:
                     return match.group(0)
                 return "[REDACTED]"
@@ -633,7 +686,7 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
                     decoded = unescaped
                     orig_end = entity_match.end()
                     if decoded == "&":
-                        nested = _HTML_ENTITY_RE.match("&" + text[orig_end:])
+                        nested = _HTML_ENTITY_RE.match("&" + text[orig_end : orig_end + 36])
                         if nested is not None:
                             nested_val = html.unescape(nested.group(0))
                             if nested_val != nested.group(0):
@@ -660,16 +713,20 @@ def _scrub_shadow_spans(text: str) -> str:
             if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
                 continue
             if label == "raw-base64-key":
-                prefix = shadow[: match.start()]
+                prefix = shadow[max(0, match.start() - 64) : match.start()]
                 if _SSH_PUBKEY_PREFIX_RE.search(prefix) is not None:
                     continue
             if label == "inline-secret-assignment":
                 key_name = match.group(1)
                 val = match.group(2)
-                if val in _NON_SECRET_ASSIGNMENT_LITERALS or (key_name == "NOPASSWD" and val == "ALL"):
+                if (
+                    _is_safe_assignment_key(key_name)
+                    or val in _NON_SECRET_ASSIGNMENT_LITERALS
+                    or (key_name == "NOPASSWD" and val == "ALL")
+                ):
                     continue
                 s_start, s_end = match.span(2)
-            elif label == "inline-prose-secret":
+            elif label in {"inline-prose-secret", "netrc-inline-secret"}:
                 val = match.group(1)
                 if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
                     continue
@@ -723,10 +780,20 @@ def scrub_identifier(raw: object) -> str:
     return scrub_secrets_in_text(repr(raw))
 
 
+def scrub_loc_segment(part: object, *, max_len: int = 128) -> str | int:
+    """Sanitize a validation error `loc` segment without echoing or regex-scanning oversized attacker keys."""
+    if isinstance(part, int) and not isinstance(part, bool):
+        return part
+    text = str(part)
+    if len(text) > max_len:
+        return "[OVERSIZED_KEY]"
+    return scrub_secrets_in_text(text)
+
+
 def format_validation_error(error: ValidationError) -> str:
     """Format a Pydantic ValidationError safely without raw `input_value` echoes and with secret scrubbing."""
     parts = [
-        f"{'.'.join(scrub_secrets_in_text(str(seg)) for seg in item.get('loc', ()))}: "
+        f"{'.'.join(str(scrub_loc_segment(seg)) for seg in item.get('loc', ()))}: "
         f"{scrub_secrets_in_text(str(item.get('msg', 'invalid value')))}"
         for item in error.errors(include_url=False, include_input=False)
     ]

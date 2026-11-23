@@ -1,0 +1,1531 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { App } from "@/App";
+import type { FleetNode } from "@/api/client";
+import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "@/api/devOrigin";
+import { SchemaForm } from "@/schema/SchemaForm";
+import { SchemaView } from "@/schema/SchemaView";
+import type { JsonSchema } from "@/schema/schema";
+import { AuditView } from "@/views/AuditView";
+import { NodeCanvasView } from "@/views/NodeCanvasView";
+import { PlanView } from "@/views/PlanView";
+import { ProfilesView } from "@/views/ProfilesView";
+import { RackMapView } from "@/views/RackMapView";
+import { SettingsView } from "@/views/SettingsView";
+
+import {
+  ControlledVlanForm,
+  ORIGINAL_FETCH,
+  ORIGINAL_WS,
+  SAMPLE_DESCRIPTORS,
+  SAMPLE_EDGES,
+  SAMPLE_NODES,
+  SAMPLE_STATES,
+} from "./fixtures";
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = ORIGINAL_FETCH;
+  globalThis.WebSocket = ORIGINAL_WS;
+});
+
+describe("App shell, default-hidden sidebar, and interactive operator views", () => {
+  test("navigates all operator views and exercises draft, approval, apply, provenance, and USB flows", async () => {
+    const fetchMock = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/actions/toggle-service")) {
+        return new Response(JSON.stringify({ detail: "Simulated denial" }), { status: 403 });
+      }
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify({ draft_id: "new-draft" }), { status: 200 });
+      }
+      if (url.includes("/actions/upsert-node")) {
+        return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
+      }
+      if (url.includes("/actions/upsert-edge")) {
+        return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
+      }
+      if (url.includes("/actions/delete-edge")) {
+        return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
+      }
+      if (url.includes("/actions/simulate")) {
+        return new Response(
+          JSON.stringify(SAMPLE_STATES.planner?.state.last_plan ?? { plan_id: "plan-demo" }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/mint-approval")) {
+        return new Response(
+          JSON.stringify({
+            approval_token: "apr_mocktoken1234567890",
+            plan_id: "plan-demo",
+            topology_hash: "abc12345def67890",
+            issued_by: "operator",
+            expires_at: 9999999999,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/apply")) {
+        return new Response(
+          JSON.stringify({
+            plan_id: "plan-demo",
+            new_revision: 2,
+            executed_steps: 1,
+            highest_risk: "control_plane_critical",
+            execution_mode: "desired_state_commit_only",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/resolve")) {
+        return new Response(
+          JSON.stringify({
+            profile_id: "ubuntu-server-base",
+            node_kind: "linux_host",
+            chain: ["ubuntu-server-base"],
+            applied_mixins: [],
+            values: { ssh_user: "operator" },
+            provenance: [
+              { path: "ssh_user", layer_kind: "profile", source_id: "ubuntu-server-base" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/preview-usb-bundle")) {
+        return new Response(
+          JSON.stringify({
+            node_id: "brain-1",
+            target_os: "ubuntu",
+            profile_id: "ubuntu-server-base",
+            enrollment_token_id: "preview-only-token",
+            files: { "user-data": "#cloud-config", SHA256SUMS: "abc" },
+            sha256sums: { "user-data": "abc" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({ show_planned_cards: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    render(
+      <App
+        initialStates={SAMPLE_STATES}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{ dashboard: { show_planned_cards: true } }}
+        disableLiveFetch
+      />,
+    );
+
+    // Default view is Dashboard cards, sidebar is collapsed, theme toggle switches dark <-> light
+    expect(screen.getByText("SillyTavern")).toBeTruthy();
+    expect(screen.getByText("observed")).toBeTruthy();
+    expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+    const initialTheme = document.documentElement.dataset.theme;
+    const toggledTheme = initialTheme === "dark" ? "light" : "dark";
+    fireEvent.click(screen.getByLabelText("Toggle color theme"));
+    expect(document.documentElement.dataset.theme).toBe(toggledTheme);
+    fireEvent.click(screen.getByLabelText("Toggle color theme"));
+    expect(document.documentElement.dataset.theme).toBe(initialTheme);
+
+    // Category filter & empty search state
+    fireEvent.click(screen.getByRole("button", { name: "Core" }));
+    expect(screen.queryByText("SillyTavern")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "All (2)" }));
+    fireEvent.change(screen.getByLabelText("Filter services"), { target: { value: "no-match" } });
+    expect(screen.getByText("No services match the current filter.")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Filter services"), { target: { value: "" } });
+
+    // Trigger Stop toggle on controllable card -> error alert
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+
+    // Open/close sidebar via button, X, and '[' shortcut
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    expect(screen.getByLabelText("Operator navigation")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Close sidebar"));
+    expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+    fireEvent.keyDown(window, { key: "[" });
+    expect(screen.getByLabelText("Operator navigation")).toBeTruthy();
+
+    // Rack Map semantic ARIA lists
+    fireEvent.click(screen.getByRole("button", { name: "Rack Map" }));
+    expect(screen.getByText("Physical Rack Map")).toBeTruthy();
+    expect(screen.getByRole("list", { name: /Blade chassis/ })).toBeTruthy();
+    expect(screen.getByRole("list", { name: "UniFi switch faceplate ports" })).toBeTruthy();
+
+    // Node Canvas: sockets rendered, switch to Draft graph, save node edit AND add typed edge
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    expect(screen.getByRole("heading", { name: "Node Canvas" })).toBeTruthy();
+    expect(screen.getByText(/workloads ●/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "apps" }));
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "demo-draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Updated brain-1"),
+    );
+    fireEvent.change(screen.getByLabelText("New edge ID"), {
+      target: { value: "dep-brain-silly" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge dep-brain-silly"),
+    );
+    // Exercise ethernet (port + VLAN), http_upstream, auth_policy (bypass), hosts_workload, wireguard_peer, removal
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
+    fireEvent.change(screen.getByLabelText("Ethernet switch port"), { target: { value: "14" } });
+    fireEvent.change(screen.getByLabelText("Ethernet VLAN ID"), { target: { value: "20" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge eth-extra"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "http_upstream" } });
+    fireEvent.change(screen.getByLabelText("Edge hostname or pattern"), {
+      target: { value: "demo.home.arpa" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTP upstream port"), { target: { value: "8080" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "http-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge http-extra"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "auth_policy" } });
+    fireEvent.change(screen.getByLabelText("Auth policy level"), { target: { value: "bypass" } });
+    fireEvent.change(screen.getByLabelText("Bypass justification"), {
+      target: { value: "Native client auth" },
+    });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "auth-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge auth-extra"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "wireguard_peer" } });
+    fireEvent.change(screen.getByLabelText("WireGuard allowed IPs"), {
+      target: { value: "10.8.0.20/32" },
+    });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "wg-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge wg-extra"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "hosts_workload" } });
+    fireEvent.change(screen.getByLabelText("Workload isolation"), { target: { value: "vm" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "host-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge host-extra"),
+    );
+    fireEvent.click(screen.getByLabelText("Delete edge e1"));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Deleted edge e1"),
+    );
+    // Submitting with blank edge ID surfaces validation alert
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("Edge ID and two distinct nodes"),
+    );
+
+    // Plan & Apply: create draft, simulate, mint human approval token, then apply (showing execution_mode)!
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.change(screen.getByPlaceholderText("add-caddy-route"), {
+      target: { value: "new-draft" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Describe the change..."), {
+      target: { value: "New Draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
+    await waitFor(() =>
+      expect((screen.getByPlaceholderText("add-caddy-route") as HTMLInputElement).value).toBe(""),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Plan" })).toBeTruthy());
+
+    const applyBtn = screen.getByRole("button", { name: "Apply Plan" }) as HTMLButtonElement;
+    expect(applyBtn.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(applyBtn.disabled).toBe(false));
+    fireEvent.click(applyBtn);
+    await waitFor(() => {
+      const statusText = screen.getByRole("status").textContent ?? "";
+      expect(statusText).toContain("revision 2");
+      expect(statusText).toContain("desired_state_commit_only");
+    });
+
+    // Profiles & USB: inspect provenance (showing resolved value) and inspect USB bundle file contents
+    fireEvent.click(screen.getByRole("button", { name: "Profiles & USB" }));
+    const [firstInspect] = screen.getAllByRole("button", { name: "Inspect provenance" });
+    expect(firstInspect).toBeDefined();
+    if (firstInspect) fireEvent.click(firstInspect);
+    await waitFor(() => expect(screen.getByText(/Field Provenance/)).toBeTruthy());
+    expect(screen.getByText("operator")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Preview USB Bundle" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "user-data" })).toBeTruthy());
+    expect(screen.getByLabelText("Preview of user-data").textContent).toContain("#cloud-config");
+    fireEvent.click(screen.getByRole("button", { name: "SHA256SUMS" }));
+    expect(screen.getByLabelText("Preview of SHA256SUMS").textContent).toContain("abc");
+
+    // Settings: save succeeds
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Dashboard" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Saved Dashboard"),
+    );
+
+    fireEvent.keyDown(window, { key: "[" });
+    expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+  });
+
+  test("renders empty states and SettingsView save failure alert", async () => {
+    render(
+      <div>
+        <NodeCanvasView nodes={[]} edges={[]} drafts={[]} drivers={[]} />
+        <PlanView drafts={[]} lastPlan={null} onSimulate={async () => null} />
+        <SettingsView
+          descriptors={SAMPLE_DESCRIPTORS}
+          configs={{ dashboard: { show_planned_cards: true } }}
+          onSave={async () => {
+            throw new Error("403 forbidden");
+          }}
+        />
+      </div>,
+    );
+    expect(screen.getByText("Select a node to inspect its schema.")).toBeTruthy();
+    expect(screen.getByText(/No staged drafts yet/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save Dashboard" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("403 forbidden"));
+  });
+
+  test("handles live WebSocket hello, sequential patch, rev-gap resync, reconnect badge, and PlanView errors", async () => {
+    const sentFrames: string[] = [];
+    let latestSocket: FakeWebSocket | null = null;
+    class FakeWebSocket {
+      static readonly OPEN = 1;
+      readyState = FakeWebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        latestSocket = this;
+      }
+      send(data: string) {
+        sentFrames.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    // External WS patch mutating a draft invalidates cached plans and reloads config on config_reloaded event!
+    let configFetches = 0;
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        configFetches += 1;
+        return new Response(JSON.stringify({ show_planned_cards: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify(SAMPLE_STATES.planner?.state.last_plan ?? {}), {
+        status: 200,
+      });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(latestSocket).not.toBeNull());
+    const ws = latestSocket as unknown as FakeWebSocket;
+    act(() => {
+      ws.onopen?.();
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "topology", rev: 1, state: SAMPLE_STATES.topology?.state ?? {} },
+            { service: "planner", rev: 1, state: SAMPLE_STATES.planner?.state ?? {} },
+          ],
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText("SillyTavern")).toBeTruthy());
+
+    // Simulate external draft edit via WS patch + service.config_reloaded event
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [
+              { op: "replace", path: "/drafts/0/graph/nodes/1/label", value: "Mutated Externally" },
+            ],
+          },
+        }),
+      });
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "event",
+          event: {
+            seq: 2,
+            ts: 2,
+            service: "dashboard",
+            type: "service.config_reloaded",
+            title: "Reloaded config",
+            severity: "info",
+            node_id: null,
+            data: {},
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(configFetches).toBeGreaterThanOrEqual(2));
+
+    // Sequential patch (rev 2) applies cleanly without resync
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "dashboard",
+            rev: 2,
+            ops: [{ op: "replace", path: "/cards/0/title", value: "SillyTavern Live" }],
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText("SillyTavern Live")).toBeTruthy());
+    expect(sentFrames).toEqual([]);
+
+    // Revision gap (rev 9) IMMEDIATELY sends {"kind":"resync"} synchronously
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: { service: "dashboard", rev: 9, ops: [] },
+        }),
+      });
+    });
+    expect(sentFrames).toEqual([JSON.stringify({ kind: "resync" })]);
+
+    // Disconnect displays reconnecting badge
+    act(() => {
+      ws.onclose?.();
+    });
+    await waitFor(() => expect(screen.getByText("reconnecting")).toBeTruthy());
+    unmount();
+
+    // PlanView surfaces rejected mint/apply promises via inline role="alert" (no unhandled rejection)
+    const demoPlan = SAMPLE_STATES.planner?.state.last_plan;
+    const demoDrafts = SAMPLE_STATES.topology?.state.drafts;
+    render(
+      <PlanView
+        drafts={demoDrafts as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => null}
+        onMintApproval={async () => {
+          throw new Error("403 approval denied");
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("403 approval denied"),
+    );
+    cleanup();
+
+    // PlanView NEVER applies draft-a when user selects draft-b whose simulate call fails (Claude B5 regression)
+    const appliedDraftIds: string[] = [];
+    const draftList = (SAMPLE_STATES.topology?.state.drafts ?? []) as Array<
+      Record<string, unknown>
+    >;
+    const draftA = draftList[0];
+    const draftB = { ...draftA, draft_id: "draft-b", title: "Draft B" };
+    render(
+      <PlanView
+        drafts={[draftA, draftB] as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async (draftId) => {
+          if (draftId === "draft-b") throw new Error("simulate draft-b failed");
+          return demoPlan as never;
+        }}
+        onApply={async (draftId) => {
+          appliedDraftIds.push(draftId);
+          return {
+            plan_id: "plan-demo",
+            new_revision: 2,
+            executed_steps: 1,
+            highest_risk: "low",
+            execution_mode: "desired_state_commit_only",
+          };
+        }}
+      />,
+    );
+    const simButtons = screen.getAllByRole("button", { name: "Run fleet plan" });
+    const draftBBtn = simButtons[1];
+    expect(draftBBtn).toBeDefined();
+    if (draftBBtn) fireEvent.click(draftBBtn);
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("simulate draft-b failed"),
+    );
+    // Apply button for draft-a MUST NOT be visible while draft-b is selected without a valid plan!
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    expect(appliedDraftIds).toEqual([]);
+    cleanup();
+
+    // PlanView shows clear alert when minted receipt mismatches active plan AND when draft is stale!
+    render(
+      <PlanView
+        drafts={[draftA] as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => demoPlan as never}
+        onMintApproval={async () => ({
+          approval_token: "apr_stale1234567890",
+          plan_id: "plan-different",
+          topology_hash: "f".repeat(64),
+          issued_by: "operator",
+          expires_at: 9999999999,
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("does not match"));
+    cleanup();
+
+    // Stale draft hides Apply Plan and prompts operator to re-run fleet plan
+    render(
+      <PlanView
+        drafts={[draftA] as never}
+        lastPlan={demoPlan as never}
+        staleDraftIds={["demo-draft"]}
+        onSimulate={async () => demoPlan as never}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("changed after the last plan");
+    cleanup();
+
+    // DashboardView & SchemaView refuse to render javascript: links as <a href>
+    const xssSchema: JsonSchema = {
+      type: "object",
+      properties: { url: { type: "string", "x-ui": { format: "url" } } },
+    };
+    const { container } = render(
+      <div>
+        <SchemaView schema={xssSchema} value={{ url: "javascript:alert(1)" }} />
+      </div>,
+    );
+    expect(container.querySelector("a")).toBeNull();
+    cleanup();
+  });
+
+  test("handles real SecretRef/nullable SchemaForm fields, zero ghost Apply after apply, and committed.revision invalidation", async () => {
+    // 1. Real driver-style SecretRef + nullable string SchemaForm (never [object Object] or "" for nullables)
+    const driverLikeSchema: JsonSchema = {
+      type: "object",
+      $defs: {
+        SecretRef: {
+          title: "SecretRef",
+          type: "object",
+          properties: {
+            provider: {
+              type: "string",
+              enum: ["bitwarden", "onepassword", "keyring", "env"],
+              default: "bitwarden",
+            },
+            ref: { type: "string", minLength: 1 },
+          },
+          required: ["ref"],
+        },
+      },
+      properties: {
+        dhcp_range_start: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
+        api_secret: {
+          anyOf: [{ $ref: "#/$defs/SecretRef" }, { type: "null" }],
+          default: null,
+          "x-ui": { advanced: true },
+        },
+      },
+    };
+    let formVal: Record<string, unknown> = {
+      dhcp_range_start: "192.168.2.100",
+      api_secret: { provider: "bitwarden", ref: "bw://homelab/unifi/api" },
+    };
+    const { rerender } = render(
+      <SchemaForm
+        schema={driverLikeSchema}
+        value={formVal}
+        onChange={(next) => {
+          formVal = next;
+        }}
+      />,
+    );
+    // Clearing nullable string emits null, not ""
+    fireEvent.change(screen.getByLabelText("DHCP range start"), { target: { value: "" } });
+    expect(formVal.dhcp_range_start).toBeNull();
+
+    // Expanding advanced reveals "API secret" (NOT "SecretRef") with real provider + ref inputs
+    fireEvent.click(screen.getByText(/Show advanced/));
+    expect(screen.queryByText("SecretRef")).toBeNull();
+    const refInput = screen.getByLabelText("API secret ref") as HTMLInputElement;
+    expect(refInput.value).toBe("bw://homelab/unifi/api");
+    expect(refInput.value).not.toContain("[object Object]");
+    fireEvent.change(screen.getByLabelText("API secret provider"), {
+      target: { value: "onepassword" },
+    });
+    expect(formVal.api_secret).toEqual({ provider: "onepassword", ref: "bw://homelab/unifi/api" });
+    rerender(
+      <SchemaForm
+        schema={driverLikeSchema}
+        value={formVal}
+        onChange={(next) => {
+          formVal = next;
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("API secret ref"), { target: { value: "" } });
+    expect(formVal.api_secret).toBeNull();
+    cleanup();
+
+    // 2. PlanView NEVER shows ghost Apply Plan when drafts=[] even if planner.last_plan references old draft
+    const demoPlan = SAMPLE_STATES.planner?.state.last_plan;
+    render(
+      <PlanView
+        drafts={[]}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => demoPlan as never}
+        onApply={async () => ({
+          plan_id: "plan-demo",
+          new_revision: 2,
+          executed_steps: 1,
+          highest_risk: "low",
+          execution_mode: "desired_state_commit_only",
+        })}
+      />,
+    );
+    expect(screen.getByText("Staged Drafts (0)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    cleanup();
+
+    // 3. External committed.revision bump via WS invalidates open draft plan & guards malformed JSON
+    let liveSocket: {
+      onopen: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+    } | null = null;
+    class MockWs {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        liveSocket = this;
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = MockWs as unknown as typeof WebSocket;
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({ show_planned_cards: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify(demoPlan), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(liveSocket).not.toBeNull());
+    act(() => {
+      liveSocket?.onopen?.();
+      liveSocket?.onmessage?.({ data: "{broken-json" });
+      liveSocket?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "topology", rev: 1, state: SAMPLE_STATES.topology?.state ?? {} },
+            { service: "planner", rev: 1, state: SAMPLE_STATES.planner?.state ?? {} },
+          ],
+        }),
+      });
+    });
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Plan" })).toBeTruthy());
+
+    // External commit bumps committed.revision 1 -> 2 while demo-draft stays at base_revision 1
+    act(() => {
+      liveSocket?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "replace", path: "/committed/revision", value: 2 }],
+          },
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("changed after the last plan"),
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    unmount();
+  });
+
+  test("validates dev proxy origin guard, draft save merge, SecretRef reset, PlanView reuse, and dotted provenance paths", async () => {
+    // 1. Dev server Origin guard enforces loopback-only HOST and exact loopback origins
+    expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("localhost")).toBe(true);
+    expect(isLoopbackHost("::1")).toBe(true);
+    expect(isLoopbackHost("172.17.0.1")).toBe(false);
+    expect(isLoopbackHost("0.0.0.0")).toBe(false);
+    expect(() => buildAllowedDevOrigins("172.17.0.1", 5180)).toThrow(/loopback/);
+    const allowed = buildAllowedDevOrigins("127.0.0.1", 5180);
+    expect(isAllowedDevOrigin("http://127.0.0.1:5180", allowed)).toBe(true);
+    expect(isAllowedDevOrigin("http://localhost:5180", allowed)).toBe(true);
+    expect(isAllowedDevOrigin("http://[::1]:5180", allowed)).toBe(true);
+    expect(isAllowedDevOrigin(null, allowed)).toBe(true);
+    expect(isAllowedDevOrigin("https://evil.example", allowed)).toBe(false);
+    expect(isAllowedDevOrigin("http://127.0.0.1:8188", allowed)).toBe(false);
+    expect(isAllowedDevOrigin("null", allowed)).toBe(false);
+
+    // 2. SecretRef enum_labels + key={selected.id} reset across two same-kind nodes + dns_record/http_upstream controls
+    const bladeDriver = {
+      node_kind: "truenas_blade",
+      title: "TrueNAS Blade",
+      description: "Immutable storage blade",
+      category: "storage",
+      supports_observe: true,
+      supports_apply: false,
+      transport: "API",
+      sockets: [],
+      config_schema: {
+        type: "object",
+        $defs: {
+          SecretRef: {
+            title: "SecretRef",
+            type: "object",
+            properties: {
+              provider: {
+                type: "string",
+                enum: ["bitwarden", "env"],
+                default: "bitwarden",
+                "x-ui": { enum_labels: { bitwarden: "Bitwarden Vault", env: "Environment Var" } },
+              },
+              ref: { type: "string", minLength: 1 },
+            },
+            required: ["ref"],
+          },
+        },
+        properties: {
+          hostname: { type: "string" },
+          api_secret: { anyOf: [{ $ref: "#/$defs/SecretRef" }, { type: "null" }], default: null },
+        },
+      },
+    };
+    const twoBlades = [
+      {
+        ...SAMPLE_NODES[0],
+        id: "blade-1",
+        label: "Blade 1",
+        config: { kind: "truenas_blade", hostname: "truenas-r1-c1", api_secret: null },
+        canvas_pos: { x: 40, y: 40 },
+      },
+      {
+        ...SAMPLE_NODES[0],
+        id: "blade-2",
+        label: "Blade 2",
+        config: { kind: "truenas_blade", hostname: "truenas-r1-c2", api_secret: null },
+        canvas_pos: { x: 340, y: 40 },
+      },
+    ];
+    const bladeDraft = {
+      draft_id: "blade-draft",
+      title: "Blade Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 10,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: twoBlades, edges: [] },
+    };
+    const addedEdges: unknown[] = [];
+    const { rerender } = render(
+      <NodeCanvasView
+        nodes={twoBlades as never}
+        edges={[]}
+        drafts={[bladeDraft] as never}
+        drivers={[bladeDriver] as never}
+        onSaveNodeToDraft={async () => {}}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          addedEdges.push(edge);
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "blade-draft" },
+    });
+    // Provider dropdown honors enum_labels ("Bitwarden Vault", "Environment Var")
+    const providerSelect = screen.getByLabelText("API secret provider") as HTMLSelectElement;
+    expect(providerSelect.options[0]?.text).toBe("Bitwarden Vault");
+    fireEvent.change(providerSelect, { target: { value: "env" } });
+    expect(providerSelect.value).toBe("env");
+    // Switching to another truenas_blade node resets SecretRef provider state via key
+    fireEvent.click(screen.getByText("Blade 2"));
+    expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe(
+      "bitwarden",
+    );
+    // Switching between two drafts with the SAME node selected also resets SecretRef provider state
+    const secondBladeDraft = { ...bladeDraft, draft_id: "blade-draft-2", title: "Blade Draft 2" };
+    rerender(
+      <NodeCanvasView
+        nodes={twoBlades as never}
+        edges={[]}
+        drafts={[bladeDraft, secondBladeDraft] as never}
+        drivers={[bladeDriver] as never}
+        onSaveNodeToDraft={async () => {}}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          addedEdges.push(edge);
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("API secret provider"), { target: { value: "env" } });
+    expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe("env");
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "blade-draft-2" },
+    });
+    expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe(
+      "bitwarden",
+    );
+    // Exercise dns_record record_type/target_ip and http_upstream checkboxes
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "dns_record" } });
+    fireEvent.change(screen.getByLabelText("DNS record type"), { target: { value: "AAAA" } });
+    fireEvent.change(screen.getByLabelText("DNS target IP"), { target: { value: "fd00::10" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "dns-v6" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge dns-v6"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "http_upstream" } });
+    fireEvent.click(screen.getByLabelText("Auth"));
+    fireEvent.click(screen.getByLabelText("WebSocket"));
+    fireEvent.click(screen.getByLabelText("TLS"));
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "http-flags" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge http-flags"),
+    );
+    expect(addedEdges.length).toBe(2);
+    // When selected draft disappears (e.g. applied/deleted), graph selector resets to committed
+    rerender(
+      <NodeCanvasView
+        nodes={twoBlades as never}
+        edges={[]}
+        drafts={[]}
+        drivers={[bladeDriver] as never}
+      />,
+    );
+    expect((screen.getByLabelText("Active graph source") as HTMLSelectElement).value).toBe(
+      "committed",
+    );
+    cleanup();
+
+    // 3. App immediately merges returned Draft on save so NodeCanvas inputs never snap back before WS flush
+    let currentNodes = structuredClone(SAMPLE_NODES);
+    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/actions/upsert-node") && init?.body) {
+        const payload = JSON.parse(String(init.body)) as {
+          draft_id: string;
+          node: (typeof SAMPLE_NODES)[number];
+        };
+        currentNodes = currentNodes.map((n) => (n.id === payload.node.id ? payload.node : n));
+        return new Response(
+          JSON.stringify({
+            draft_id: payload.draft_id,
+            title: "Demo Draft",
+            base_revision: 1,
+            source: "ui",
+            created_at: 1,
+            graph: {
+              schema_version: 1,
+              revision: 1,
+              racks: [],
+              nodes: currentNodes,
+              edges: SAMPLE_EDGES,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+    render(
+      <App
+        initialStates={SAMPLE_STATES}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{ dashboard: { show_planned_cards: true } }}
+        disableLiveFetch
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "demo-draft" },
+    });
+    const ipInput = screen.getByLabelText("Management IP") as HTMLInputElement;
+    fireEvent.change(ipInput, { target: { value: "192.168.2.25" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Updated brain-1"),
+    );
+    expect((screen.getByLabelText("Management IP") as HTMLInputElement).value).toBe("192.168.2.25");
+    cleanup();
+
+    // 4. PlanView refuses stale lastPlan when draft topology_hash mismatches (e.g. external edit + reload)
+    const oldPlan = SAMPLE_STATES.planner?.state.last_plan;
+    const baseDraft = (
+      (SAMPLE_STATES.topology?.state.drafts ?? []) as Array<Record<string, unknown>>
+    )[0];
+    const reusedDraft = {
+      ...baseDraft,
+      base_revision: 2,
+      created_at: 500,
+    };
+    render(
+      <PlanView
+        drafts={[reusedDraft] as never}
+        committedRevision={2}
+        lastPlan={oldPlan as never}
+        onSimulate={async () => oldPlan as never}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    cleanup();
+
+    const editedSameRevDraft = {
+      ...baseDraft,
+      topology_hash: "f".repeat(64),
+    };
+    render(
+      <PlanView
+        drafts={[editedSameRevDraft] as never}
+        committedRevision={1}
+        lastPlan={oldPlan as never}
+        onSimulate={async () => oldPlan as never}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    cleanup();
+
+    // PlanView renders clear empty-diff message when phases=[] and SchemaForm renders (s) for widget="duration"
+    const emptyDiffPlan = { ...(oldPlan as Record<string, unknown>), phases: [] };
+    render(
+      <div>
+        <PlanView
+          drafts={[baseDraft] as never}
+          committedRevision={1}
+          lastPlan={emptyDiffPlan as never}
+          onSimulate={async () => emptyDiffPlan as never}
+        />
+        <SchemaForm
+          schema={{
+            type: "object",
+            properties: {
+              approval_ttl_s: {
+                type: "integer",
+                "x-ui": { widget: "duration" },
+              },
+            },
+          }}
+          value={{ approval_ttl_s: 900 }}
+          onChange={() => {}}
+        />
+      </div>,
+    );
+    expect(screen.getByText(/No changes relative to committed revision/)).toBeTruthy();
+    expect(screen.getByText("(s)")).toBeTruthy();
+    cleanup();
+
+    // 5. Optimistic draft save + subsequent live WS RFC 6902 patch NEVER duplicates drafts or corrupts nodes
+    let wsLive: {
+      onopen: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+    } | null = null;
+    class LivePatchWs {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        wsLive = this;
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = LivePatchWs as unknown as typeof WebSocket;
+    const createdDraftObj = {
+      draft_id: "ws-fresh-draft",
+      title: "WS Fresh",
+      base_revision: 1,
+      source: "ui",
+      created_at: 200,
+      topology_hash: "1".repeat(64),
+      graph: {
+        schema_version: 1,
+        revision: 1,
+        racks: [],
+        nodes: SAMPLE_NODES,
+        edges: SAMPLE_EDGES,
+      },
+    };
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({ show_planned_cards: true }), { status: 200 });
+      }
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify(createdDraftObj), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const { unmount: unmountWs } = render(<App />);
+    await waitFor(() => expect(wsLive).not.toBeNull());
+    act(() => {
+      wsLive?.onopen?.();
+      wsLive?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: ((SAMPLE_STATES.topology?.state ?? {}) as Record<string, unknown>)
+                  .committed,
+                drafts: [],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+          ],
+        }),
+      });
+    });
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.change(screen.getByPlaceholderText("add-caddy-route"), {
+      target: { value: "ws-fresh-draft" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Describe the change..."), {
+      target: { value: "WS Fresh" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
+    await waitFor(() => expect(screen.getByText("Staged Drafts (1)")).toBeTruthy());
+    // Now deliver the delayed server RFC 6902 rev 2 patch adding the same draft — MUST stay 1, never 2!
+    act(() => {
+      wsLive?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "add", path: "/drafts/0", value: createdDraftObj }],
+          },
+        }),
+      });
+    });
+    expect(screen.getByText("Staged Drafts (1)")).toBeTruthy();
+    expect(screen.getAllByText(/ws-fresh-draft/).length).toBe(1);
+    unmountWs();
+    cleanup();
+
+    // 6. ProfilesView resolves keyed provenance paths with dots (e.g. hardware.nics[eth0.10].speed_mbps)
+    render(
+      <ProfilesView
+        profiles={SAMPLE_STATES.profiles?.state.profiles as never}
+        mixins={SAMPLE_STATES.profiles?.state.mixins as never}
+        nodes={SAMPLE_NODES as never}
+        onResolveProfile={async () => ({
+          profile_id: "ubuntu-server-base",
+          node_kind: "linux_host",
+          chain: ["ubuntu-server-base"],
+          applied_mixins: [],
+          values: { hardware: { nics: [{ id: "eth0.10", speed_mbps: 2500 }] } },
+          provenance: [
+            {
+              path: "hardware.nics[eth0.10].speed_mbps",
+              layer_kind: "mixin",
+              source_id: "mixin-10gbe-nic",
+            },
+          ],
+        })}
+        onPreviewUsb={async () => ({
+          node_id: "brain-1",
+          target_os: "ubuntu",
+          profile_id: "ubuntu-server-base",
+          enrollment_token_id: "preview",
+          files: {},
+          sha256sums: {},
+        })}
+      />,
+    );
+    const [inspectBtn] = screen.getAllByRole("button", { name: "Inspect provenance" });
+    expect(inspectBtn).toBeDefined();
+    if (inspectBtn) fireEvent.click(inspectBtn);
+    await waitFor(() => expect(screen.getByText("2500")).toBeTruthy());
+  });
+
+  test("App deduplicates mount metadata fetches, ProfilesView picks nodes per profile with distinct tones, and decommissioned badges use neutral tone", async () => {
+    // 1. Metadata fetch deduplication when WS onopen races initial mount fetch
+    let servicesFetchCount = 0;
+    let resolveServices: ((resp: Response) => void) | null = null;
+    let wsDedup: {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      send: (data: string) => void;
+      close: () => void;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsDedup {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = () => {};
+      close = () => {};
+      constructor(_url: string) {
+        wsDedup = this;
+      }
+    } as unknown as typeof WebSocket;
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        servicesFetchCount += 1;
+        return await new Promise<Response>((resolve) => {
+          resolveServices = resolve;
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsDedup).not.toBeNull());
+    act(() => {
+      wsDedup?.onopen?.();
+    });
+    expect(servicesFetchCount).toBe(1);
+    await act(async () => {
+      resolveServices?.(new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 }));
+      await Bun.sleep(10);
+    });
+    cleanup();
+
+    // 2. ProfilesView selects among multiple nodes sharing one profile and renders distinct provenance tones
+    const resolvedCalls: Array<{ profileId: string; nodeId: string | null }> = [];
+    const twoBlades: FleetNode[] = [
+      {
+        id: "truenas-r1-c1",
+        label: "Blade R1-C1",
+        lifecycle: "live",
+        control_plane_role: "workload",
+        profile_id: "blade-truenas-scale",
+        mixins: ["mixin-quiet-fans"],
+        overrides: {},
+        params: { row: 1, col: 1 },
+        rack_placement: null,
+        canvas_pos: { x: 0, y: 0 },
+        tags: [],
+        config: {
+          kind: "truenas_blade",
+          hostname: "truenas-r1-c1",
+          custom_hostname: false,
+          management_ip: "192.168.2.4",
+          api_url: "https://192.168.2.4",
+          bmc_node_id: null,
+          zfs_pools: ["tank"],
+          api_secret: null,
+        },
+      },
+      {
+        id: "truenas-r1-c2",
+        label: "Blade R1-C2",
+        lifecycle: "planned",
+        control_plane_role: "workload",
+        profile_id: "blade-truenas-scale",
+        mixins: ["mixin-quiet-fans"],
+        overrides: {},
+        params: { row: 1, col: 2 },
+        rack_placement: null,
+        canvas_pos: { x: 0, y: 0 },
+        tags: [],
+        config: {
+          kind: "truenas_blade",
+          hostname: "truenas-r1-c2",
+          custom_hostname: false,
+          management_ip: "192.168.2.6",
+          api_url: "https://192.168.2.6",
+          bmc_node_id: null,
+          zfs_pools: ["tank"],
+          api_secret: null,
+        },
+      },
+    ];
+    render(
+      <ProfilesView
+        profiles={[
+          {
+            id: "blade-truenas-scale",
+            title: "TrueNAS SCALE Blade",
+            node_kind: "truenas_blade",
+            extends: null,
+            description: "Blade profile",
+            values: { zfs_pools: ["tank"] },
+          },
+        ]}
+        mixins={[]}
+        nodes={twoBlades}
+        onResolveProfile={async (profileId, node) => {
+          resolvedCalls.push({ profileId, nodeId: node?.id ?? null });
+          return {
+            profile_id: profileId,
+            node_kind: "truenas_blade",
+            chain: [profileId],
+            applied_mixins: ["mixin-quiet-fans"],
+            values: {
+              custom_hostname: false,
+              hostname: node?.id ?? "truenas-r1-c1",
+              zfs_pools: ["tank"],
+              hardware: { fan_policy: "quiet" },
+            },
+            provenance: [
+              { path: "custom_hostname", layer_kind: "default", source_id: "schema" },
+              { path: "hostname", layer_kind: "profile", source_id: "blade-truenas-scale" },
+              { path: "hardware.fan_policy", layer_kind: "mixin", source_id: "mixin-quiet-fans" },
+              { path: "zfs_pools", layer_kind: "override", source_id: node?.id ?? "truenas-r1-c1" },
+            ],
+          };
+        }}
+      />,
+    );
+    const nodeSelect = screen.getByLabelText("Node for blade-truenas-scale provenance");
+    fireEvent.change(nodeSelect, { target: { value: "truenas-r1-c2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect provenance" }));
+    await waitFor(() => expect(resolvedCalls[0]?.nodeId).toBe("truenas-r1-c2"));
+    expect(screen.getByText(/\(truenas-r1-c2\)/)).toBeTruthy();
+    expect(screen.getByText("default:schema").parentElement?.className).toContain(
+      "--fleet-neutral",
+    );
+    expect(screen.getByText("profile:blade-truenas-scale").parentElement?.className).toContain(
+      "--fleet-info",
+    );
+    expect(screen.getByText("mixin:mixin-quiet-fans").parentElement?.className).toContain(
+      "--fleet-good",
+    );
+    expect(screen.getByText("override:truenas-r1-c2").parentElement?.className).toContain(
+      "--fleet-warn",
+    );
+    cleanup();
+
+    // 3. Decommissioned U-unit and canvas inspector badges use neutral tone
+    render(
+      <RackMapView
+        snapshot={{
+          racks: [
+            {
+              rack: {
+                id: "rack-main",
+                name: "Home Rack 1",
+                total_u: 12,
+                chassis_id: null,
+                blade_rows: 0,
+                blade_cols: 0,
+              },
+              u_units: [
+                {
+                  node_id: "old-host",
+                  label: "Old Host",
+                  kind: "linux_host",
+                  u_start: 2,
+                  u_height: 1,
+                  lifecycle: "decommissioned",
+                  management_ip: "192.168.2.99",
+                },
+              ],
+              blade_cells: [],
+              switch_ports: [],
+            },
+          ],
+          off_rack_nodes: [],
+        }}
+      />,
+    );
+    expect(
+      screen
+        .getAllByText("decommissioned")
+        .some((el) => el.parentElement?.className.includes("--fleet-neutral")),
+    ).toBe(true);
+    cleanup();
+
+    const firstBlade = twoBlades[0];
+    expect(firstBlade).toBeDefined();
+    if (!firstBlade) return;
+    render(
+      <NodeCanvasView
+        nodes={[{ ...firstBlade, id: "retired-blade", lifecycle: "decommissioned" }]}
+        edges={[]}
+        drafts={[]}
+        drivers={[]}
+      />,
+    );
+    expect(
+      screen
+        .getAllByText("decommissioned")
+        .some((el) => el.parentElement?.className.includes("--fleet-neutral")),
+    ).toBe(true);
+  });
+
+  test("AuditView renders live audit rows, NodeCanvasView zooms with descriptive edge labels and advanced edge options, RackMapView disambiguates ports with h2 off-rack heading, and SchemaForm warns on invalid numeric array items", async () => {
+    // 1. AuditView empty and populated states
+    render(<AuditView entries={[]} />);
+    expect(screen.getByText(/No audit events recorded yet/i)).toBeTruthy();
+    cleanup();
+
+    render(
+      <AuditView
+        entries={[
+          {
+            id: 1,
+            ts: 1732300000,
+            actor: "operator",
+            channel: "ui",
+            tier: "full_operator",
+            action: "planner.apply",
+            summary: "Applied rev 2",
+            outcome: "ok",
+          },
+          {
+            id: 2,
+            ts: 1732300010,
+            actor: "agent-1",
+            channel: "mcp",
+            tier: "plan_only",
+            action: "planner.apply",
+            summary: "Denied apply",
+            outcome: "denied:403",
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText("Applied rev 2")).toBeTruthy();
+    expect(screen.getByText("ok").parentElement?.className).toContain("--fleet-good");
+    expect(screen.getByText("denied:403").parentElement?.className).toContain("--fleet-bad");
+    cleanup();
+
+    // 2. RackMapView uses h2 for Off-Rack Nodes and disambiguates truenas-r1-c1 vs truenas-r1-c1-ipmi
+    render(
+      <RackMapView
+        snapshot={{
+          racks: [
+            {
+              rack: {
+                id: "rack-main",
+                name: "Home Rack 1",
+                total_u: 12,
+                chassis_id: null,
+                blade_rows: 0,
+                blade_cols: 0,
+              },
+              u_units: [],
+              blade_cells: [],
+              switch_ports: [
+                {
+                  switch_id: "unifi-sw-1",
+                  port: 4,
+                  vlan_id: 1,
+                  trunk_vlans: [],
+                  poe: false,
+                  speed_mbps: 1000,
+                  target_node_id: "truenas-r1-c1",
+                  target_label: "Blade R1-C1",
+                },
+                {
+                  switch_id: "unifi-sw-1",
+                  port: 5,
+                  vlan_id: 1,
+                  trunk_vlans: [],
+                  poe: false,
+                  speed_mbps: 1000,
+                  target_node_id: "truenas-r1-c1-ipmi",
+                  target_label: "Blade R1-C1 IPMI",
+                },
+              ],
+            },
+          ],
+          off_rack_nodes: ["workstation-1"],
+        }}
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 2, name: "Off-Rack Nodes" })).toBeTruthy();
+    expect(screen.getByText("r1c1")).toBeTruthy();
+    expect(screen.getByText("r1c1-bmc")).toBeTruthy();
+    cleanup();
+
+    // 3. SchemaForm numeric ArrayFieldControl preserves inline warning inside a real controlled parent
+    render(<ControlledVlanForm />);
+    const vlanInput = screen.getByLabelText("VLANs") as HTMLInputElement;
+    fireEvent.change(vlanInput, { target: { value: "1, abc, 20" } });
+    fireEvent.blur(vlanInput);
+    expect(screen.getByTestId("controlled-vlans").textContent).toBe("[1,20]");
+    expect(vlanInput.value).toBe("1, 20");
+    expect(screen.getByRole("status").textContent).toContain("abc");
+    // Blurring again when draft === serialized preserves the warning without layout shift
+    fireEvent.blur(vlanInput);
+    expect(screen.getByRole("status").textContent).toContain("abc");
+    // All-invalid replacement also preserves inline warning
+    fireEvent.change(vlanInput, { target: { value: "notanumber" } });
+    fireEvent.blur(vlanInput);
+    expect(screen.getByTestId("controlled-vlans").textContent).toBe("[]");
+    expect(screen.getByRole("status").textContent).toContain("notanumber");
+    // Empty -> valid + bad also preserves inline warning
+    fireEvent.change(vlanInput, { target: { value: "10, bad" } });
+    fireEvent.keyDown(vlanInput, { key: "Enter" });
+    expect(screen.getByTestId("controlled-vlans").textContent).toBe("[10]");
+    expect(screen.getByRole("status").textContent).toContain("bad");
+    cleanup();
+
+    // 4. NodeCanvasView zoom presets, descriptive edge labels, and advanced edge options
+    let savedEdge: unknown = null;
+    const swNode: FleetNode = {
+      id: "unifi-sw-1",
+      label: "UniFi Switch",
+      lifecycle: "live",
+      control_plane_role: "critical_path",
+      profile_id: null,
+      mixins: [],
+      overrides: {},
+      params: {},
+      rack_placement: null,
+      canvas_pos: { x: 40, y: 40 },
+      tags: [],
+      config: {
+        kind: "unifi_switch",
+        management_ip: "192.168.2.20",
+        controller_url: "https://192.168.2.2:8443",
+        site: "default",
+        port_count: 24,
+        vlans: [1, 10, 20],
+        api_secret: null,
+      },
+    };
+    const hostNode: FleetNode = {
+      id: "brain-1",
+      label: "Brain (.2)",
+      lifecycle: "live",
+      control_plane_role: "hub",
+      profile_id: null,
+      mixins: [],
+      overrides: {},
+      params: {},
+      rack_placement: null,
+      canvas_pos: { x: 440, y: 40 },
+      tags: [],
+      config: {
+        kind: "linux_host",
+        hostname: "brain-1",
+        host_node_id: null,
+        os_family: "ubuntu",
+        management_ip: "192.168.2.2",
+        ssh_user: "operator",
+        ssh_port: 22,
+        arcus_profile: "server-brain",
+        keep_lightweight: true,
+      },
+    };
+    render(
+      <NodeCanvasView
+        nodes={[swNode, hostNode]}
+        edges={[
+          {
+            id: "eth-p2",
+            source_node: "unifi-sw-1",
+            source_socket: "ports",
+            target_node: "brain-1",
+            target_socket: "nic",
+            data: {
+              kind: "ethernet",
+              switch_port: 2,
+              vlan_id: 10,
+              trunk_vlans: [],
+              poe: false,
+              speed_mbps: 1000,
+            },
+          },
+        ]}
+        drafts={[
+          {
+            draft_id: "adv-edge-draft",
+            title: "Edge options",
+            base_revision: 1,
+            source: "ui",
+            created_at: 1,
+            topology_hash: "a".repeat(64),
+            graph: {
+              schema_version: 1,
+              revision: 1,
+              racks: [],
+              nodes: [swNode, hostNode],
+              edges: [],
+            },
+          },
+        ]}
+        drivers={[]}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          savedEdge = edge;
+        }}
+      />,
+    );
+    expect(screen.getByText("P2 · V10")).toBeTruthy();
+    const fitBtn = screen.getByRole("button", { name: "Fit" });
+    fireEvent.click(fitBtn);
+    expect(fitBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "adv-edge-draft" },
+    });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-trunk" } });
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
+    fireEvent.change(screen.getByLabelText("Ethernet trunk VLANs"), {
+      target: { value: "10, 20" },
+    });
+    fireEvent.change(screen.getByLabelText("Ethernet speed Mbps"), { target: { value: "10000" } });
+    fireEvent.click(screen.getByLabelText("PoE"));
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() => expect(savedEdge).not.toBeNull());
+    expect(savedEdge).toMatchObject({
+      id: "eth-trunk",
+      data: { kind: "ethernet", trunk_vlans: [10, 20], poe: true, speed_mbps: 10000 },
+    });
+  });
+});

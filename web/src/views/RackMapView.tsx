@@ -3,6 +3,13 @@ import type { FleetRackSnapshot } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
 function compactPortTarget(nodeId: string): string {
+  if (nodeId === "gateway-1") return "gw-1";
+  if (nodeId === "pihole-host") return "pihole";
+  if (nodeId === "workstation-1") return "pc";
+  const bladeBmc = /^truenas-(r\d+)-(c\d+)-ipmi$/.exec(nodeId);
+  if (bladeBmc) return `${bladeBmc[1]}${bladeBmc[2]}-bmc`;
+  const blade = /^truenas-(r\d+)-(c\d+)$/.exec(nodeId);
+  if (blade) return `${blade[1]}${blade[2]}`;
   return nodeId.replace(/^truenas-/, "");
 }
 
@@ -132,7 +139,7 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
               </h3>
               <ul
                 aria-label="UniFi switch faceplate ports"
-                className="grid grid-cols-6 gap-1.5 sm:grid-cols-12"
+                className="grid grid-cols-4 gap-1.5 sm:grid-cols-6 xl:grid-cols-12"
               >
                 {entry.switch_ports.map((port) => {
                   const label = port.target_label

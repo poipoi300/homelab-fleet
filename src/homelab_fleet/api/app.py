@@ -32,8 +32,68 @@ from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, Service
-from homelab_fleet.domain.secrets import scrub_secrets_in_text
+from homelab_fleet.domain.secrets import scrub_loc_segment, scrub_secrets_in_text
 from homelab_fleet.services.profiles import EnrollmentRedeemResult, ProfilesService, RedeemEnrollmentInput
+
+_MAX_ENROLL_BODY_BYTES = 16 * 1024
+_MAX_API_BODY_BYTES = 2 * 1024 * 1024
+
+
+class _BodyTooLargeError(Exception):
+    """Raised when an HTTP request stream exceeds the route's byte budget."""
+
+
+class _BodySizeLimitMiddleware:
+    """Pure ASGI body size cap enforced before JSON decoding or Pydantic validation."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", ""))
+        limit = _MAX_ENROLL_BODY_BYTES if path == "/api/enroll" else _MAX_API_BODY_BYTES
+        for raw_key, raw_val in scope.get("headers", ()):
+            if raw_key.lower() == b"content-length":
+                try:
+                    declared = int(raw_val.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    declared = -1
+                if declared < 0 or declared > limit:
+                    resp = JSONResponse(status_code=413, content={"detail": "request body too large"})
+                    await resp(scope, receive, send)
+                    return
+        total = 0
+        too_large = False
+        response_started = False
+
+        async def _limited_receive() -> Any:
+            nonlocal total, too_large
+            message = await receive()
+            if message.get("type") == "http.request":
+                total += len(message.get("body", b""))
+                if total > limit:
+                    too_large = True
+                    raise _BodyTooLargeError
+            return message
+
+        async def _guarded_send(message: Any) -> None:
+            nonlocal response_started
+            if too_large:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _limited_receive, _guarded_send)
+        except _BodyTooLargeError:
+            too_large = True
+        if too_large and not response_started:
+            resp = JSONResponse(status_code=413, content={"detail": "request body too large"})
+            await resp(scope, receive, send)
 
 
 class Health(BaseModel):
@@ -394,15 +454,32 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
     )
-    restrict_access(app, allowed_hosts, trusted_proxies=proxy_set)
+    # Starlette executes middlewares LIFO (last registered is outermost):
+    # TrustedHost -> OriginGuard -> authenticate_service_routes -> _BodySizeLimitMiddleware -> router.
+    app.add_middleware(_BodySizeLimitMiddleware)
 
     @app.middleware("http")
     async def authenticate_service_routes(
         request: Request,
         call_next: Callable[[Request], Awaitable[Any]],
     ) -> Any:
-        # Enforce HTTP identity before FastAPI parses JSON request bodies so untrusted peers receive 401/403, not 422.
+        # Enforce HTTP identity and enrollment rate limits before FastAPI parses JSON request bodies.
         path = request.url.path
+        if path == "/api/enroll" and request.method.upper() == "POST":
+            raw_peer = request.client.host if request.client else None
+            peer = resolve_enroll_client_key(request.headers, raw_peer, proxy_set)
+            allowed, audit_denial = enroll_limiter.check(peer)
+            if not allowed:
+                if audit_denial:
+                    await runtime.record_audit(
+                        actor=f"peer:{peer}",
+                        channel="enroll",
+                        tier="enroll",
+                        action="profiles.enroll",
+                        summary=f"Rate-limited enrollment attempt from {peer}",
+                        outcome="denied:429",
+                    )
+                return JSONResponse(status_code=429, content={"detail": "too many enrollment attempts; retry later"})
         if path == "/api/services" or path.startswith("/api/services/"):
             client_host = request.client.host if request.client else None
             try:
@@ -413,6 +490,8 @@ def create_app(
                 return JSONResponse(status_code=error.status, content={"detail": scrub_secrets_in_text(error.message)})
         return await call_next(request)
 
+    restrict_access(app, allowed_hosts, trusted_proxies=proxy_set)
+
     @app.exception_handler(ActionError)
     async def action_error(_request: Request, error: ActionError) -> JSONResponse:
         return JSONResponse(status_code=error.status, content={"detail": scrub_secrets_in_text(error.message)})
@@ -421,7 +500,7 @@ def create_app(
     async def validation_error(_request: Request, error: RequestValidationError) -> JSONResponse:
         sanitized: list[dict[str, Any]] = []
         for item in error.errors():
-            clean_loc = [scrub_secrets_in_text(part) if isinstance(part, str) else part for part in item.get("loc", ())]
+            clean_loc = [scrub_loc_segment(part) for part in item.get("loc", ())]
             sanitized.append(
                 {
                     "type": item.get("type", "value_error"),
@@ -442,18 +521,6 @@ def create_app(
         """Token-authenticated bootstrap endpoint for booting nodes redeeming USB enrollment tickets."""
         raw_peer = http_request.client.host if http_request.client else None
         peer = resolve_enroll_client_key(http_request.headers, raw_peer, proxy_set)
-        allowed, audit_denial = enroll_limiter.check(peer)
-        if not allowed:
-            if audit_denial:
-                await runtime.record_audit(
-                    actor=f"node:{request.node_id}",
-                    channel="enroll",
-                    tier="enroll",
-                    action="profiles.enroll",
-                    summary=f"Rate-limited enrollment attempt from {peer}",
-                    outcome="denied:429",
-                )
-            raise ActionError("too many enrollment attempts; retry later", status=429)
         profiles_service = runtime.services.get("profiles")
         if not isinstance(profiles_service, ProfilesService):
             raise ActionError("profiles service unavailable", status=503)

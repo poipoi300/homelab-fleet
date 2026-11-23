@@ -159,7 +159,11 @@ function ArrayFieldControl({
           setDraft(event.target.value);
           if (invalidNote) setInvalidNote(null);
         }}
-        onBlur={(event) => commit(event.target.value)}
+        onBlur={(event) => {
+          if (event.target.value !== serialized) {
+            commit(event.target.value);
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
             event.preventDefault();
@@ -168,11 +172,13 @@ function ArrayFieldControl({
         }}
         className={INPUT_CLASS}
       />
-      {invalidNote ? (
-        <span role="status" className="text-xs text-[var(--fleet-warn-text)]">
-          {invalidNote}
-        </span>
-      ) : null}
+      <div className="min-h-4">
+        {invalidNote ? (
+          <span role="status" className="block text-xs leading-4 text-[var(--fleet-warn-text)]">
+            {invalidNote}
+          </span>
+        ) : null}
+      </div>
     </div>
   );
 }

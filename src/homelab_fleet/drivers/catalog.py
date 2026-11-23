@@ -356,6 +356,14 @@ def discover_forge_projects(
                         f"{type(error).__name__}"
                     )
                 continue
+            raw_schema = data.get("schema")
+            if raw_schema is not None and (isinstance(raw_schema, bool) or raw_schema != 1):
+                if warnings is not None:
+                    warnings.append(
+                        f"skipped manifest with unsupported schema version {raw_schema!r}: "
+                        f"{_sanitize_source_path(manifest_path)}"
+                    )
+                continue
             project = data.get("project")
             if not isinstance(project, dict) or not isinstance(project.get("id"), str):
                 if warnings is not None:
@@ -368,6 +376,10 @@ def discover_forge_projects(
             project_name = str(project.get("name") or safe_proj_part)
             services = data.get("services")
             if services is None:
+                if warnings is not None:
+                    warnings.append(
+                        f"skipped manifest missing services section: {_sanitize_source_path(manifest_path)}"
+                    )
                 continue
             if not isinstance(services, list):
                 if warnings is not None:

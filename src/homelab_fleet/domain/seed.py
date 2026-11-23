@@ -232,7 +232,7 @@ def default_topology() -> TopologyGraph:
             label="Bitwarden / Vaultwarden",
             config=AppServiceConfig(
                 host_node_id="brain-1",
-                category="Core",
+                category="Network & Core",
                 runtime="docker",
                 port=8222,
                 launch_url="https://vault.home.arpa",

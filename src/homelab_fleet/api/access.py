@@ -242,12 +242,10 @@ def resolve_http_identity(
         remote_user = _extract_remote_user(headers)
         if not remote_user:
             raise ActionError("trusted proxy request missing Remote-User header", status=401)
-        groups = {
-            part.strip().lower()
-            for raw_header in headers.getlist("remote-groups")
-            for part in raw_header.split(",")
-            if part.strip()
-        }
+        raw_groups = headers.getlist("remote-groups")
+        if len(raw_groups) > 1:
+            raise ActionError("multiple Remote-Groups headers are not allowed", status=401)
+        groups = {part.strip().lower() for raw_header in raw_groups for part in raw_header.split(",") if part.strip()}
         if "fleet-operator" in groups or "admins" in groups:
             return remote_user, "full_operator"
         if "fleet-apply-safe" in groups:
