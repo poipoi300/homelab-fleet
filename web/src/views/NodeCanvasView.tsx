@@ -29,6 +29,71 @@ const EDGE_LAYER: Record<EdgeKind, Exclude<LayerFilter, "all">> = {
   depends_on: "apps",
 };
 
+const TRUENAS_OVERRIDE_SYNC_FIELDS = new Set([
+  "hostname",
+  "custom_hostname",
+  "management_ip",
+  "api_url",
+  "bmc_node_id",
+  "zfs_pools",
+]);
+
+export function syncProfileBackedNode(
+  selected: FleetNode,
+  nextConfig: FleetNode["config"],
+): FleetNode {
+  if (!selected.profile_id) {
+    return { ...selected, config: nextConfig };
+  }
+  const oldCfg = selected.config as unknown as Record<string, unknown>;
+  const syncedCfg: Record<string, unknown> = {
+    ...(nextConfig as unknown as Record<string, unknown>),
+  };
+  const nextParams: Record<string, string | number | boolean> = { ...(selected.params ?? {}) };
+  const nextOverrides: Record<string, unknown> = {
+    ...((selected.overrides as Record<string, unknown> | undefined) ?? {}),
+  };
+  const isTrueNas = syncedCfg.kind === "truenas_blade";
+  const skipOverrideFields = new Set<string>();
+
+  if (
+    typeof nextParams.mgmt_ip === "string" &&
+    typeof syncedCfg.management_ip === "string" &&
+    syncedCfg.management_ip !== oldCfg.management_ip
+  ) {
+    const oldIp = typeof oldCfg.management_ip === "string" ? oldCfg.management_ip : "";
+    nextParams.mgmt_ip = syncedCfg.management_ip;
+    delete nextOverrides.management_ip;
+    skipOverrideFields.add("management_ip");
+    if (
+      typeof syncedCfg.api_url === "string" &&
+      syncedCfg.api_url === oldCfg.api_url &&
+      oldIp &&
+      oldCfg.api_url === `https://${oldIp}`
+    ) {
+      syncedCfg.api_url = `https://${syncedCfg.management_ip}`;
+      delete nextOverrides.api_url;
+      skipOverrideFields.add("api_url");
+    }
+  }
+
+  for (const [field, value] of Object.entries(syncedCfg)) {
+    if (field === "kind" || skipOverrideFields.has(field)) continue;
+    if (isTrueNas && !TRUENAS_OVERRIDE_SYNC_FIELDS.has(field)) continue;
+    if (!isTrueNas && (field.endsWith("_ref") || field.endsWith("_secret"))) continue;
+    if (JSON.stringify(value) !== JSON.stringify(oldCfg[field])) {
+      nextOverrides[field] = value;
+    }
+  }
+
+  return {
+    ...selected,
+    params: nextParams,
+    overrides: nextOverrides as FleetNode["overrides"],
+    config: syncedCfg as unknown as FleetNode["config"],
+  };
+}
+
 function findSocket(
   driverMap: Map<string, DriverDescriptor>,
   node: FleetNode | undefined,
@@ -93,7 +158,7 @@ export function NodeCanvasView({
   const [edgeBmcChannel, setEdgeBmcChannel] = useState("lanplus");
   const [edgeKeepaliveS, setEdgeKeepaliveS] = useState("25");
   const [edgeHardDep, setEdgeHardDep] = useState(true);
-  const [zoomMode, setZoomMode] = useState<"fit" | "75" | "100">("fit");
+  const [zoomMode, setZoomMode] = useState<"fit" | "75" | "100">("75");
   const [viewportWidth, setViewportWidth] = useState<number>(800);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
 
@@ -300,7 +365,7 @@ export function NodeCanvasView({
       ? 1
       : zoomMode === "75"
         ? 0.75
-        : Math.min(1, Math.max(0.15, (viewportWidth - 40) / canvasBounds.width));
+        : Math.min(1, Math.max(0.5, (viewportWidth - 40) / canvasBounds.width));
 
   const edgeGeometries = useMemo(() => {
     const socketOffsetFor = (
@@ -400,7 +465,7 @@ export function NodeCanvasView({
     });
     const nodeBoxes = Array.from(nodeMap.values(), (node) => {
       const pos = node.canvas_pos ?? { x: 0, y: 0 };
-      return { x1: pos.x, y1: pos.y, x2: pos.x + 208, y2: pos.y + 160 };
+      return { x1: pos.x, y1: pos.y, x2: pos.x + 208, y2: pos.y + 184 };
     });
     const pillBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
     const hits = (
@@ -699,6 +764,12 @@ export function NodeCanvasView({
               {selectedDriver ? (
                 <>
                   <p className="text-xs text-[var(--fleet-muted)]">{selectedDriver.description}</p>
+                  {selected.profile_id ? (
+                    <div className="rounded-md border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-2.5 py-1.5 text-xs text-[var(--fleet-info-text)]">
+                      Profile <code className="font-mono">{selected.profile_id}</code> · config
+                      edits sync to node overrides/params.
+                    </div>
+                  ) : null}
                   <div className="border-t border-[var(--fleet-border)] pt-3">
                     {activeDraft && onSaveNodeToDraft ? (
                       <form
@@ -711,10 +782,8 @@ export function NodeCanvasView({
                           const submittedConfig = editedConfig;
                           const nextConfig = (submittedConfig ??
                             selected.config) as FleetNode["config"];
-                          void onSaveNodeToDraft(targetDraftId, {
-                            ...selected,
-                            config: nextConfig,
-                          })
+                          const syncedNode = syncProfileBackedNode(selected, nextConfig);
+                          void onSaveNodeToDraft(targetDraftId, syncedNode)
                             .then(() => {
                               if (
                                 activeDraftIdRef.current === targetDraftId &&

@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 from homelab_fleet.cli import main as cli_main
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import ActionError, NoInput
-from homelab_fleet.domain.provisioning import BundleRequest
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     FleetNode,
@@ -21,13 +20,11 @@ from homelab_fleet.domain.topology import (
 )
 from homelab_fleet.mcp_server.server import FleetMcpServer
 from homelab_fleet.server import build_app, build_runtime
-from homelab_fleet.services.dashboard import DashboardService, ToggleServiceInput
+from homelab_fleet.services.dashboard import DashboardService
 from homelab_fleet.services.inventory import ImportDiscoveredInput, InventoryConfig, InventoryService
 from homelab_fleet.services.planner import PlannerService, SimulateInput
 from homelab_fleet.services.profiles import (
-    BuildUsbBundleInput,
     ProfilesService,
-    ResolveProfileInput,
 )
 from homelab_fleet.services.topology import (
     CreateDraftInput,
@@ -409,7 +406,7 @@ async def test_inventory_disambiguates_colliding_host_edges_and_authelia_uses_li
         proj_dir = scan_root / "pc"
         proj_dir.mkdir(parents=True)
         (proj_dir / "forge.project.toml").write_text(
-            '[project]\nid = "pc"\nname = "PC ghp_1234567890abcdefghijklmnop"\n\n'
+            'schema = 1\n[project]\nid = "pc"\nname = "PC ghp_1234567890abcdefghijklmnop"\n\n'
             '[[services]]\nid = "sillytavern"\nlabel = "Extra Silly"\n'
             'open = "/?token=supersecret"\n[services.port]\npolicy = "pinned"\nport = 9199\n'
             '[services.ready]\nkind = "http"\npath = "/health?auth=secret123"\n',
@@ -928,9 +925,9 @@ def test_inventory_scan_recovers_from_unreadable_directories_and_invalid_manifes
         '[[services]]\nid = "web"\nlabel = "Web"\nport = { policy = "pinned", port = 9933 }\n',
         encoding="utf-8",
     )
-    (missing_id_dir / "forge.project.toml").write_text("[project]\nname = 'No ID'\n", encoding="utf-8")
+    (missing_id_dir / "forge.project.toml").write_text("schema = 1\n[project]\nname = 'No ID'\n", encoding="utf-8")
     (bad_services_dir / "forge.project.toml").write_text(
-        'services = "not-a-list"\n[project]\nid = "badsvc"\n', encoding="utf-8"
+        'schema = 1\nservices = "not-a-list"\n[project]\nid = "badsvc"\n', encoding="utf-8"
     )
 
     locked_000.chmod(0o000)
@@ -1120,10 +1117,10 @@ async def test_mcp_and_audit_log_never_persist_authorization_headers_or_fat_arro
 
         with pytest.raises(ActionError) as err4:
             await mcp.call_tool("planner__simulate", {"draft_id": "password => hunter2xyz"})
-        assert err4.value.status == 404
+        assert err4.value.status == 422
         assert "hunter2xyz" not in err4.value.message
 
-        # 4. Direct service unknown-identifier errors scrub secrets across dashboard, profiles, and topology
+        # 4. Slug-validated action inputs reject secret-bearing IDs at 422 without leaking raw values
         dash = rt.services["dashboard"]
         profs = rt.services["profiles"]
         topo = rt.services["topology"]
@@ -1131,22 +1128,27 @@ async def test_mcp_and_audit_log_never_persist_authorization_headers_or_fat_arro
         assert isinstance(profs, ProfilesService)
         assert isinstance(topo, TopologyService)
         with pytest.raises(ActionError) as err5:
-            await dash.toggle_service(ToggleServiceInput(node_id="password => hunter2dash", enabled=True))
-        assert err5.value.status == 404 and "hunter2dash" not in err5.value.message
+            await rt.invoke("dashboard", "toggle-service", {"node_id": "password => hunter2dash", "enabled": True})
+        assert err5.value.status == 422 and "hunter2dash" not in err5.value.message
         with pytest.raises(ActionError) as err6:
-            await profs.resolve(ResolveProfileInput(profile_id="password => hunter2prof"))
-        assert err6.value.status == 400 and "hunter2prof" not in err6.value.message
+            await rt.invoke("profiles", "resolve", {"profile_id": "password => hunter2prof"})
+        assert err6.value.status == 422 and "hunter2prof" not in err6.value.message
         from homelab_fleet.services.profiles import ProfilesConfig
 
         await profs.update_config(ProfilesConfig(hub_cert_sha256=DUMMY_SHA))
         with pytest.raises(ActionError) as err7:
-            await profs.build_usb_bundle(
-                BuildUsbBundleInput(
-                    node_id="password => hunter2usb",
-                    bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
-                )
+            await rt.invoke(
+                "profiles",
+                "build-usb-bundle",
+                {
+                    "node_id": "password => hunter2usb",
+                    "bundle": {
+                        "ssh_authorized_keys": [DUMMY_PUBKEY],
+                        "arcus_sha256": DUMMY_SHA,
+                    },
+                },
             )
-        assert err7.value.status == 404 and "hunter2usb" not in err7.value.message
+        assert err7.value.status == 422 and "hunter2usb" not in err7.value.message
         with pytest.raises(ActionError) as err8:
             await topo.commit_draft("password => hunter2draft")
         assert err8.value.status == 404 and "hunter2draft" not in err8.value.message
@@ -1209,6 +1211,25 @@ async def test_inventory_scan_warns_on_unsupported_schema_and_missing_services(t
         'schema = 1\n[project]\nid = "nosvc"\nname = "No Services"\n',
         encoding="utf-8",
     )
+    (scan_root / "float-schema").mkdir(parents=True)
+    (scan_root / "float-schema" / "forge.project.toml").write_text(
+        'schema = 1.0\n[project]\nid = "floatproj"\nname = "Float"\n'
+        '[[services]]\nid = "web"\nlabel = "Web"\nport = { policy = "pinned", port = 9113 }\n',
+        encoding="utf-8",
+    )
+    (scan_root / "missing-schema").mkdir(parents=True)
+    (scan_root / "missing-schema" / "forge.project.toml").write_text(
+        '[project]\nid = "missproj"\nname = "Miss"\n'
+        '[[services]]\nid = "web"\nlabel = "Web"\nport = { policy = "pinned", port = 9114 }\n',
+        encoding="utf-8",
+    )
+    (scan_root / "bad-port").mkdir(parents=True)
+    (scan_root / "bad-port" / "forge.project.toml").write_text(
+        'schema = 1\n[project]\nid = "badport"\nname = "BadPort"\n'
+        '[[services]]\nid = "static-svc"\nlabel = "Static"\nport = { policy = "static" }\n'
+        '[[services]]\nid = "bool-svc"\nlabel = "Bool"\nport = true\n',
+        encoding="utf-8",
+    )
     rt = build_runtime(DataPaths(tmp_path / "schema-warn-rt"))
     await rt.start()
     try:
@@ -1219,6 +1240,65 @@ async def test_inventory_scan_warns_on_unsupported_schema_and_missing_services(t
         assert scanned.discovered_services == []
         assert any("unsupported schema version 99" in w for w in scanned.scan_warnings)
         assert any("unsupported schema version True" in w for w in scanned.scan_warnings)
+        assert any("unsupported schema version 1.0" in w for w in scanned.scan_warnings)
+        assert any("missing integer schema = 1" in w for w in scanned.scan_warnings)
         assert any("missing services section" in w for w in scanned.scan_warnings)
+        assert any("badport/static-svc" in w and "unsupported or missing port" in w for w in scanned.scan_warnings)
+        assert any("badport/bool-svc" in w and "unsupported or missing port" in w for w in scanned.scan_warnings)
+    finally:
+        await rt.stop()
+
+
+async def test_mcp_never_leaks_multiword_or_htpasswd_secrets_into_audit_or_responses(tmp_path: Path) -> None:
+    """Unknown MCP tools/actions/methods containing multi-word or htpasswd secrets leave zero fragments in SQLite."""
+    from homelab_fleet.mcp_server.server import FleetMcpServer
+
+    data_dir = tmp_path / "mcp-secret-leak"
+    rt = build_runtime(DataPaths(data_dir))
+    await rt.start()
+    try:
+        server = FleetMcpServer(rt, tier="read_only", actor="mcp-test")
+        resp1 = await server.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "password: correct horse battery staple", "arguments": {}},
+            }
+        )
+        resp2 = await server.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": 'topology__x {"password":"one two three"}', "arguments": {}},
+            }
+        )
+        resp3 = await server.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "htpasswd -b /etc/h admin Hunter2Secret", "arguments": {}},
+            }
+        )
+        resp4 = await server.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "password: correct horse battery staple",
+            }
+        )
+        all_resp = json.dumps([resp1, resp2, resp3, resp4])
+        for marker in ("horse", "battery", "staple", "three", "Hunter2Secret"):
+            assert marker not in all_resp, f"leaked {marker!r} in MCP response: {all_resp}"
+
+        audit_snap = rt.states.snapshot("audit").model_dump_json()
+        for marker in ("horse", "battery", "staple", "three", "Hunter2Secret"):
+            assert marker not in audit_snap, f"leaked {marker!r} in audit snapshot: {audit_snap}"
+
+        db_bytes = (data_dir / "fleet.sqlite").read_bytes()
+        for raw_marker in (b"horse", b"battery", b"staple", b"Hunter2Secret"):
+            assert raw_marker not in db_bytes
     finally:
         await rt.stop()

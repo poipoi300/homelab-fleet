@@ -139,7 +139,7 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
               </h3>
               <ul
                 aria-label="UniFi switch faceplate ports"
-                className="grid grid-cols-4 gap-1.5 sm:grid-cols-6 xl:grid-cols-12"
+                className="grid grid-cols-3 gap-1.5 sm:grid-cols-6 xl:grid-cols-12"
               >
                 {entry.switch_ports.map((port) => {
                   const label = port.target_label

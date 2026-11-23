@@ -69,6 +69,15 @@ function formatScalar(schema: JsonSchema, value: unknown) {
   if (format === "code" || format === "path") {
     return <code className="figures font-mono text-[var(--fleet-text)]">{String(value)}</code>;
   }
+  if (format === "relative-time" && typeof value === "number" && Number.isFinite(value)) {
+    const dt = new Date(value * 1000);
+    const iso = dt.toISOString().replace("T", " ").slice(0, 19);
+    return (
+      <time dateTime={dt.toISOString()} className="figures font-mono text-[var(--fleet-text)]">
+        {iso} UTC
+      </time>
+    );
+  }
   if (format === "url") {
     const rawHref = String(value);
     const safeHref = safeHttpUrl(rawHref);

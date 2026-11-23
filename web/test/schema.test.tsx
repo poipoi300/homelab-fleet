@@ -261,4 +261,33 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     expect(screen.getByText("https://vault.home.arpa")).toBeTruthy();
     expect(screen.getByText('{"role":"hub"}')).toBeTruthy();
   });
+
+  test("deduplicates trailing duration 's' in SchemaForm and formats relative-time in SchemaView", () => {
+    const schema: JsonSchema = {
+      type: "object",
+      properties: {
+        enrollment_ttl_s: { type: "integer", "x-ui": { widget: "duration" } },
+        approval_ttl_s: { type: "integer", "x-ui": { widget: "duration" } },
+        last_scanned_at: { type: "number", "x-ui": { format: "relative-time" } },
+      },
+    };
+    const { container } = render(
+      <div>
+        <SchemaForm
+          schema={schema}
+          value={{ enrollment_ttl_s: 86400, approval_ttl_s: 900 }}
+          onChange={() => {}}
+        />
+        <SchemaView schema={schema} value={{ last_scanned_at: 1795360800 }} />
+      </div>,
+    );
+    const labels = Array.from(container.querySelectorAll("label")).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(labels).toContain("Enrollment TTL(s)");
+    expect(labels).toContain("Approval TTL(s)");
+    expect(labels.some((t) => t?.includes("TTL s"))).toBe(false);
+    const timeEl = container.querySelector("time");
+    expect(timeEl?.textContent).toContain("UTC");
+  });
 });

@@ -628,9 +628,20 @@ def test_secret_ingress_egress_parity_own_tokens_and_localized_keywords() -> Non
         assert scrubbed != sample and "[REDACTED]" in scrubbed, f"egress missed {sample!r}"
         assert find_secret_violation(sample) is not None, f"ingress/egress mismatch on {sample!r}"
 
-    # Enrollment tokens are permitted strictly inside allow_keys={"one_time_token"} (enrollment.json)
+    # Enrollment token values are permitted strictly when allow_enrollment_token_value=True (enrollment.json only)
     enr_tok = "enr_tok_" + "B" * 32
-    assert find_secret_violation(f'{{"one_time_token": "{enr_tok}"}}', allow_keys=frozenset({"one_time_token"})) is None
+    assert (
+        find_secret_violation(
+            f'{{"one_time_token": "{enr_tok}"}}',
+            allow_keys=frozenset({"one_time_token"}),
+            allow_enrollment_token_value=True,
+        )
+        is None
+    )
+    assert (
+        find_secret_violation(f'{{"one_time_token": "{enr_tok}"}}', allow_keys=frozenset({"one_time_token"}))
+        == "fleet-enrollment-token"
+    )
     assert find_secret_violation(enr_tok) == "fleet-enrollment-token"
 
 
@@ -821,3 +832,79 @@ def test_secret_scanner_linear_time_on_adversarial_inputs_and_attached_cli_or_ne
     assert scrub_loc_segment(0) == 0
     assert scrub_loc_segment("echo :x " * 100) == "[OVERSIZED_KEY]"
     assert scrub_loc_segment("password=Hunter2short") == "password=[REDACTED]"
+
+
+def test_secret_scrubbing_redacts_full_multiword_quoted_htpasswd_and_expanded_detectors() -> None:
+    """Multi-word, quoted, YAML-block, htpasswd, and expanded CLI/token secrets leave zero plaintext fragments."""
+    import time
+
+    from homelab_fleet.domain.secrets import (
+        find_secret_violation,
+        scrub_identifier,
+        scrub_secrets_in_text,
+        scrub_untrusted_name,
+    )
+
+    # Every token in `forbidden_tokens` must vanish completely from scrubbed output!
+    full_redaction_cases: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("password: Hunter 2 Secret", ("Hunter", "Secret")),
+        ('{"password":"Hunter 2 Secret"}', ("Hunter", "Secret")),
+        ("password: 'correct horse battery staple'", ("correct", "horse", "battery", "staple")),
+        ("sshpass -p 'Hunter2 Secret' ssh root@192.168.2.4", ("Hunter2", "Secret")),
+        ("ipmitool -H 192.168.2.5 -U ADMIN -P 'Bmc Pass 99' chassis status", ("Bmc", "Pass", "99")),
+        ("mysql -u root -p'Db Pass Word' fleet", ("Db", "Pass", "Word")),
+        ("curl -u 'admin:Curl Pass 99' https://192.168.2.4/api", ("Curl", "Pass", "99")),
+        ("smbclient //192.168.2.4/tank -U 'operator%Smb Pass 88'", ("Smb", "Pass", "88")),
+        ("redis-cli --pass 'Redis Pass 77' ping", ("Redis", "Pass", "77")),
+        ("docker login -p 'Docker Pass 66' registry.home.arpa", ("Docker", "Pass", "66")),
+        ("snmpwalk -v2c -c 'Snmp Comm 55' 192.168.2.20", ("Snmp", "Comm", "55")),
+        ("pihole -a -p 'Pihole Pass 44'", ("Pihole", "Pass", "44")),
+        ("htpasswd -b /etc/caddy/htpasswd admin Hunter2Secret", ("Hunter2Secret",)),
+        ("htpasswd -nb admin 'Multi Word Htpass'", ("Multi", "Word", "Htpass")),
+        ("password: |\n  FirstLineSecret\n  SecondLineSecret", ("FirstLineSecret", "SecondLineSecret")),
+        ("BW_SESSION=bwSessValue1234567890", ("bwSessValue1234567890",)),
+        ("OP_SESSION_myteam=opSessValue1234567890", ("opSessValue1234567890",)),
+        ("fleetctl --admin-password 'Admin Pass 11' sync", ("Admin", "Pass", "11")),
+        ("fleetctl --root-pass RootPass22 sync", ("RootPass22",)),
+        ("ldapsearch -D cn=admin -w 'Ldap Pass 33'", ("Ldap", "Pass", "33")),
+        ("mosquitto_pub -h 192.168.2.2 -P 'Mqtt Pass 44' -t test", ("Mqtt", "Pass", "44")),
+        ("openssl enc -aes-256-cbc -k 'Ssl Pass 55' -in a", ("Ssl", "Pass", "55")),
+        ("wpa_passphrase HomeWifi 'Wifi Pass 66'", ("Wifi", "Pass", "66")),
+        ("username admin privilege 15 password 0 CiscoPass77", ("CiscoPass77",)),
+        ("key-string 7 KeyStringPass88", ("KeyStringPass88",)),
+        ("The password is: Prose Secret 99", ("Prose", "Secret", "99")),
+        ("PASSWORD UpperEnvPass00", ("UpperEnvPass00",)),
+        ("machine nas login admin password 'Netrc Secret 12'", ("Netrc", "Secret", "12")),
+        ("npm_AbCdEf0123456789AbCdEf0123456789", ("npm_AbCdEf",)),
+        ("pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTBhYmNkZWZnaGlqa2w", ("pypi-AgE",)),
+        ("SG.AbCdEf0123456789AbCdEf.0123456789AbCdEf0123456789", ("SG.AbCdEf",)),
+        ("dop_v1_" + "a" * 64, ("dop_v1_",)),
+    )
+    for sample, forbidden in full_redaction_cases:
+        assert find_secret_violation(sample) is not None, f"missed secret sample: {sample!r}"
+        scrubbed = scrub_secrets_in_text(sample)
+        assert find_secret_violation(scrubbed) is None, f"residual secret in {scrubbed!r}"
+        for token in forbidden:
+            assert token not in scrubbed, f"fragment {token!r} leaked in {scrubbed!r} (from {sample!r})"
+
+    # Benign prose and flags must remain false-positive free
+    for benign in (
+        "The password is required for high-risk actions.",
+        "Password is not set on immutable appliances.",
+        "caddy --bypass vault.home.arpa",
+        "All systems healthy",
+    ):
+        assert find_secret_violation(benign) is None, f"false positive on {benign!r}"
+
+    # Untrusted identifier/name helpers redact completely and bound length
+    assert scrub_untrusted_name("password: correct horse battery staple") == "[REDACTED]"
+    assert scrub_untrusted_name("htpasswd -b /etc/h admin Hunter2Secret") == "[REDACTED]"
+    assert scrub_untrusted_name("x" * 500) == "[OVERSIZED_IDENTIFIER]"
+    assert scrub_identifier("x" * 500) == "'[OVERSIZED_IDENTIFIER]'"
+
+    # 1 MB repeated BEGIN PRIVATE KEY stays fast (< 0.5s) in both detect and scrub
+    big_pem = ("-----BEGIN " + "PRIVATE KEY----- ") * 35000
+    t0 = time.perf_counter()
+    assert find_secret_violation(big_pem) == "private-key"
+    assert scrub_secrets_in_text(big_pem).startswith("[REDACTED]")
+    assert (time.perf_counter() - t0) < 0.75

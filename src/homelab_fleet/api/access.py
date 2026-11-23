@@ -228,7 +228,8 @@ def resolve_http_identity(
     """Authenticate an HTTP caller into `(actor, tier)` enforcing fail-closed trusted-proxy SSO boundaries.
 
     - Direct peer matching `trusted_proxies` (including any loopback address when a loopback proxy is configured):
-      requires a single non-empty `Remote-User` (else 401); combines all `Remote-Groups` headers fail-closed:
+      requires a single non-empty `Remote-User` (else 401) and at most one `Remote-Groups` header (duplicate
+      `Remote-Groups` headers fail closed with 401):
       - `fleet-operator` or `admins` -> `full_operator`
       - `fleet-apply-safe` -> `apply_safe`
       - `fleet-planner` -> `plan_only`

@@ -85,21 +85,31 @@ class CreateDraftInput(BaseModel):
 class DraftRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class UpsertNodeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
     node: FleetNode
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class DeleteNodeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
-    node_id: str = Field(json_schema_extra=ui(bind="node"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
+    node_id: str = Field(max_length=63, json_schema_extra=ui(bind="node"))
     cascade_paired_bmc: bool = Field(
         default=False,
         json_schema_extra=ui(
@@ -108,19 +118,44 @@ class DeleteNodeInput(BaseModel):
         ),
     )
 
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
+
+    @field_validator("node_id")
+    @classmethod
+    def _check_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_id")
+
 
 class UpsertEdgeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
     edge: TopologyEdge
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class DeleteEdgeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
-    edge_id: str
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
+    edge_id: str = Field(max_length=63)
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
+
+    @field_validator("edge_id")
+    @classmethod
+    def _check_edge_id(cls, value: str) -> str:
+        return validate_slug(value, "edge_id")
 
 
 class TopologyService(Service[TopologyConfig, TopologyState]):
@@ -378,8 +413,16 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         """Add or update one typed node in a staged draft."""
 
         def _mutate(draft: Draft) -> TopologyGraph:
-            nodes = [node for node in draft.graph.nodes if node.id != request.node.id]
-            nodes.append(request.node)
+            replaced = False
+            nodes: list[FleetNode] = []
+            for node in draft.graph.nodes:
+                if node.id == request.node.id:
+                    nodes.append(request.node)
+                    replaced = True
+                else:
+                    nodes.append(node)
+            if not replaced:
+                nodes.append(request.node)
             try:
                 return TopologyGraph(
                     schema_version=draft.graph.schema_version,
@@ -451,8 +494,16 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         """Add or update one typed edge in a staged draft."""
 
         def _mutate(draft: Draft) -> TopologyGraph:
-            edges = [edge for edge in draft.graph.edges if edge.id != request.edge.id]
-            edges.append(request.edge)
+            replaced = False
+            edges: list[TopologyEdge] = []
+            for edge in draft.graph.edges:
+                if edge.id == request.edge.id:
+                    edges.append(request.edge)
+                    replaced = True
+                else:
+                    edges.append(edge)
+            if not replaced:
+                edges.append(request.edge)
             try:
                 return TopologyGraph(
                     schema_version=draft.graph.schema_version,

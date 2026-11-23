@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
@@ -22,6 +22,7 @@ from homelab_fleet.domain.topology import (
     UniFiSwitchConfig,
     bounded_slug,
     parse_http_url,
+    validate_slug,
 )
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
@@ -91,8 +92,13 @@ class DashboardState(BaseModel):
 class ToggleServiceInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    node_id: str = Field(json_schema_extra=ui(bind="node"))
+    node_id: str = Field(max_length=63, json_schema_extra=ui(bind="node"))
     enabled: bool = Field(json_schema_extra=ui(widget="toggle"))
+
+    @field_validator("node_id")
+    @classmethod
+    def _check_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_id")
 
 
 class ServiceToggled(Event):

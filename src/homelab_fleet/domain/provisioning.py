@@ -179,7 +179,11 @@ def scan_bundle_for_secrets(files: dict[str, str]) -> None:
             if path in {"enrollment.json", "bootstrap/install.sh", "bootstrap/register-blade.sh"}
             else frozenset()
         )
-        hit = find_secret_violation(content, allow_keys=allowed)
+        hit = find_secret_violation(
+            content,
+            allow_keys=allowed,
+            allow_enrollment_token_value=(path == "enrollment.json"),
+        )
         if hit is not None:
             raise BundleSecurityError(f"refusing to emit USB bundle: {path!r} matched secret rule {hit!r}")
         if path.endswith(".json"):
@@ -835,7 +839,11 @@ def build_usb_bundle(
             'SEED_FILE="${BUNDLE_DIR}/truenas-seed.json"\n'
             'ENROLLMENT_FILE="${BUNDLE_DIR}/enrollment.json"\n'
             'test -f "$SEED_FILE"\n'
-            'test -f "$ENROLLMENT_FILE"\n'
+            'if [[ ! -f "$ENROLLMENT_FILE" ]]; then\n'
+            '  echo "Missing ${ENROLLMENT_FILE} (already redeemed or incomplete USB bundle). '
+            'To re-enroll, run profiles.reset-enrollment for ${NODE_ID} and rebuild the USB bundle." >&2\n'
+            "  exit 1\n"
+            "fi\n"
             'test -f "${BUNDLE_DIR}/SHA256SUMS"\n'
             '(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS >/dev/null)\n'
             "TLS_DIR=$(mktemp -d)\n"
@@ -873,6 +881,13 @@ def build_usb_bundle(
             '  MERGED_SSH_KEYS=$(python3 -c \'import json,sys; print(json.dumps({"sshpubkey": '
             'json.loads(sys.argv[1])["sshpubkey"]}))\' "$ADMIN_INFO")\n'
             "fi\n"
+            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
+            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
+            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
+            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
+            'if [[ -n "$MERGED_SSH_KEYS" ]]; then\n'
+            '  midclt call user.update "$ADMIN_UID" "$MERGED_SSH_KEYS" >/dev/null\n'
+            "fi\n"
             "python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
             'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"]}))\' '
@@ -881,13 +896,6 @@ def build_usb_bundle(
             '  -H "content-type: application/json" \\\n'
             "  --data-binary @-\n"
             'rm -f "$ENROLLMENT_FILE"\n'
-            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
-            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
-            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
-            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
-            'if [[ -n "$MERGED_SSH_KEYS" ]]; then\n'
-            '  midclt call user.update "$ADMIN_UID" "$MERGED_SSH_KEYS" >/dev/null\n'
-            "fi\n"
             'echo "Enrolled TrueNAS SCALE blade ${BLADE_HOSTNAME} (${MGMT_IP})."\n'
         )
         files = {

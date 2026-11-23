@@ -303,9 +303,10 @@ function FieldRow({
   onChange: (next: unknown) => void;
 }) {
   const id = useId();
-  const label = labelOf(field.name, field.schema);
-  const help = field.ui.help ?? field.schema.description;
   const unit = field.ui.unit ?? (field.ui.widget === "duration" ? "s" : undefined);
+  const rawLabel = labelOf(field.name, field.schema);
+  const label = unit === "s" && rawLabel.endsWith(" s") ? rawLabel.slice(0, -2) : rawLabel;
+  const help = field.ui.help ?? field.schema.description;
   const isBool = field.schema.type === "boolean";
 
   return (

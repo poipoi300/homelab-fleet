@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from homelab_fleet.core.descriptors import describe
 from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.core.service import TIER_ORDER, ActionError, CapabilityTier
-from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text
+from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text, scrub_untrusted_name
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -92,11 +92,12 @@ class FleetMcpServer:
 
         if "__" not in name:
             safe_name = scrub_identifier(name)
+            safe_token = scrub_untrusted_name(name)
             await self.runtime.record_audit(
                 actor=self.actor,
                 channel="mcp",
                 tier=self.tier,
-                action=f"mcp.{scrub_secrets_in_text(name)}",
+                action=f"mcp.{safe_token}",
                 summary=f"Unknown MCP tool {safe_name}",
                 outcome="error:404",
             )
@@ -107,11 +108,12 @@ class FleetMcpServer:
             bound = self.runtime.action(service_id, action_id)
         except ActionError:
             safe_name = scrub_identifier(name)
+            safe_action = scrub_untrusted_name(f"{service_id}.{action_id}")
             await self.runtime.record_audit(
                 actor=self.actor,
                 channel="mcp",
                 tier=self.tier,
-                action=scrub_secrets_in_text(f"{service_id}.{action_id}"),
+                action=safe_action,
                 summary=f"Unknown MCP action {safe_name}",
                 outcome="error:404",
             )
@@ -226,7 +228,7 @@ class FleetMcpServer:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {scrub_secrets_in_text(str(method))}"},
+            "error": {"code": -32601, "message": f"Method not found: {scrub_untrusted_name(method)}"},
         }
 
     async def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:

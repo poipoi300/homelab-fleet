@@ -1426,7 +1426,7 @@ def test_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
             secret_dir = secret_root / raw_wg
             secret_dir.mkdir(parents=True)
             (secret_dir / "forge.project.toml").write_text(
-                '[project]\nid = "sk-ant-1234567890abcdef"\nname = "Benign"\n\n'
+                'schema = 1\n[project]\nid = "sk-ant-1234567890abcdef"\nname = "Benign"\n\n'
                 '[[services]]\nid = "AKIAABCDEFGHIJKLMNOP"\nlabel = "API"\n'
                 '[services.port]\npolicy = "pinned"\nport = 9180\n\n'
                 '[[services]]\nid = "notes_app"\nlabel = "Notes Underscore"\n'

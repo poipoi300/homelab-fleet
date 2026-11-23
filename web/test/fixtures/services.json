@@ -1884,6 +1884,7 @@
           "additionalProperties": false,
           "properties": {
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -3753,6 +3754,7 @@
           "additionalProperties": false,
           "properties": {
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -3760,6 +3762,7 @@
               }
             },
             "edge_id": {
+              "maxLength": 63,
               "title": "Edge Id",
               "type": "string"
             }
@@ -5620,6 +5623,7 @@
               }
             },
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -5627,6 +5631,7 @@
               }
             },
             "node_id": {
+              "maxLength": 63,
               "title": "Node Id",
               "type": "string",
               "x-ui": {
@@ -9643,6 +9648,7 @@
           "additionalProperties": false,
           "properties": {
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -12806,6 +12812,7 @@
           "additionalProperties": false,
           "properties": {
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -17480,6 +17487,7 @@
               }
             },
             "node_id": {
+              "maxLength": 63,
               "title": "Node Id",
               "type": "string",
               "x-ui": {
@@ -17862,6 +17870,7 @@
               "$ref": "#/$defs/BundleRequest"
             },
             "node_id": {
+              "maxLength": 63,
               "title": "Node Id",
               "type": "string",
               "x-ui": {
@@ -17998,6 +18007,7 @@
               "$ref": "#/$defs/BundleRequest"
             },
             "node_id": {
+              "maxLength": 63,
               "title": "Node Id",
               "type": "string",
               "x-ui": {
@@ -18139,6 +18149,7 @@
             },
             "node_id": {
               "default": "preview-node",
+              "maxLength": 63,
               "title": "Node Id",
               "type": "string"
             },
@@ -18167,6 +18178,7 @@
               "type": "object"
             },
             "profile_id": {
+              "maxLength": 63,
               "title": "Profile Id",
               "type": "string"
             }
@@ -18291,7 +18303,9 @@
           "additionalProperties": false,
           "properties": {
             "token_id": {
+              "maxLength": 64,
               "minLength": 8,
+              "pattern": "^[a-z0-9][a-z0-9_-]{7,63}$",
               "title": "Token Id",
               "type": "string"
             }
@@ -18834,6 +18848,7 @@
             "approval_token": {
               "anyOf": [
                 {
+                  "maxLength": 256,
                   "type": "string"
                 },
                 {
@@ -18848,6 +18863,7 @@
               }
             },
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -18857,6 +18873,7 @@
             "expected_plan_id": {
               "anyOf": [
                 {
+                  "maxLength": 128,
                   "type": "string"
                 },
                 {
@@ -18935,6 +18952,7 @@
           "additionalProperties": false,
           "properties": {
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {
@@ -18944,6 +18962,7 @@
             "expected_plan_id": {
               "anyOf": [
                 {
+                  "maxLength": 128,
                   "type": "string"
                 },
                 {
@@ -19022,6 +19041,7 @@
           "additionalProperties": false,
           "properties": {
             "draft_id": {
+              "maxLength": 63,
               "title": "Draft Id",
               "type": "string",
               "x-ui": {

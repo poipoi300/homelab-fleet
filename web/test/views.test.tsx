@@ -7,7 +7,7 @@ import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView } from "@/schema/SchemaView";
 import type { JsonSchema } from "@/schema/schema";
 import { AuditView } from "@/views/AuditView";
-import { NodeCanvasView } from "@/views/NodeCanvasView";
+import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
 import { RackMapView } from "@/views/RackMapView";
@@ -1527,5 +1527,80 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       id: "eth-trunk",
       data: { kind: "ethernet", trunk_vlans: [10, 20], poe: true, speed_mbps: 10000 },
     });
+  });
+
+  test("syncProfileBackedNode keeps profile overrides and templated mgmt_ip params consistent", () => {
+    const brainCfg: Extract<FleetNode["config"], { kind: "linux_host" }> = {
+      kind: "linux_host",
+      hostname: "brain-1",
+      host_node_id: null,
+      os_family: "ubuntu",
+      management_ip: "192.168.2.2",
+      ssh_user: "operator",
+      ssh_port: 22,
+      arcus_profile: "server-brain",
+      keep_lightweight: true,
+    };
+    const brainNode: FleetNode = {
+      id: "brain-1",
+      label: "Brain 1",
+      lifecycle: "live",
+      control_plane_role: "hub",
+      profile_id: "ubuntu-server-base",
+      mixins: [],
+      overrides: { arcus_profile: "server-brain", keep_lightweight: true },
+      params: {},
+      rack_placement: null,
+      canvas_pos: { x: 40, y: 40 },
+      tags: [],
+      config: brainCfg,
+    };
+    const updatedBrain = syncProfileBackedNode(brainNode, {
+      ...brainCfg,
+      ssh_user: "ubuntu",
+      arcus_profile: "server-base",
+    });
+    expect(updatedBrain.overrides).toMatchObject({
+      ssh_user: "ubuntu",
+      arcus_profile: "server-base",
+      keep_lightweight: true,
+    });
+
+    const bladeCfg: Extract<FleetNode["config"], { kind: "truenas_blade" }> = {
+      kind: "truenas_blade",
+      hostname: "truenas-r1-c2",
+      custom_hostname: false,
+      management_ip: "192.168.2.6",
+      api_url: "https://192.168.2.6",
+      bmc_node_id: "truenas-r1-c2-ipmi",
+      zfs_pools: ["tank", "nvme-fast"],
+      api_secret: { provider: "bitwarden", ref: "truenas-r1-c2-api-key" },
+    };
+    const bladeNode: FleetNode = {
+      id: "truenas-r1-c2",
+      label: "TrueNAS R1-C2",
+      lifecycle: "planned",
+      control_plane_role: "workload",
+      profile_id: "blade-truenas-scale",
+      mixins: ["mixin-10gbe-nic", "mixin-nvme-cache"],
+      overrides: {},
+      params: { row: 1, col: 2, mgmt_ip: "192.168.2.6" },
+      rack_placement: null,
+      canvas_pos: { x: 40, y: 240 },
+      tags: [],
+      config: bladeCfg,
+    };
+    const updatedBlade = syncProfileBackedNode(bladeNode, {
+      ...bladeCfg,
+      management_ip: "192.168.2.16",
+      zfs_pools: ["tank", "nvme-fast", "scratch"],
+      api_secret: { provider: "bitwarden", ref: "truenas-r1-c2-api-key-v2" },
+    });
+    expect(updatedBlade.params).toMatchObject({ row: 1, col: 2, mgmt_ip: "192.168.2.16" });
+    expect(updatedBlade.config.kind === "truenas_blade" ? updatedBlade.config.api_url : "").toBe(
+      "https://192.168.2.16",
+    );
+    expect(updatedBlade.overrides).toEqual({ zfs_pools: ["tank", "nvme-fast", "scratch"] });
+    expect("api_secret" in (updatedBlade.overrides ?? {})).toBe(false);
   });
 });

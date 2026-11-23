@@ -12,14 +12,17 @@ from typing import Any
 from pydantic import JsonValue, ValidationError
 
 _BASIC_AUTH_RE = re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
+_CLI_ARG = r"""(?:"(?:[^"\\\r\n]|\\[^\r\n]){1,512}"|'(?:[^'\\\r\n]|\\[^\r\n]){1,512}'|\S+)"""
+_NON_PLAIN_ASCII_RE = re.compile(r"[\\&%\x00-\x1f]")
 
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "private-key",
         re.compile(
             r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
-            r"(?:[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
-            r"|(?:\r?\n[A-Za-z0-9+/=]{16,256}){0,128})"
+            r"(?:(?:\r?\n(?:(?!-----BEGIN )[A-Za-z0-9+/=:., \t-]{0,128})){1,128}"
+            r"(?:\r?\n-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?"
+            r"|[ \t]+[A-Za-z0-9+/= \t]{1,2048}-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?"
         ),
     ),
     (
@@ -57,6 +60,10 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stripe-live-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,128}")),
     ("gitlab-pat", re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,128}")),
     ("huggingface-token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,128}")),
+    ("npm-token", re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{24,128}")),
+    ("pypi-token", re.compile(r"(?<![A-Za-z0-9])pypi-AgE[A-Za-z0-9_-]{20,256}")),
+    ("sendgrid-key", re.compile(r"(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,64}\.[A-Za-z0-9_-]{20,128}")),
+    ("digitalocean-token", re.compile(r"(?<![A-Za-z0-9])do[por]_v1_[a-f0-9]{40,128}")),
     (
         "age-secret-key",
         re.compile(r"(?i)(?<![A-Za-z0-9])AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}(?![A-Za-z0-9])"),
@@ -93,28 +100,43 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cli-inline-password",
         re.compile(
             r"(?i)\b(?:"
-            r"ipmitool\b[^\r\n;|&]{0,200}[ \t]+-P[ \t]*\S+"
-            r"|mysql\b[^\r\n;|&]{0,200}[ \t]+-p[^\s]+"
-            r"|sshpass\b[^\r\n;|&]{0,120}[ \t]+-p[ \t]*\S+"
-            r"|curl\b[^\r\n;|&]{0,200}[ \t]+(?:-u[ \t]*|--user(?:[ \t]+|=))[^\s:'\"]{1,64}:[^\s]+"
-            r"|wg[ \t]+set\b[^\r\n;|&]{0,160}\b(?:private-key|preshared-key)[ \t]+\S+"
-            r"|smbclient\b[^\r\n;|&]{0,200}[ \t]+(?:-U[ \t]*|--user(?:[ \t]+|=))[^\s%'\"]{1,64}%[^\s]+"
-            r"|pihole\b[^\r\n;|&]{0,120}(?:\bsetpassword\b[ \t]+\S+|[ \t]+-a[ \t]+-p[ \t]*\S+)"
-            r"|redis-cli\b[^\r\n;|&]{0,200}[ \t]+(?:-a[ \t]*|--pass(?:[ \t]+|=))\S+"
-            r"|docker[ \t]+login\b[^\r\n;|&]{0,200}[ \t]+(?:-p[ \t]*|--password(?:[ \t]+|=))\S+"
-            r"|htpasswd\b[^\r\n;|&]{0,120}[ \t]+-[a-zA-Z]{0,8}b[a-zA-Z]{0,8}[ \t]+\S+[ \t]+\S+"
+            rf"ipmitool\b[^\r\n;|&]{{0,200}}[ \t]+-P[ \t]*{_CLI_ARG}"
+            rf"|mysql\b[^\r\n;|&]{{0,200}}[ \t]+-p{_CLI_ARG}"
+            rf"|sshpass\b[^\r\n;|&]{{0,120}}[ \t]+-p[ \t]*{_CLI_ARG}"
+            r"|curl\b[^\r\n;|&]{0,200}[ \t]+(?:-u[ \t]*|--user(?:[ \t]+|=))"
+            r"(?:\"(?:[^\"\\\r\n:]|\\[^\r\n]){1,64}:(?:[^\"\\\r\n]|\\[^\r\n]){1,512}\""
+            r"|'(?:[^'\\\r\n:]|\\[^\r\n]){1,64}:(?:[^'\\\r\n]|\\[^\r\n]){1,512}'"
+            r"|[^\s:'\"]{1,64}:[^\s]+)"
+            rf"|wg[ \t]+set\b[^\r\n;|&]{{0,160}}\b(?:private-key|preshared-key)[ \t]+{_CLI_ARG}"
+            r"|smbclient\b[^\r\n;|&]{0,200}[ \t]+(?:-U[ \t]*|--user(?:[ \t]+|=))"
+            r"(?:\"(?:[^\"\\\r\n%]|\\[^\r\n]){1,64}%(?:[^\"\\\r\n]|\\[^\r\n]){1,512}\""
+            r"|'(?:[^'\\\r\n%]|\\[^\r\n]){1,64}%(?:[^'\\\r\n]|\\[^\r\n]){1,512}'"
+            r"|[^\s%'\"]{1,64}%[^\s]+)"
+            rf"|pihole\b[^\r\n;|&]{{0,120}}(?:\bsetpassword\b[ \t]+{_CLI_ARG}|[ \t]+-a[ \t]+-p[ \t]*{_CLI_ARG})"
+            rf"|redis-cli\b[^\r\n;|&]{{0,200}}[ \t]+(?:-a[ \t]*|--pass(?:[ \t]+|=)){_CLI_ARG}"
+            rf"|docker[ \t]+login\b[^\r\n;|&]{{0,200}}[ \t]+(?:-p[ \t]*|--password(?:[ \t]+|=)){_CLI_ARG}"
+            rf"|htpasswd\b[^\r\n;|&]{{0,120}}[ \t]+-(?:[a-zA-Z]{{0,8}}n[a-zA-Z]{{0,8}}b[a-zA-Z]{{0,8}}"
+            rf"|[a-zA-Z]{{0,8}}b[a-zA-Z]{{0,8}}n[a-zA-Z]{{0,8}})[ \t]+\S+[ \t]+{_CLI_ARG}"
+            rf"|htpasswd\b[^\r\n;|&]{{0,120}}[ \t]+-[a-zA-Z]{{0,8}}b[a-zA-Z]{{0,8}}[ \t]+\S+[ \t]+\S+[ \t]+{_CLI_ARG}"
             r"|(?:echo|printf)\b[^\r\n:|]{1,160}:[^\s|'\"]{1,128}[^|\r\n]{0,40}\|[ \t]*(?:sudo[ \t]+)?chpasswd\b"
             r"|(?:sudo[ \t]+)?chpasswd\b[^\r\n;|&]{0,80}<<<[^\r\n:|]{0,120}:[^\s'\"]+"
             r"|(?:sudo[ \t]+)?chpasswd\b[^\r\n;|&]{0,80}<<[^\r\n]{0,40}\r?\n[^\r\n:]{0,120}:[^\s]+"
-            r"|snmp(?:walk|get|set|bulkwalk)\b[^\r\n;|&]{0,200}[ \t]+-c[ \t]*\S+"
+            rf"|snmp(?:walk|get|set|bulkwalk)\b[^\r\n;|&]{{0,200}}[ \t]+-c[ \t]*{_CLI_ARG}"
+            rf"|ldapsearch\b[^\r\n;|&]{{0,200}}[ \t]+-w[ \t]*{_CLI_ARG}"
+            rf"|mosquitto_(?:pub|sub)\b[^\r\n;|&]{{0,200}}[ \t]+-P[ \t]*{_CLI_ARG}"
+            rf"|openssl\b[^\r\n;|&]{{0,160}}[ \t]+(?:-k[ \t]+|-pass[ \t]+pass:){_CLI_ARG}"
+            rf"|wpa_passphrase\b[ \t]+{_CLI_ARG}[ \t]+{_CLI_ARG}"
+            rf"|username[ \t]+\S+[ \t]+(?:privilege[ \t]+\d+[ \t]+)?(?:password|secret)[ \t]+(?:\d+[ \t]+)?{_CLI_ARG}"
+            rf"|key-string[ \t]+(?:\d+[ \t]+)?{_CLI_ARG}"
             r")"
         ),
     ),
     (
         "cli-secret-flag",
         re.compile(
-            r"(?i)(?:(?:^|\s)--(?:password|passwd|passphrase|pass|pw|secret|client[_-]?secret|"
-            r"token|auth[_-]?token|api[_-]?key)(?:[ \t]+|=)[^\s\"'`]+|\bSSHPASS=[^\s\"'`]+)"
+            r"(?i)(?:(?:^|\s)--(?:[a-z0-9_-]{0,32}[_-])?(?:password|passwd|passphrase|pass|pw|secret|"
+            rf"token|api[_-]?key)(?:[ \t]+|=){_CLI_ARG}"
+            rf"|\b(?:SSHPASS|BW_SESSION|OP_SESSION_[A-Z0-9_]{{1,48}})={_CLI_ARG})"
         ),
     ),
     ("url-auth-param", re.compile(r"(?i)[?&#](?:auth|key|sig|x-amz-signature)=[^\s&#\"']+")),
@@ -128,9 +150,10 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "env-secret-space",
         re.compile(
-            r"(?:^|[\s{,])\\?[\"']?(?:[A-Z0-9]{1,24}_)?(?:POSTGRES|MYSQL|MARIADB|REDIS|MONGO|AUTHELIA|SMTP|BITWARDEN|"
-            r"TRUENAS|IPMI|PIHOLE|ADMIN|ROOT|DB|API|AUTH|JWT|SESSION|ENCRYPTION|SIGNING)_"
-            r"(?:PASSWORD|PASSWD|SECRET|TOKEN|KEY)\b[ \t]+([^\s\"',}&;#\\]+)"
+            r"(?:^|[\s{,])\\?[\"']?(?:(?:[A-Z0-9]{1,24}_)?(?:POSTGRES|MYSQL|MARIADB|REDIS|MONGO|AUTHELIA|SMTP|"
+            r"BITWARDEN|TRUENAS|IPMI|PIHOLE|ADMIN|ROOT|DB|API|AUTH|JWT|SESSION|ENCRYPTION|SIGNING)_"
+            r"(?:PASSWORD|PASSWD|SECRET|TOKEN|KEY)|PASSWORD|PASSPHRASE)\b[ \t]+"
+            rf"({_CLI_ARG})"
         ),
     ),
     (
@@ -149,22 +172,30 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|(?:[a-z0-9_.-]{0,48}[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
             r"|(?:пароль|пapoль|パスワード|密码)"
             r")\\?[\"']?"
-            r"[ \t]*(?:=>|[:=])[ \t]*\\?[\"']?"
-            r"([|>][+-]?[ \t]*\r?\n[ \t]+[^\r\n]{1,512}"
-            r"|(?:Token|Digest|Basic|Bearer|ApiKey|AWS4-HMAC-SHA256|OAuth|MAC)[ \t]+[^\r\n\"',}&;#]{1,512}"
-            r"|[^\s\"',}&;#\\>]{1,512})",
+            r"[ \t]*(?:=>|[:=])[ \t]*"
+            r"(?:"
+            r"([|>][+-]?[ \t]*(?:\r?\n[ \t]+[^\r\n]{0,512}){1,32}"
+            r"|(?:\r?\n[ \t]+[^\r\n:]{1,512}){1,32})"
+            r'|\\?"((?:[^"\\\r\n]|\\[^\r\n]){1,512})\\?"'
+            r"|\\?'((?:[^'\\\r\n]|\\[^\r\n]){1,512})\\?'"
+            r"|([^\r\n\"',}&;#\\>]{1,512})"
+            r")",
         ),
     ),
     (
         "netrc-inline-secret",
-        re.compile(r"(?i)\b(?:machine[ \t]+\S+[ \t]+)?login[ \t]+[^\s\"']+[ \t]+password[ \t]+([^\s\"'`,;!?]{3,256})"),
+        re.compile(
+            r"(?i)\b(?:machine[ \t]+\S+[ \t]+)?login[ \t]+[^\s\"']+[ \t]+password[ \t]+"
+            r"(\"(?:[^\"\\\r\n]|\\[^\r\n]){1,256}\"|'(?:[^'\\\r\n]|\\[^\r\n]){1,256}'|[^\s\"'`,;!?]{3,256})"
+        ),
     ),
     (
         "inline-prose-secret",
         re.compile(
             r"(?i)\b(?:password|passwort|passwd|passphrase|passcode|secret|api[_ -]?key|auth[_ -]?key|"
-            r"senha|parola|wachtwoord|haslo|hasło|losenord|lösenord|salasana)[ \t]+is[ \t]+"
-            r"(?:[:=][ \t]*)?[\"'`]?([^\s\"'`.,;!?]{4,256})",
+            r"senha|parola|wachtwoord|haslo|hasło|losenord|lösenord|salasana)[ \t]+is"
+            r"([ \t]*[:=][ \t]*|[ \t]+)"
+            r"(\"(?:[^\"\\\r\n]|\\[^\r\n]){1,256}\"|'(?:[^'\\\r\n]|\\[^\r\n]){1,256}'|[^\r\n\"'`.,;!?]{4,256})",
         ),
     ),
 )
@@ -509,14 +540,60 @@ def _is_safe_assignment_key(key_name: str) -> bool:
     return len(segs) >= 2 and segs[-1] in _SAFE_ASSIGNMENT_KEY_SUFFIXES
 
 
+def _assignment_value_span(match: re.Match[str]) -> tuple[str, int, int]:
+    """Return `(value_text, start, end)` for whichever value group matched in `inline-secret-assignment`."""
+    for grp in (2, 3, 4, 5):
+        val = match.group(grp)
+        if val is not None:
+            start, end = match.span(grp)
+            if grp == 5:
+                trimmed = val.rstrip(" \t")
+                return trimmed, start, start + len(trimmed)
+            return val, start, end
+    return "", match.start(), match.start()
+
+
+def _is_non_secret_prose(sep: str, val: str) -> bool:
+    stripped = val.strip().strip("\"'`")
+    if not stripped or stripped in _NON_SECRET_ASSIGNMENT_LITERALS:
+        return True
+    lower = stripped.lower()
+    if lower in _PROSE_NON_SECRET_WORDS:
+        return True
+    has_punct_sep = ":" in sep or "=" in sep
+    if not has_punct_sep:
+        first_word = lower.split(None, 1)[0]
+        if first_word in _PROSE_NON_SECRET_WORDS or first_word in {
+            "not",
+            "no",
+            "a",
+            "an",
+            "the",
+            "set",
+            "in",
+            "on",
+            "at",
+            "by",
+            "for",
+            "to",
+            "of",
+            "kept",
+            "held",
+            "saved",
+        }:
+            return True
+    return False
+
+
 def _find_secret_in_single_form(
     text: str,
     *,
     allowed_norm: set[str],
     allow_public_key_value: bool,
+    allow_enrollment_token_value: bool,
 ) -> str | None:
     for label, pattern in _SECRET_VALUE_PATTERNS:
-        if label == "fleet-enrollment-token" and "onetimetoken" in allowed_norm:
+        if label == "fleet-enrollment-token" and allow_enrollment_token_value:
             continue
         for match in pattern.finditer(text):
             if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
@@ -529,19 +606,22 @@ def _find_secret_in_single_form(
                     continue
             if label == "inline-secret-assignment":
                 key_name = match.group(1)
-                val = match.group(2)
+                val, _s, _e = _assignment_value_span(match)
                 norm_key = _normalize_key(key_name)
                 if (
-                    _is_safe_token_meta_value(norm_key, val)
+                    not val
+                    or _is_safe_token_meta_value(norm_key, val)
                     or _is_safe_assignment_key(key_name)
                     or norm_key in allowed_norm
                     or val in _NON_SECRET_ASSIGNMENT_LITERALS
                     or (key_name == "NOPASSWD" and val == "ALL")
                 ):
                     continue
-            if label in {"inline-prose-secret", "netrc-inline-secret"}:
-                val = match.group(1)
-                if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+            if label == "inline-prose-secret" and _is_non_secret_prose(match.group(1), match.group(2)):
+                continue
+            if label == "netrc-inline-secret":
+                val = match.group(1).strip().strip("\"'")
+                if not val or val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
                     continue
             return label
     return None
@@ -552,6 +632,7 @@ def find_secret_violation(
     *,
     allow_keys: frozenset[str] = frozenset(),
     allow_public_key_value: bool = False,
+    allow_enrollment_token_value: bool = False,
 ) -> str | None:
     """Return the first matching secret rule name if `text` looks like raw secret material."""
     allowed_norm = {_normalize_key(key) for key in allow_keys}
@@ -559,15 +640,19 @@ def find_secret_violation(
         text,
         allowed_norm=allowed_norm,
         allow_public_key_value=allow_public_key_value,
+        allow_enrollment_token_value=allow_enrollment_token_value,
     )
     if hit is not None:
         return hit
+    if text.isascii() and _NON_PLAIN_ASCII_RE.search(text) is None:
+        return None
     folded = _fold_unicode(text)
     if folded != text:
         hit = _find_secret_in_single_form(
             folded,
             allowed_norm=allowed_norm,
             allow_public_key_value=allow_public_key_value,
+            allow_enrollment_token_value=allow_enrollment_token_value,
         )
         if hit is not None:
             return hit
@@ -577,6 +662,7 @@ def find_secret_violation(
             shadow,
             allowed_norm=allowed_norm,
             allow_public_key_value=allow_public_key_value,
+            allow_enrollment_token_value=allow_enrollment_token_value,
         )
     return None
 
@@ -588,25 +674,43 @@ def _scrub_single_form(text: str) -> str:
 
             def _sub_assign(match: re.Match[str]) -> str:
                 key_name = match.group(1)
-                val = match.group(2)
+                val, s_start, s_end = _assignment_value_span(match)
                 if (
-                    _is_safe_assignment_key(key_name)
+                    not val
+                    or _is_safe_assignment_key(key_name)
                     or val in _NON_SECRET_ASSIGNMENT_LITERALS
                     or (key_name == "NOPASSWD" and val == "ALL")
                 ):
                     return match.group(0)
-                return match.group(0).replace(val, "[REDACTED]")
+                rel_start = s_start - match.start()
+                rel_end = s_end - match.start()
+                whole = match.group(0)
+                return whole[:rel_start] + "[REDACTED]" + whole[rel_end:]
 
             cleaned = pattern.sub(_sub_assign, cleaned)
-        elif label in {"inline-prose-secret", "netrc-inline-secret"}:
+        elif label == "inline-prose-secret":
 
             def _sub_prose(match: re.Match[str]) -> str:
-                val = match.group(1)
-                if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+                if _is_non_secret_prose(match.group(1), match.group(2)):
                     return match.group(0)
-                return match.group(0).replace(val, "[REDACTED]")
+                rel_start = match.start(2) - match.start()
+                rel_end = match.end(2) - match.start()
+                whole = match.group(0)
+                return whole[:rel_start] + "[REDACTED]" + whole[rel_end:]
 
             cleaned = pattern.sub(_sub_prose, cleaned)
+        elif label == "netrc-inline-secret":
+
+            def _sub_netrc(match: re.Match[str]) -> str:
+                val = match.group(1).strip().strip("\"'")
+                if not val or val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+                    return match.group(0)
+                rel_start = match.start(1) - match.start()
+                rel_end = match.end(1) - match.start()
+                whole = match.group(0)
+                return whole[:rel_start] + "[REDACTED]" + whole[rel_end:]
+
+            cleaned = pattern.sub(_sub_netrc, cleaned)
         elif label == "basic-auth-header":
             cleaned = pattern.sub(
                 lambda m: "[REDACTED]" if _looks_like_basic_auth_payload(m.group(1)) else m.group(0),
@@ -694,7 +798,9 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
                                 orig_end = orig_end + nested.end() - 1
         if decoded is None:
             decoded = ch
-        folded = " " if len(decoded) == 1 and ord(decoded) < 0x20 else _fold_unicode(decoded)
+        folded = (
+            " " if len(decoded) == 1 and ord(decoded) < 0x20 and decoded not in ("\n", "\r") else _fold_unicode(decoded)
+        )
         for out_ch in folded:
             chars.append(out_ch)
             spans.append((i, orig_end))
@@ -704,8 +810,10 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
 
 def _scrub_shadow_spans(text: str) -> str:
     """Scrub secret spans detected on the escape-decoded + Unicode-folded shadow view back into `text`."""
+    if text.isascii() and _NON_PLAIN_ASCII_RE.search(text) is None:
+        return text
     shadow, spans = _build_shadow_view(text)
-    if not shadow:
+    if not shadow or shadow == text:
         return text
     intervals: list[tuple[int, int]] = []
     for label, pattern in _SECRET_VALUE_PATTERNS:
@@ -718,17 +826,21 @@ def _scrub_shadow_spans(text: str) -> str:
                     continue
             if label == "inline-secret-assignment":
                 key_name = match.group(1)
-                val = match.group(2)
+                val, s_start, s_end = _assignment_value_span(match)
                 if (
-                    _is_safe_assignment_key(key_name)
+                    not val
+                    or _is_safe_assignment_key(key_name)
                     or val in _NON_SECRET_ASSIGNMENT_LITERALS
                     or (key_name == "NOPASSWD" and val == "ALL")
                 ):
                     continue
+            elif label == "inline-prose-secret":
+                if _is_non_secret_prose(match.group(1), match.group(2)):
+                    continue
                 s_start, s_end = match.span(2)
-            elif label in {"inline-prose-secret", "netrc-inline-secret"}:
-                val = match.group(1)
-                if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+            elif label == "netrc-inline-secret":
+                val = match.group(1).strip().strip("\"'")
+                if not val or val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
                     continue
                 s_start, s_end = match.span(1)
             else:
@@ -773,11 +885,27 @@ def scrub_secrets_in_text(text: str) -> str:
     return cleaned
 
 
-def scrub_identifier(raw: object) -> str:
-    """Safely format an untrusted identifier before quoting, redacting raw secret inputs upfront."""
-    if isinstance(raw, str) and find_secret_violation(raw) is not None:
-        return "'[REDACTED]'"
-    return scrub_secrets_in_text(repr(raw))
+def scrub_untrusted_name(raw: object, *, max_len: int = 128) -> str:
+    """Sanitize an untrusted tool/method/action identifier by redacting the entire string if secret-bearing."""
+    text = str(raw)
+    if len(text) > max_len:
+        return "[OVERSIZED_IDENTIFIER]"
+    if find_secret_violation(text) is not None:
+        return "[REDACTED]"
+    return text
+
+
+def scrub_identifier(raw: object, *, max_len: int = 128) -> str:
+    """Safely format an untrusted identifier before quoting, redacting raw secret or oversized inputs upfront."""
+    if isinstance(raw, str):
+        if len(raw) > max_len:
+            return "'[OVERSIZED_IDENTIFIER]'"
+        if find_secret_violation(raw) is not None:
+            return "'[REDACTED]'"
+    rendered = repr(raw)
+    if len(rendered) > max_len + 2:
+        return "'[OVERSIZED_IDENTIFIER]'"
+    return scrub_secrets_in_text(rendered)
 
 
 def scrub_loc_segment(part: object, *, max_len: int = 128) -> str | int:

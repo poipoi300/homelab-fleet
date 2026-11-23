@@ -87,11 +87,26 @@ class ProfilesState(BaseModel):
 class ResolveProfileInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    profile_id: str
+    profile_id: str = Field(max_length=63)
     mixin_ids: list[str] = Field(default_factory=list)
     overrides: dict[str, JsonValue] = Field(default_factory=dict)
     params: dict[str, str | int | bool] = Field(default_factory=dict)
-    node_id: str = "preview-node"
+    node_id: str = Field(default="preview-node", max_length=63)
+
+    @field_validator("profile_id")
+    @classmethod
+    def _check_profile_id(cls, value: str) -> str:
+        return validate_slug(value, "profile_id")
+
+    @field_validator("node_id")
+    @classmethod
+    def _check_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_id")
+
+    @field_validator("mixin_ids")
+    @classmethod
+    def _check_mixin_ids(cls, values: list[str]) -> list[str]:
+        return [validate_slug(item, "mixin_id") for item in values]
 
 
 class UpsertProfileInput(BaseModel):
@@ -109,8 +124,13 @@ class UpsertMixinInput(BaseModel):
 class BuildUsbBundleInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    node_id: str = Field(json_schema_extra=ui(bind="node"))
+    node_id: str = Field(max_length=63, json_schema_extra=ui(bind="node"))
     bundle: BundleRequest
+
+    @field_validator("node_id")
+    @classmethod
+    def _check_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_id")
 
 
 class RedeemEnrollmentInput(BaseModel):
@@ -155,7 +175,7 @@ class EnrollmentRedeemResult(BaseModel):
 class RevokeEnrollmentInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    token_id: str = Field(min_length=8)
+    token_id: str = Field(min_length=8, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{7,63}$")
 
 
 class ResetEnrollmentInput(BaseModel):

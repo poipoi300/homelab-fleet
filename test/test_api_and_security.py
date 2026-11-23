@@ -980,3 +980,29 @@ def test_enroll_body_size_limit_early_rate_limit_no_redos_and_attached_cli_secre
         db_bytes = (app_data / "fleet.sqlite").read_bytes()
         for _text, marker in smuggle_cases:
             assert marker.encode("utf-8") not in db_bytes
+
+        # 5. Secret-bearing or oversized IDs on delete/simulate/revoke fail fast with 422 and zero echo
+        for endpoint, payload in (
+            (
+                "/api/services/topology/actions/delete-node",
+                {"draft_id": "smuggle-bd2", "node_id": "htpasswd -b /etc/h admin Hunter2IdLeak"},
+            ),
+            (
+                "/api/services/topology/actions/delete-edge",
+                {"draft_id": "smuggle-bd2", "edge_id": "password: correct horse battery staple"},
+            ),
+            (
+                "/api/services/planner/actions/simulate",
+                {"draft_id": "a" * 200_000},
+            ),
+            (
+                "/api/services/profiles/actions/revoke-enrollment",
+                {"token_id": "htpasswd -b /etc/h admin Hunter2RevokeLeak"},
+            ),
+        ):
+            t_id = time.perf_counter()
+            r_id = client.post(endpoint, json=payload)
+            assert r_id.status_code == 422, f"{endpoint} returned {r_id.status_code}: {r_id.text}"
+            assert (time.perf_counter() - t_id) < 0.5
+            for leak in ("Hunter2IdLeak", "Hunter2RevokeLeak", "battery", "staple"):
+                assert leak not in r_id.text

@@ -1007,26 +1007,81 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     assert uid_log.read_text(encoding="utf-8").strip() == "300"
     merged_keys = ssh_payload_log.read_text(encoding="utf-8")
     assert existing_key in merged_keys and DUMMY_PUBKEY in merged_keys
-    # Enrollment runs AFTER read-only user.query and BEFORE network/user mutations!
+    # Appliance mutations complete BEFORE burning the one-time enrollment token (SPEC §6 retryability)!
     order = call_order_log.read_text(encoding="utf-8").splitlines()
-    assert order == ["midclt:user.query", "curl", "midclt:network.configuration.update", "midclt:user.update"]
+    assert order == ["midclt:user.query", "midclt:network.configuration.update", "midclt:user.update", "curl"]
     assert ("enr_tok_" + "D" * 32) in curl_stdin_log.read_text(encoding="utf-8")
+    assert not (bundle_dir / "enrollment.json").exists()
 
-    # Live stub test 2: failing enrollment aborts BEFORE mutating TrueNAS network or SSH keys!
-    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
-    call_order_log.unlink()
-    curl_stub.write_text(f'#!/usr/bin/env bash\necho "curl-fail" >> "{call_order_log}"\nexit 22\n', encoding="utf-8")
-    res_enroll_fail = subprocess.run(
+    # Re-running after enrollment.json was consumed prints a clear recovery message instead of silent exit
+    res_missing_enroll = subprocess.run(
         ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
         env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
         capture_output=True,
         text=True,
         check=False,
     )
-    assert res_enroll_fail.returncode != 0
-    assert call_order_log.read_text(encoding="utf-8").splitlines() == ["midclt:user.query", "curl-fail"]
+    assert res_missing_enroll.returncode != 0
+    assert "profiles.reset-enrollment" in res_missing_enroll.stderr
+
+    # Live stub test 2: failed midclt network.configuration.update leaves enrollment.json intact & retryable!
+    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
+    call_order_log.unlink()
+    midclt_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "midclt:$2" >> "{call_order_log}"\n'
+        'if [[ "$2" == "user.query" ]]; then\n'
+        f'  printf \'[{{"id": 300, "username": "truenas_admin", "sshpubkey": "{existing_key}"}}]\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$2" == "network.configuration.update" ]]; then exit 1; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    res_net_fail = subprocess.run(
+        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_net_fail.returncode != 0
+    assert call_order_log.read_text(encoding="utf-8").splitlines() == [
+        "midclt:user.query",
+        "midclt:network.configuration.update",
+    ]
+    assert (bundle_dir / "enrollment.json").exists(), "enrollment.json must stay intact for retry when midclt fails"
+
+    # Fixing midclt and re-running the exact same bundle succeeds end-to-end without re-minting the USB!
+    call_order_log.unlink()
+    midclt_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "midclt:$2" >> "{call_order_log}"\n'
+        'if [[ "$2" == "user.query" ]]; then\n'
+        f'  printf \'[{{"id": 300, "username": "truenas_admin", "sshpubkey": "{existing_key}"}}]\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    res_retry_ok = subprocess.run(
+        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_retry_ok.returncode == 0, res_retry_ok.stderr
+    assert call_order_log.read_text(encoding="utf-8").splitlines() == [
+        "midclt:user.query",
+        "midclt:network.configuration.update",
+        "midclt:user.update",
+        "curl",
+    ]
+    assert not (bundle_dir / "enrollment.json").exists()
 
     # Live stub test 3: tampered bundle file fails SHA256SUMS check BEFORE any midclt or curl call!
+    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
     call_order_log.unlink()
     (bundle_dir / "truenas-seed.json").write_text(bundle.files["truenas-seed.json"] + " ", encoding="utf-8")
     res_tamper = subprocess.run(
@@ -1052,6 +1107,12 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     )
     assert res_fail.returncode != 0
     assert "Traceback" not in res_fail.stderr
+
+    # scan_bundle_for_secrets rejects embedded enr_tok_* values inside shell scripts (only enrollment.json allows value)
+    leaked_files = dict(bundle.files)
+    leaked_files["bootstrap/register-blade.sh"] += "\n# enr_tok_" + "E" * 32 + "\n"
+    with pytest.raises(BundleSecurityError, match="fleet-enrollment-token"):
+        scan_bundle_for_secrets(leaked_files)
 
 
 def test_truenas_allowlist_t3_override_sync_and_register_blade_non_json_safety(tmp_path: Path) -> None:

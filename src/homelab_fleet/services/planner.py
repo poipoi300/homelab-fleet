@@ -8,14 +8,14 @@ import secrets
 import time
 from typing import TYPE_CHECKING, ClassVar, override
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
 from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier
-from homelab_fleet.domain.topology import Draft, TopologyGraph
+from homelab_fleet.domain.topology import Draft, TopologyGraph, validate_slug
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
@@ -56,21 +56,32 @@ class PlanApplied(Event):
 class SimulateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class MintApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
     expected_topology_hash: str = Field(
         pattern=r"^[0-9a-f]{64}$",
         json_schema_extra=ui(format="code", help="Reviewed topology_hash from `planner.simulate`."),
     )
     expected_plan_id: str | None = Field(
         default=None,
+        max_length=128,
         json_schema_extra=ui(format="code", help="Optional reviewed plan_id from `planner.simulate`."),
     )
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class ApprovalReceipt(BaseModel):
@@ -86,22 +97,29 @@ class ApprovalReceipt(BaseModel):
 class ApplyPlanInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    draft_id: str = Field(json_schema_extra=ui(bind="draft"))
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
     expected_topology_hash: str = Field(
         pattern=r"^[0-9a-f]{64}$",
         json_schema_extra=ui(format="code", help="Reviewed topology_hash from `planner.simulate`."),
     )
     expected_plan_id: str | None = Field(
         default=None,
+        max_length=128,
         json_schema_extra=ui(format="code", help="Optional reviewed plan_id from `planner.simulate`."),
     )
     approval_token: str | None = Field(
         default=None,
+        max_length=256,
         json_schema_extra=ui(
             widget="secret",
             help="Required for high or control_plane_critical plans.",
         ),
     )
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
 
 
 class ApplyResult(BaseModel):

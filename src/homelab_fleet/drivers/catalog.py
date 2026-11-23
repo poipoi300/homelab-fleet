@@ -357,7 +357,13 @@ def discover_forge_projects(
                     )
                 continue
             raw_schema = data.get("schema")
-            if raw_schema is not None and (isinstance(raw_schema, bool) or raw_schema != 1):
+            if raw_schema is None:
+                if warnings is not None:
+                    warnings.append(
+                        f"skipped manifest missing integer schema = 1: {_sanitize_source_path(manifest_path)}"
+                    )
+                continue
+            if type(raw_schema) is not int or raw_schema != 1:
                 if warnings is not None:
                     warnings.append(
                         f"skipped manifest with unsupported schema version {raw_schema!r}: "
@@ -389,10 +395,21 @@ def discover_forge_projects(
                 continue
             for svc in services:
                 if not isinstance(svc, dict) or not isinstance(svc.get("id"), str):
+                    if warnings is not None:
+                        warnings.append(
+                            "skipped malformed service entry missing string id in "
+                            f"{_sanitize_source_path(manifest_path)}"
+                        )
                     continue
                 port_cfg = svc.get("port")
                 port = _extract_port(port_cfg)
                 if port is None:
+                    if warnings is not None:
+                        safe_svc_warn = _safe_id_part(svc["id"])
+                        warnings.append(
+                            f"skipped service {safe_proj_part}/{safe_svc_warn} with unsupported or missing port "
+                            f"configuration in {_sanitize_source_path(manifest_path)}"
+                        )
                     continue
                 svc_id = svc["id"]
                 safe_svc_part = _safe_id_part(svc_id)
