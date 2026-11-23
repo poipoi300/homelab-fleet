@@ -2017,7 +2017,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       />,
     );
     const vlanInput = screen.getByLabelText("Vlans") as HTMLInputElement;
-    fireEvent.change(vlanInput, { target: { value: "1, INVALID, 10, 20" } });
+    fireEvent.change(vlanInput, { target: { value: "1, INVALID, 10abc, 10, 20" } });
     fireEvent.blur(vlanInput);
     expect(vlanInput.value).toBe("1, 10, 20");
     expect(onArrayChange).toHaveBeenCalledWith({ vlans: [1, 10, 20], weights: [1.5] });
@@ -2026,5 +2026,150 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.blur(weightInput);
     expect(weightInput.value).toBe("1.5, 2.5");
     expect(onArrayChange).toHaveBeenCalledWith({ vlans: [1, 10, 20], weights: [1.5, 2.5] });
+  });
+
+  test("Round 10 fixes: delayed 50ms WS topology patch preserves matching simulated plan and theme does not self-persist on mount", async () => {
+    // 1. Theme does not self-persist to localStorage on initial mount until user toggles
+    window.localStorage.removeItem("homelab-fleet-theme");
+    render(
+      <App
+        initialStates={SAMPLE_STATES}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{}}
+        disableLiveFetch
+      />,
+    );
+    expect(window.localStorage.getItem("homelab-fleet-theme")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Toggle color theme"));
+    expect(window.localStorage.getItem("homelab-fleet-theme")).not.toBeNull();
+    cleanup();
+
+    // 2. Delayed 50ms WS patch matching the freshly simulated plan's topology_hash preserves the plan (zero false stale alert!)
+    let wsDelayed: {
+      onopen: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      readyState: number;
+      send: ReturnType<typeof mock>;
+      close: ReturnType<typeof mock>;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsR10 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {});
+      constructor() {
+        wsDelayed = this;
+      }
+    } as unknown as typeof WebSocket;
+
+    const hashBefore = "a".repeat(64);
+    const hashAfterEdit = "c".repeat(64);
+    const hashLaterEdit = "d".repeat(64);
+    const draftBefore = {
+      draft_id: "fast-race",
+      title: "Fast Race",
+      base_revision: 1,
+      source: "ui",
+      created_at: 100,
+      topology_hash: hashBefore,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: SAMPLE_NODES, edges: [] },
+    };
+    const planAfterEdit = {
+      plan_id: "plan-fast-race-cccccccc",
+      draft_id: "fast-race",
+      base_revision: 1,
+      committed_revision: 1,
+      generated_at: 160,
+      topology_hash: hashAfterEdit,
+      diagnostics: [],
+      blocked: false,
+      cut_vertices: [],
+      highest_risk: "low",
+      phases: [],
+    };
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (url.includes("/actions/simulate")) {
+        return new Response(JSON.stringify(planAfterEdit), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsDelayed).not.toBeNull());
+    act(() => {
+      wsDelayed?.onopen?.();
+      wsDelayed?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 1,
+                  racks: [],
+                  nodes: SAMPLE_NODES,
+                  edges: [],
+                },
+                drafts: [draftBefore],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            { service: "profiles", rev: 1, state: { profiles: [], mixins: [] } },
+          ],
+        }),
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByText("plan-fast-race-cccccccc")).toBeTruthy());
+
+    // Delayed 50ms WS topology patch arrives for the exact edit just simulated (hashAfterEdit) -> MUST preserve plan!
+    act(() => {
+      wsDelayed?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "replace", path: "/drafts/0/topology_hash", value: hashAfterEdit }],
+          },
+        }),
+      });
+    });
+    expect(screen.getByText("plan-fast-race-cccccccc")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // A genuine subsequent edit (hashLaterEdit) MUST still invalidate the plan and show stale warning!
+    act(() => {
+      wsDelayed?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 3,
+            ops: [{ op: "replace", path: "/drafts/0/topology_hash", value: hashLaterEdit }],
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("plan-fast-race-cccccccc")).toBeNull());
+    expect(screen.getByRole("alert").textContent).toContain("changed after the last plan run");
   });
 });

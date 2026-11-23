@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from homelab_fleet.domain.secrets import assert_no_inline_secrets
 from homelab_fleet.domain.topology import NodeKind, SocketSpec
 from homelab_fleet.domain.ui import ui
 
@@ -61,3 +62,8 @@ class DiscoveredService(BaseModel):
     health_path: str | None = None
     forge_project_id: str | None = None
     source_path: str = Field(json_schema_extra=ui(format="path"))
+
+    @model_validator(mode="after")
+    def _check_no_secrets(self) -> DiscoveredService:
+        assert_no_inline_secrets(self.model_dump(mode="python"), "discovered_service")
+        return self

@@ -566,6 +566,22 @@ class Database:
                 token_id = str(row["token_id"])
                 stored_wg = False
                 if wireguard_public_key is not None:
+                    async with self._connection.execute(
+                        "SELECT value FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                        (node_id,),
+                    ) as existing_wg_cursor:
+                        existing_wg_row = await existing_wg_cursor.fetchone()
+                    if existing_wg_row is not None:
+                        existing_doc = json.loads(existing_wg_row["value"])
+                        existing_key = (
+                            existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
+                        )
+                        if isinstance(existing_key, str) and existing_key != wireguard_public_key:
+                            raise EnrollmentError(
+                                f"node {node_id!r} already has a bound WireGuard identity and cannot be "
+                                "silently re-bound by enrollment",
+                                status=409,
+                            )
                     record = json.dumps(
                         {
                             "node_id": node_id,

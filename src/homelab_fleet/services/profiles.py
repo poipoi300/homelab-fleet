@@ -552,6 +552,18 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             )
         resolved, node_id = await self._resolve_for_node(request.node_id)
         node = self._topology.committed.node_map()[node_id]
+        if node.lifecycle == "decommissioned":
+            raise ActionError(
+                f"cannot mint USB enrollment bundle for decommissioned node {node.id!r}",
+                status=409,
+            )
+        ctx = current_invocation()
+        if ctx is not None and ctx.channel == "mcp" and node.lifecycle == "live":
+            raise ActionError(
+                f"cannot mint USB enrollment bundle for live node {node.id!r} over MCP; "
+                "use interactive UI/CLI or target a planned node",
+                status=403,
+            )
         now = time.time()
         token_id = f"enr-{secrets.token_hex(8)}"
         raw_token = secrets.token_urlsafe(32)

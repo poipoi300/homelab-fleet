@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from homelab_fleet.core.descriptors import describe
 from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.core.service import TIER_ORDER, ActionError, CapabilityTier
+from homelab_fleet.domain.secrets import scrub_secrets_in_text
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -210,11 +211,12 @@ class FleetMcpServer:
                     },
                 }
             except ActionError as error:
+                safe_msg = scrub_secrets_in_text(error.message)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"[HTTP {error.status}] {error.message}"}],
+                        "content": [{"type": "text", "text": f"[HTTP {error.status}] {safe_msg}"}],
                         "isError": True,
                     },
                 }

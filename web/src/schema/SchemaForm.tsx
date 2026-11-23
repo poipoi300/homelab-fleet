@@ -109,8 +109,8 @@ function ArrayFieldControl({
       .filter(Boolean);
     if (itemType === "integer") {
       const nums = rawParts
-        .map((part) => Number.parseInt(part, 10))
-        .filter((num) => !Number.isNaN(num));
+        .filter((part) => /^-?\d+$/.test(part))
+        .map((part) => Number.parseInt(part, 10));
       setDraft(nums.join(", "));
       onChange(nums);
       return;

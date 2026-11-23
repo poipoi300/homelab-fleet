@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+import unicodedata
 from typing import Any
 
 from pydantic import JsonValue
@@ -23,22 +24,26 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,})"
         ),
     ),
-    ("slack-token", re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("slack-token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}")),
     ("telegram-bot-token", re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}")),
-    ("anthropic-key", re.compile(r"(?<![A-Za-z0-9-])sk-ant-[A-Za-z0-9_-]{16,}")),
-    ("openai-key", re.compile(r"(?<![A-Za-z0-9-])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
-    ("xai-key", re.compile(r"(?<![A-Za-z0-9-])xai-[A-Za-z0-9_-]{16,}")),
-    ("github-pat", re.compile(r"(?<![A-Za-z0-9-])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}")),
-    ("aws-access-key", re.compile(r"(?<![A-Za-z0-9-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
-    ("google-api-key", re.compile(r"(?<![A-Za-z0-9-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
-    ("op-service-token", re.compile(r"(?<![A-Za-z0-9-])op_service_account_[A-Za-z0-9_-]{12,}")),
+    ("anthropic-key", re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{16,}")),
+    ("openai-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
+    ("xai-key", re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_-]{16,}")),
+    ("github-pat", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}")),
+    ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
+    ("op-service-token", re.compile(r"(?<![A-Za-z0-9])op_service_account_[A-Za-z0-9_-]{12,}")),
+    (
+        "age-secret-key",
+        re.compile(r"(?i)(?<![A-Za-z0-9])AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}(?![A-Za-z0-9])"),
+    ),
     (
         "bearer-header",
         re.compile(r"(?i)(?:Authorization\s*:\s*Bearer\s+\S+|(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,})"),
     ),
     ("basic-auth-header", _BASIC_AUTH_RE),
-    ("truenas-api-key", re.compile(r"(?<![A-Za-z0-9_-])[1-9][0-9]{0,4}-[A-Za-z0-9]{40,}(?![A-Za-z0-9])")),
-    ("jwt-token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("truenas-api-key", re.compile(r"(?<![A-Za-z0-9])[1-9][0-9]{0,4}-[A-Za-z0-9]{40,}(?![A-Za-z0-9])")),
+    ("jwt-token", re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     (
         "password-hash",
         re.compile(
@@ -59,13 +64,18 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cli-inline-password",
         re.compile(
             r"(?i)\b(?:"
-            r"ipmitool\b[^\r\n]*?-P\s+\S+"
+            r"ipmitool\b[^\r\n]*?-P\s*\S+"
             r"|mysql\b[^\r\n]*?-p[^\s]+"
             r"|sshpass\b[^\r\n]*?-p\s*\S+"
             r"|curl\b[^\r\n]*?(?:-u|--user)(?:\s+|=)[^\s:]+:[^\s]+"
             r"|wg\s+set\b[^\r\n]*?\b(?:private-key|preshared-key)\s+\S+"
             r"|smbclient\b[^\r\n]*?(?:-U|--user)(?:\s+|=)[^\s%]+%[^\s]+"
             r"|pihole\b[^\r\n]*?(?:\bsetpassword\b\s+\S+|-a\s+-p\s+\S+)"
+            r"|redis-cli\b[^\r\n]*?(?:-a|--pass)\s*\S+"
+            r"|docker\s+login\b[^\r\n]*?(?:-p|--password)(?:\s+|=)\S+"
+            r"|htpasswd\b[^\r\n]*?-[a-zA-Z]*b[a-zA-Z]*\s+(?:\S+\s+){1,2}\S+"
+            r"|(?:echo|printf)\b[^\r\n]*?:[^\s|'\"]+[^\r\n]*\|\s*(?:sudo\s+)?chpasswd\b"
+            r"|snmp(?:walk|get|set|bulkwalk)\b[^\r\n]*?-c\s*\S+"
             r")"
         ),
     ),
@@ -73,10 +83,10 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;#])[\"']?([a-z0-9_.-]*?(?:password|passwd|passphrase|private[_-]?key|priv[_-]?key|"
+            r"(?im)(?:^|[\s{,&?;#])\\?[\"']?([a-z0-9_.-]*?(?:password|passwd|passphrase|private[_-]?key|priv[_-]?key|"
             r"preshared[_-]?key|api[_-]?key|token|secret|credentials?|bearer|master[_-]?key|webpassword|"
-            r"(?:^|[_.-])(?:pass|pwd|pw)))[\"']?"
-            r"\s*[:=]\s*[\"']?([^\s\"',}&;#]+)",
+            r"(?:^|[_.-])(?:pass|pwd|pw)))\\?[\"']?"
+            r"\s*[:=]\s*\\?[\"']?([^\s\"',}&;#\\]+)",
         ),
     ),
 )
@@ -210,14 +220,12 @@ def _looks_like_basic_auth_payload(payload: str) -> bool:
     return ":" in decoded or len(raw) >= 16
 
 
-def find_secret_violation(
+def _find_secret_in_single_form(
     text: str,
     *,
-    allow_keys: frozenset[str] = frozenset(),
-    allow_public_key_value: bool = False,
+    allowed_norm: set[str],
+    allow_public_key_value: bool,
 ) -> str | None:
-    """Return the first matching secret rule name if `text` looks like raw secret material."""
-    allowed_norm = {_normalize_key(key) for key in allow_keys}
     for label, pattern in _SECRET_VALUE_PATTERNS:
         for match in pattern.finditer(text):
             if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
@@ -243,6 +251,65 @@ def find_secret_violation(
     return None
 
 
+def find_secret_violation(
+    text: str,
+    *,
+    allow_keys: frozenset[str] = frozenset(),
+    allow_public_key_value: bool = False,
+) -> str | None:
+    """Return the first matching secret rule name if `text` looks like raw secret material."""
+    allowed_norm = {_normalize_key(key) for key in allow_keys}
+    hit = _find_secret_in_single_form(
+        text,
+        allowed_norm=allowed_norm,
+        allow_public_key_value=allow_public_key_value,
+    )
+    if hit is not None:
+        return hit
+    if not text.isascii():
+        nfkc = unicodedata.normalize("NFKC", text)
+        if nfkc != text:
+            return _find_secret_in_single_form(
+                nfkc,
+                allowed_norm=allowed_norm,
+                allow_public_key_value=allow_public_key_value,
+            )
+    return None
+
+
+def scrub_secrets_in_text(text: str) -> str:
+    """Replace any secret-shaped spans inside an error or log message with `[REDACTED]`."""
+    cleaned = text
+    for label, pattern in _SECRET_VALUE_PATTERNS:
+        if label == "inline-secret-assignment":
+
+            def _sub_assign(match: re.Match[str]) -> str:
+                key_name = match.group(1)
+                val = match.group(2)
+                if val in _NON_SECRET_ASSIGNMENT_LITERALS or (key_name == "NOPASSWD" and val == "ALL"):
+                    return match.group(0)
+                return match.group(0).replace(val, "[REDACTED]")
+
+            cleaned = pattern.sub(_sub_assign, cleaned)
+        elif label == "basic-auth-header":
+            cleaned = pattern.sub(
+                lambda m: "[REDACTED]" if _looks_like_basic_auth_payload(m.group(1)) else m.group(0),
+                cleaned,
+            )
+        elif label == "raw-base64-key":
+
+            def _sub_b64(match: re.Match[str], source: str = cleaned) -> str:
+                prefix = source[: match.start()]
+                if _SSH_PUBKEY_PREFIX_RE.search(prefix) is not None:
+                    return match.group(0)
+                return "[REDACTED]"
+
+            cleaned = pattern.sub(_sub_b64, cleaned)
+        else:
+            cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
 def assert_no_inline_secrets(
     value: Any,
     path: str = "value",
@@ -250,7 +317,7 @@ def assert_no_inline_secrets(
     allow_keys: frozenset[str] = frozenset(),
     allow_public_key_value: bool = False,
 ) -> None:
-    """Recursively reject raw secret values and sensitive plaintext keys in structured data."""
+    """Recursively reject raw secret values, secret-bearing dict keys, and sensitive plaintext keys."""
     if is_secret_ref_dict(value):
         hit = find_secret_violation(value["ref"], allow_keys=allow_keys)
         if hit is not None:
@@ -269,6 +336,9 @@ def assert_no_inline_secrets(
         allowed_norm = {_normalize_key(key) for key in allow_keys}
         for key, item in value.items():
             key_str = str(key)
+            key_hit = find_secret_violation(key_str, allow_keys=allow_keys)
+            if key_hit is not None:
+                raise ValueError(f"{path} contains a key with raw secret material ({key_hit}); use a SecretRef instead")
             norm_key = _normalize_key(key_str)
             child_path = f"{path}.{key_str}" if path else key_str
             if key_str in allow_keys or norm_key in allowed_norm:
@@ -307,7 +377,7 @@ def assert_no_inline_secrets(
 
 
 def redact_sensitive(value: JsonValue, *, allow_public_key_value: bool = False) -> JsonValue:
-    """Replace sensitive key values and secret-shaped strings with `[REDACTED]`."""
+    """Replace sensitive key values, secret-bearing keys, and secret-shaped strings with `[REDACTED]`."""
     if is_secret_ref_dict(value):
         assert isinstance(value, dict)
         ref = str(value["ref"])
@@ -322,6 +392,9 @@ def redact_sensitive(value: JsonValue, *, allow_public_key_value: bool = False) 
     if isinstance(value, dict):
         redacted: dict[str, JsonValue] = {}
         for key, item in value.items():
+            if find_secret_violation(key) is not None:
+                redacted["[REDACTED]"] = "[REDACTED]"
+                continue
             norm_key = _normalize_key(key)
             if norm_key in _SAFE_TOKEN_META_KEYS and not _is_safe_token_meta_value(norm_key, item):
                 redacted[key] = "[REDACTED]"

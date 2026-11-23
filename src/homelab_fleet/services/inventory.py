@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, override
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
+from homelab_fleet.domain.secrets import scrub_secrets_in_text
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     CanvasPosition,
@@ -194,5 +195,8 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 ),
             )
         except ValidationError as error:
-            raise ActionError(f"cannot import discovered services into draft: {error}", status=422) from error
+            raise ActionError(
+                f"cannot import discovered services into draft: {scrub_secrets_in_text(str(error))}",
+                status=422,
+            ) from error
         return await self._topology.save_draft(draft, create_only=True)

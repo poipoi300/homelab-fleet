@@ -311,7 +311,7 @@ def find_cut_vertices(graph: TopologyGraph) -> list[str]:
     return sorted(articulation)
 
 
-_IDENTITY_PROFILE_SYNC_FIELDS: frozenset[str] = frozenset({"management_ip", "hostname"})
+_IDENTITY_PROFILE_SYNC_FIELDS: frozenset[str] = frozenset({"management_ip", "hostname", "os_family", "ssh_user"})
 _PROFILE_CONFIG_SYNC_FIELDS: tuple[str, ...] = (
     "management_ip",
     "hostname",

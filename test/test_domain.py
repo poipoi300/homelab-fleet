@@ -2454,3 +2454,125 @@ def test_round9_secret_coverage_profile_text_override_sync_and_url_dns() -> None
     assert DnsRecordEdgeData(fqdn="App.Home.Arpa.").fqdn == "app.home.arpa"
     with pytest.raises(ValueError, match="RFC 1123"):
         DnsRecordEdgeData(fqdn="bad fqdn/slash")
+
+
+def test_round10_dict_key_secrets_cli_patterns_typed_config_bundle_and_scrub() -> None:
+    """Verify R10 fixes: dict-key secrets, hyphen tokens, CLI/NFKC/JSON patterns, and USB config precedence."""
+    import json
+
+    from pydantic import JsonValue
+
+    from homelab_fleet.domain.provisioning import _cidata_copy_script
+    from homelab_fleet.domain.secrets import (
+        assert_no_inline_secrets,
+        find_secret_violation,
+        redact_sensitive,
+        scrub_secrets_in_text,
+    )
+    from homelab_fleet.domain.topology import AuthPolicyEdgeData
+
+    raw_wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
+    truenas_key = "1-" + "Ab3Cd4Ef5Gh6Ij7K" * 4
+    yescrypt = "$y$j9T$AbCdEfGhIjKlMnOpQrStUv$1234567890abcdefghijklmnopqrstuvwxYZ0123456"
+    age_key = "AGE-SECRET-KEY-1" + "Q" * 58
+
+    # 1. Secret-bearing dict keys (even with null values or nested inside lists) rejected & redacted
+    key_payloads: tuple[JsonValue, ...] = (
+        {raw_wg_priv: True},
+        {truenas_key: 1},
+        {yescrypt: "x"},
+        {"password=hunter2": None},
+        {"hardware": {"nics": [{"id": "sfp0", raw_wg_priv: 1}]}},
+    )
+    for payload in key_payloads:
+        with pytest.raises(ValueError, match="raw secret material"):
+            assert_no_inline_secrets(payload, "overrides")
+        redacted = redact_sensitive(payload)
+        assert raw_wg_priv not in str(redacted)
+        assert truenas_key not in str(redacted)
+        assert yescrypt not in str(redacted)
+        assert "hunter2" not in str(redacted)
+
+    # 2. Hyphen-prefixed tokens, expanded CLI flags, AGE keys, JSON-escaped, and fullwidth Unicode NFKC
+    for sample in (
+        "lab-sk-ant-1234567890abcdef",
+        "proj-ghp_1234567890abcdefghijklmnop",
+        "ipmitool -I lanplus -H 192.168.2.5 -U ADMIN -PADMIN power status",
+        "redis-cli -h 127.0.0.1 -a hunter2 ping",
+        "docker login -u operator -p hunter2 ghcr.io",
+        "htpasswd -nb admin hunter2",
+        "echo 'admin:hunter2' | chpasswd",
+        "snmpwalk -v2c -c s3cretcomm 192.168.2.20",
+        age_key,
+        '{\\"password\\": \\"hunter2\\"}',
+        "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44=hunter2",
+    ):
+        assert find_secret_violation(sample) is not None, f"missed R10 secret sample: {sample}"
+
+    scrubbed = scrub_secrets_in_text(f"err: key lab-sk-ant-1234567890abcdef and {raw_wg_priv}")
+    assert "sk-ant-" not in scrubbed and raw_wg_priv not in scrubbed and "[REDACTED]" in scrubbed
+
+    # 3. Typed node.config (os_family, ssh_user) cannot silently diverge from base profile in planner OR USB bundles
+    base = default_topology()
+    vm_bad = FleetNode(
+        id="vm-worker-1",
+        label="Worker VM",
+        lifecycle="planned",
+        profile_id="ubuntu-server-base",
+        config=LinuxHostConfig(
+            hostname="vm-worker-1",
+            os_family="debian",
+            management_ip="192.168.2.61",
+            ssh_user="root",
+            host_node_id="truenas-r1-c1",
+        ),
+    )
+    vm_plan = build_plan(
+        base,
+        Draft(
+            draft_id="vm-mismatch",
+            title="Mismatched VM config",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=[*base.nodes, vm_bad], edges=base.edges),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert vm_plan.blocked is True
+    mismatch_msgs = [d.message for d in vm_plan.diagnostics if d.code == "PROFILE_CONFIG_MISMATCH"]
+    assert any("os_family" in m for m in mismatch_msgs)
+    assert any("ssh_user" in m for m in mismatch_msgs)
+
+    resolved_base_ubuntu = resolve_profile(
+        "ubuntu-server-base",
+        default_profiles(),
+        default_mixins(),
+        defaults=node_kind_defaults("linux_host"),
+    )
+    req = BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA)
+    ticket_vm = EnrollmentTicket(
+        token_id="enr-vm-r10",
+        node_id="vm-worker-1",
+        hub_url="https://192.168.2.2:8443",
+        hub_cert_sha256=DUMMY_SHA,
+        expires_at=9999999999.0,
+        one_time_token="short-lived-bootstrap-token-value",
+    )
+    with pytest.raises(ValueError, match="non-root"):
+        build_usb_bundle(vm_bad, resolved_base_ubuntu, req, ticket_vm)
+
+    vm_debian = vm_bad.model_copy(update={"config": vm_bad.config.model_copy(update={"ssh_user": "debian"})})
+    deb_bundle = build_usb_bundle(vm_debian, resolved_base_ubuntu, req, ticket_vm)
+    assert deb_bundle.target_os == "debian"
+    assert "autoinstall:" not in deb_bundle.files["user-data"]
+    assert "SSH_USER=debian" in deb_bundle.files["bootstrap/install.sh"]
+    resolved_json = json.loads(deb_bundle.files["profile.resolved.json"])
+    assert resolved_json["values"]["os_family"] == "debian"
+    assert resolved_json["values"]["ssh_user"] == "debian"
+    assert any(p["path"] == "os_family" and p["source_id"] == "node.config" for p in resolved_json["provenance"])
+
+    # 4. AuthPolicyEdgeData trailing dot normalization and CIDATA \012 unescaping
+    assert AuthPolicyEdgeData(domain_pattern="vault.home.arpa.").domain_pattern == "vault.home.arpa"
+    assert "\\012" in _cidata_copy_script("/target")

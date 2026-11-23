@@ -93,8 +93,10 @@ export function App({
   // Render-only optimistic draft overlay — NEVER mutates statesRef.current so WS RFC 6902 patches stay exact.
   const [optimisticDrafts, setOptimisticDrafts] = useState<Record<string, Draft>>({});
   const [plansByDraft, setPlansByDraft] = useState<Record<string, ExecutionPlan>>({});
+  const plansByDraftRef = useRef<Record<string, ExecutionPlan>>({});
   const [staleDraftIds, setStaleDraftIds] = useState<string[]>([]);
   const draftSignaturesRef = useRef<Record<string, string>>({});
+  const profilesSignatureRef = useRef<string | null>(null);
   const [descriptors, setDescriptors] = useState<ServiceDescriptor[]>(initialDescriptors);
   const descriptorsRef = useRef<ServiceDescriptor[]>(initialDescriptors);
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>(initialConfigs);
@@ -105,23 +107,33 @@ export function App({
   }, [descriptors]);
 
   useEffect(() => {
+    plansByDraftRef.current = plansByDraft;
+  }, [plansByDraft]);
+
+  useEffect(() => {
     statesRef.current = states;
     const topo = states.topology?.state as Partial<TopologyState> | undefined;
     const rawDrafts = topo?.drafts ?? [];
     const committedRevision = topo?.committed?.revision ?? 0;
-    const profilesSnapshot = states.profiles?.state ?? null;
+    const profilesSig = JSON.stringify(states.profiles?.state ?? null);
+    const profilesChanged =
+      profilesSignatureRef.current !== null && profilesSignatureRef.current !== profilesSig;
+    profilesSignatureRef.current = profilesSig;
+
+    const draftsById: Record<string, Draft> = {};
     const nextSigs: Record<string, string> = {};
     const changed: string[] = [];
     for (const draft of rawDrafts) {
+      draftsById[draft.draft_id] = draft;
       const sig = JSON.stringify({
         committed_revision: committedRevision,
         base_revision: draft.base_revision,
+        topology_hash: draft.topology_hash,
         graph: draft.graph,
-        profiles: profilesSnapshot,
       });
       nextSigs[draft.draft_id] = sig;
       const prevSig = draftSignaturesRef.current[draft.draft_id];
-      if (prevSig !== undefined && prevSig !== sig) {
+      if (profilesChanged || (prevSig !== undefined && prevSig !== sig)) {
         changed.push(draft.draft_id);
       }
     }
@@ -132,35 +144,56 @@ export function App({
     }
     draftSignaturesRef.current = nextSigs;
     if (changed.length > 0) {
-      setPlansByDraft((prev) => {
-        let mutated = false;
-        const next = { ...prev };
-        for (const id of changed) {
-          if (id in next) {
-            delete next[id];
-            mutated = true;
+      const staleIds: string[] = [];
+      const removedIds: string[] = [];
+      const invalidateIds: string[] = [];
+      for (const id of changed) {
+        const incoming = draftsById[id];
+        if (!incoming) {
+          removedIds.push(id);
+          invalidateIds.push(id);
+          continue;
+        }
+        const existingPlan = plansByDraftRef.current[id];
+        const planAlreadyMatches =
+          !profilesChanged &&
+          existingPlan !== undefined &&
+          existingPlan.base_revision === incoming.base_revision &&
+          existingPlan.committed_revision === committedRevision &&
+          Boolean(incoming.topology_hash) &&
+          existingPlan.topology_hash === incoming.topology_hash;
+        if (!planAlreadyMatches) {
+          invalidateIds.push(id);
+          staleIds.push(id);
+        }
+      }
+      if (invalidateIds.length > 0) {
+        setPlansByDraft((prev) => {
+          let mutated = false;
+          const next = { ...prev };
+          for (const id of invalidateIds) {
+            if (id in next) {
+              delete next[id];
+              mutated = true;
+            }
           }
-        }
-        return mutated ? next : prev;
-      });
-      setStaleDraftIds((prev) => {
-        const next = new Set(prev);
-        for (const id of changed) {
-          if (id in nextSigs) next.add(id);
-          else next.delete(id);
-        }
-        return Array.from(next);
-      });
+          if (mutated) plansByDraftRef.current = next;
+          return mutated ? next : prev;
+        });
+      }
+      if (staleIds.length > 0 || removedIds.length > 0) {
+        setStaleDraftIds((prev) => {
+          const next = new Set(prev);
+          for (const id of staleIds) next.add(id);
+          for (const id of removedIds) next.delete(id);
+          return Array.from(next);
+        });
+      }
     }
   }, [states]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-      // Ignore storage access errors in restricted browser contexts.
-    }
   }, [theme]);
 
   useEffect(() => {
@@ -405,7 +438,17 @@ export function App({
             <button
               type="button"
               aria-label="Toggle color theme"
-              onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+              onClick={() =>
+                setTheme((current) => {
+                  const next = current === "dark" ? "light" : "dark";
+                  try {
+                    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+                  } catch {
+                    // Ignore storage access errors in restricted browser contexts.
+                  }
+                  return next;
+                })
+              }
               className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-1.5 text-[var(--fleet-text)] transition-colors duration-150 hover:border-slate-400 dark:hover:border-zinc-700"
             >
               {theme === "dark" ? (
@@ -505,7 +548,11 @@ export function App({
                 const plan = await callServiceAction<ExecutionPlan>("planner", "simulate", {
                   draft_id: draftId,
                 });
-                setPlansByDraft((prev) => ({ ...prev, [draftId]: plan }));
+                setPlansByDraft((prev) => {
+                  const next = { ...prev, [draftId]: plan };
+                  plansByDraftRef.current = next;
+                  return next;
+                });
                 setStaleDraftIds((prev) => prev.filter((id) => id !== draftId));
                 return plan;
               }}

@@ -197,9 +197,30 @@ def _sha256_manifest(files: dict[str, str]) -> dict[str, str]:
     return {path: hashlib.sha256(content.encode("utf-8")).hexdigest() for path, content in sorted(files.items())}
 
 
+def _has_explicit_override_or_mixin(resolved: ResolvedProfile, key: str) -> bool:
+    return any(
+        entry.path.split(".", 1)[0].split("[", 1)[0] == key and entry.layer_kind in {"mixin", "override"}
+        for entry in resolved.provenance
+    )
+
+
 def _resolved_str(resolved: ResolvedProfile, key: str, fallback: str) -> str:
     raw = resolved.values.get(key)
     return raw if isinstance(raw, str) and raw.strip() else fallback
+
+
+def _typed_or_override_str(resolved: ResolvedProfile, key: str, typed_value: str) -> str:
+    """Use explicit mixin/override values when present; otherwise honor authoritative typed `node.config`."""
+    if _has_explicit_override_or_mixin(resolved, key):
+        return _resolved_str(resolved, key, typed_value)
+    return typed_value or _resolved_str(resolved, key, typed_value)
+
+
+def _typed_or_override_str_list(resolved: ResolvedProfile, key: str, typed_value: list[str]) -> list[str]:
+    """Use explicit mixin/override list values when present; otherwise honor authoritative typed `node.config`."""
+    if _has_explicit_override_or_mixin(resolved, key):
+        return _resolved_str_list(resolved, key, typed_value)
+    return list(typed_value) if typed_value else _resolved_str_list(resolved, key, typed_value)
 
 
 def _resolved_str_list(resolved: ResolvedProfile, key: str, fallback: list[str]) -> list[str]:
@@ -359,7 +380,10 @@ def allowlisted_resolved_profile(resolved: ResolvedProfile) -> ResolvedProfile:
     return ResolvedProfile.model_validate(safe)
 
 
-def _allowlisted_resolved_dump(resolved: ResolvedProfile) -> dict[str, object]:
+def _allowlisted_resolved_dump(
+    resolved: ResolvedProfile,
+    effective_values: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Emit only strictly validated provisioning/hardware profile fields into USB `profile.resolved.json`."""
     safe_values: dict[str, object] = {}
     for key, val in resolved.values.items():
@@ -368,11 +392,31 @@ def _allowlisted_resolved_dump(resolved: ResolvedProfile) -> dict[str, object]:
         ok, sanitized = _sanitize_bundle_profile_value(key, val)
         if ok:
             safe_values[key] = sanitized
+    synced_keys: set[str] = set()
+    if effective_values:
+        for key, eff_val in effective_values.items():
+            if key not in _SAFE_BUNDLE_PROFILE_KEYS:
+                continue
+            ok, sanitized = _sanitize_bundle_profile_value(key, eff_val)
+            if ok and safe_values.get(key) != sanitized:
+                safe_values[key] = sanitized
+                synced_keys.add(key)
+    previous_sources = {entry.path: entry.source_id for entry in resolved.provenance if entry.path in synced_keys}
     safe_provenance = [
         entry.model_dump(mode="json")
         for entry in resolved.provenance
         if _is_allowed_provenance_path(entry.path, safe_values)
+        and entry.path.split(".", 1)[0].split("[", 1)[0] not in synced_keys
     ]
+    safe_provenance.extend(
+        {
+            "path": key,
+            "source_id": "node.config",
+            "layer_kind": "override",
+            "overridden_from": previous_sources.get(key),
+        }
+        for key in sorted(synced_keys)
+    )
     return {
         "profile_id": resolved.profile_id,
         "node_kind": resolved.node_kind,
@@ -463,7 +507,7 @@ def _cidata_copy_script(target_prefix: str) -> str:
         'if [ -n "$DEV" ]; then '
         'REAL_DEV=$(readlink -f "$DEV" 2>/dev/null || printf "%s" "$DEV"); '
         'EXISTING_MNT=$(awk -v d="$REAL_DEV" \'$1 == d {p=$2; gsub(/\\\\040/, " ", p); '
-        'gsub(/\\\\011/, "\\t", p); gsub(/\\\\134/, "\\\\", p); print p; exit}\' '
+        'gsub(/\\\\011/, "\\t", p); gsub(/\\\\012/, "\\n", p); gsub(/\\\\134/, "\\\\", p); print p; exit}\' '
         "/proc/mounts 2>/dev/null || true); "
         'if [ -n "$EXISTING_MNT" ] && [ -f "$EXISTING_MNT/enrollment.json" ]; then SRC="$EXISTING_MNT"; '
         'elif mkdir -p "$MNT" && mount -o ro "$DEV" "$MNT" && [ -f "$MNT/enrollment.json" ]; then SRC="$MNT"; fi; '
@@ -509,33 +553,50 @@ def build_usb_bundle(
         )
         + "\n"
     )
-    resolved_doc = json.dumps(_allowlisted_resolved_dump(resolved), indent=2, sort_keys=True) + "\n"
     tls_pin_check = _tls_pin_snippet(ticket.hub_url, ticket.hub_cert_sha256)
 
     files: dict[str, str]
     target_os: Literal["ubuntu", "debian", "truenas_scale"]
 
     if isinstance(node.config, LinuxHostConfig):
-        os_family = _resolved_str(resolved, "os_family", node.config.os_family)
+        os_family = _typed_or_override_str(resolved, "os_family", node.config.os_family)
         if os_family not in {"ubuntu", "debian"}:
             raise ValueError(
                 f"USB autoinstall provisioning bundles support ubuntu/debian hosts, got {os_family!r}; "
                 "use Raspberry Pi Imager or SSH onboarding for raspbian/arch hosts"
             )
         target_os = "ubuntu" if os_family == "ubuntu" else "debian"
-        hostname = validate_hostname(_resolved_str(resolved, "hostname", node.config.hostname))
-        management_ip = validate_ip(_resolved_str(resolved, "management_ip", node.config.management_ip))
-        ssh_user = validate_linux_user(_resolved_str(resolved, "ssh_user", node.config.ssh_user))
-        if ssh_user == "root":
+        hostname = validate_hostname(_typed_or_override_str(resolved, "hostname", node.config.hostname))
+        management_ip = validate_ip(_typed_or_override_str(resolved, "management_ip", node.config.management_ip))
+        ssh_user = validate_linux_user(_typed_or_override_str(resolved, "ssh_user", node.config.ssh_user))
+        if node.config.ssh_user == "root" or ssh_user == "root":
             raise ValueError(
                 "USB provisioning requires a non-root admin ssh_user (e.g. 'operator' or 'ubuntu'), not 'root'"
             )
         arcus_profile = validate_slug(
-            _resolved_str(resolved, "arcus_profile", node.config.arcus_profile or resolved.profile_id),
+            _typed_or_override_str(resolved, "arcus_profile", node.config.arcus_profile or resolved.profile_id),
             "arcus_profile",
         )
         packages = _validate_debian_packages(
             _resolved_str_list(resolved, "packages", list(_REQUIRED_BOOTSTRAP_PACKAGES))
+        )
+        resolved_doc = (
+            json.dumps(
+                _allowlisted_resolved_dump(
+                    resolved,
+                    effective_values={
+                        "os_family": os_family,
+                        "hostname": hostname,
+                        "management_ip": management_ip,
+                        "ssh_user": ssh_user,
+                        "arcus_profile": arcus_profile,
+                        "packages": packages,
+                    },
+                ),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
         )
 
         bootstrap_sh = (
@@ -702,9 +763,24 @@ def build_usb_bundle(
         }
     elif isinstance(node.config, TrueNasBladeConfig):
         target_os = "truenas_scale"
-        hostname = validate_hostname(_resolved_str(resolved, "hostname", node.config.hostname))
-        management_ip = validate_ip(_resolved_str(resolved, "management_ip", node.config.management_ip))
-        zfs_pools = _validate_zfs_pools(_resolved_str_list(resolved, "zfs_pools", node.config.zfs_pools))
+        hostname = validate_hostname(_typed_or_override_str(resolved, "hostname", node.config.hostname))
+        management_ip = validate_ip(_typed_or_override_str(resolved, "management_ip", node.config.management_ip))
+        zfs_pools = _validate_zfs_pools(_typed_or_override_str_list(resolved, "zfs_pools", node.config.zfs_pools))
+        resolved_doc = (
+            json.dumps(
+                _allowlisted_resolved_dump(
+                    resolved,
+                    effective_values={
+                        "hostname": hostname,
+                        "management_ip": management_ip,
+                        "zfs_pools": zfs_pools,
+                    },
+                ),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
         seed_json = (
             json.dumps(
                 {

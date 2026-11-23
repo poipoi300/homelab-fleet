@@ -265,6 +265,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     else "home.arpa"
                 )
                 auth_url = f"https://{auth_route}" if auth_route else f"https://auth.{local_domain}"
+                auth_port = _url_port(auth_url, default=443) if auth_route else cfg.port
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -272,7 +273,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         category="Network & Core",
                         host_label=host.label if host else cfg.host_node_id,
                         launch_url=auth_url,
-                        port=cfg.port,
+                        port=auth_port,
                         status=status,
                         status_source=source,
                         controllable=False,

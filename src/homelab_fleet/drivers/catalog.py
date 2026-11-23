@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import platform
 import re
 import socket
@@ -209,6 +210,20 @@ def observe_local_host(node_id: str) -> NodeObservation:
     )
 
 
+def _safe_id_part(raw: str) -> str:
+    """Replace secret-shaped manifest identifiers with a deterministic opaque hash before slugifying."""
+    if find_secret_violation(raw) is not None:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        return f"redacted-{digest}"
+    return raw
+
+
+def _sanitize_source_path(path: Path) -> str:
+    """Redact any filesystem path component that contains secret-shaped material."""
+    parts = [part if find_secret_violation(part) is None else "[REDACTED]" for part in path.parts]
+    return str(Path(*parts)) if parts else str(path)
+
+
 def _slugify(raw: str) -> str:
     from homelab_fleet.domain.topology import bounded_slug
 
@@ -252,7 +267,8 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
             if not isinstance(project, dict) or not isinstance(project.get("id"), str):
                 continue
             project_id = project["id"]
-            project_name = str(project.get("name") or project_id)
+            safe_proj_part = _safe_id_part(project_id)
+            project_name = str(project.get("name") or safe_proj_part)
             services = data.get("services")
             if not isinstance(services, list):
                 continue
@@ -263,9 +279,19 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
                 port = _extract_port(port_cfg)
                 if port is None:
                     continue
-                suggested = _slugify(f"{project_id}-{svc['id']}")
-                if suggested in seen_ids:
-                    continue
+                svc_id = svc["id"]
+                safe_svc_part = _safe_id_part(svc_id)
+                base_slug = _slugify(f"{safe_proj_part}-{safe_svc_part}")
+                if find_secret_violation(base_slug) is not None:
+                    digest = hashlib.sha256(f"{project_id}:{svc_id}".encode()).hexdigest()[:8]
+                    base_slug = f"svc-{digest}"
+                suggested = base_slug
+                suffix_idx = 2
+                while suggested in seen_ids:
+                    from homelab_fleet.domain.topology import bounded_slug
+
+                    suggested = bounded_slug("", base_slug, f"-{suffix_idx}")
+                    suffix_idx += 1
                 seen_ids.add(suggested)
                 host = _format_url_host(str(svc.get("host") or "127.0.0.1"))
                 open_path = str(svc.get("open") or "/")
@@ -281,13 +307,13 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
                 )
                 if health_path is not None and find_secret_violation(health_path) is not None:
                     health_path = None
-                raw_label = f"{project_name}: {svc.get('label') or svc['id']}"
+                raw_label = f"{project_name}: {svc.get('label') or safe_svc_part}"
                 safe_label_val = redact_sensitive(raw_label)
                 safe_label = safe_label_val if isinstance(safe_label_val, str) else suggested
                 raw_url = f"http://{host}:{port}{open_path}"
                 safe_url = f"http://127.0.0.1:{port}/" if find_secret_violation(raw_url) is not None else raw_url
                 safe_proj_val = redact_sensitive(project_id)
-                safe_proj_id = safe_proj_val if isinstance(safe_proj_val, str) else suggested
+                safe_proj_id = safe_proj_val if isinstance(safe_proj_val, str) else safe_proj_part
                 discovered.append(
                     DiscoveredService(
                         suggested_id=suggested,
@@ -299,7 +325,7 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
                         launch_url=safe_url,
                         health_path=health_path,
                         forge_project_id=safe_proj_id,
-                        source_path=str(manifest_path),
+                        source_path=_sanitize_source_path(manifest_path),
                     )
                 )
     return discovered

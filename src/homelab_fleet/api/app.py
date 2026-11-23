@@ -206,6 +206,7 @@ def _mount_service(
                 outcome="denied:403",
             )
             raise ActionError("updating service configuration requires full_operator tier", status=403)
+        await service.runtime.sync_external_changes()
         updated: BaseModel = await service.update_config(config)
         await service.runtime.record_audit(
             actor=actor,

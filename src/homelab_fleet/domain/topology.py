@@ -688,7 +688,7 @@ class FleetNode(BaseModel):
 
     @model_validator(mode="after")
     def _check_node_no_secrets(self) -> FleetNode:
-        assert_no_inline_secrets(self.model_dump(mode="python"), f"node.{self.id}")
+        assert_no_inline_secrets(self.model_dump(mode="python"), "node")
         return self
 
 
@@ -770,7 +770,7 @@ class AuthPolicyEdgeData(BaseModel):
     @field_validator("domain_pattern")
     @classmethod
     def _check_domain_pattern(cls, value: str) -> str:
-        cleaned = validate_no_control_chars(value, "auth_policy.domain_pattern")
+        cleaned = validate_no_control_chars(value, "auth_policy.domain_pattern").strip().rstrip(".")
         assert_no_inline_secrets(cleaned, "auth_policy.domain_pattern")
         return cleaned
 

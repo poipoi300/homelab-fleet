@@ -143,6 +143,7 @@ class Runtime:
         self._actions: dict[tuple[str, str], BoundAction] = {}
         self._watch_task: asyncio.Task[None] | None = None
         self._last_data_version: int = 0
+        self._sync_lock = asyncio.Lock()
 
     @property
     def db(self) -> Database:
@@ -156,20 +157,21 @@ class Runtime:
 
     async def sync_external_changes(self) -> bool:
         """Reload DB-backed services and persisted configs whenever another process (CLI/MCP) commits to SQLite."""
-        if self._db is None:
-            return False
-        version = await self._db.data_version()
-        if version == self._last_data_version:
-            return False
-        self._last_data_version = version
-        for service in self.services.values():
-            if await service.load_config(notify=True):
-                self.publish(service.id, ConfigReloaded(service_id=service.id))
-            reloader = getattr(service, "reload_from_db", None)
-            if callable(reloader):
-                await reloader()
-        self.states.flush()
-        return True
+        async with self._sync_lock:
+            if self._db is None:
+                return False
+            version = await self._db.data_version()
+            if version == self._last_data_version:
+                return False
+            for service in self.services.values():
+                if await service.load_config(notify=True):
+                    self.publish(service.id, ConfigReloaded(service_id=service.id))
+                reloader = getattr(service, "reload_from_db", None)
+                if callable(reloader):
+                    await reloader()
+            self.states.flush()
+            self._last_data_version = version
+            return True
 
     async def _watch_db_loop(self) -> None:
         try:

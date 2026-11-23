@@ -12,6 +12,7 @@ from homelab_fleet.core.db import ApprovalConsumedError, TopologyConflictError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
+from homelab_fleet.domain.secrets import scrub_secrets_in_text
 from homelab_fleet.domain.seed import default_topology
 from homelab_fleet.domain.topology import (
     Draft,
@@ -334,7 +335,10 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                     edges=draft.graph.edges,
                 )
             except ValidationError as error:
-                raise ActionError(f"invalid topology after node upsert: {error}", status=422) from error
+                raise ActionError(
+                    f"invalid topology after node upsert: {scrub_secrets_in_text(str(error))}",
+                    status=422,
+                ) from error
 
         return await self._mutate_draft(request.draft_id, _mutate)
 

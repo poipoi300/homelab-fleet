@@ -1640,6 +1640,7 @@ def test_round8_atomic_planning_snapshot_and_profile_cas_races(tmp_path: Path, m
                             hostname="vm-1",
                             os_family="ubuntu",
                             management_ip="192.168.2.60",
+                            ssh_user="operator",
                             host_node_id="truenas-r1-c1",
                         ),
                     ),
@@ -1894,6 +1895,7 @@ def test_round8_security_mcp_dashboard_and_plan_invalidation(tmp_path: Path, mon
             await topo.commit_draft("auth-edge-test")
             cards_routed = {card.node_id: card for card in (await dash.refresh(NoInput())).cards}
             assert cards_routed["authelia-1"].launch_url == "https://sso.lab.internal"
+            assert cards_routed["authelia-1"].port == 443
         finally:
             await rt.stop()
 
@@ -2132,3 +2134,177 @@ def test_round9_approval_profile_binding_enroll_allowlist_inventory_and_authelia
             await rt.stop()
 
     asyncio.run(verify_r9())
+
+
+def test_round10_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify R10 fixes: serialized sync_external_changes, MCP live USB block, WG rebind block, and discovery scrub."""
+
+    async def verify_r10() -> None:
+        from homelab_fleet.services.profiles import ProfilesConfig
+
+        data_dir = tmp_path / "r10-services"
+        rt1 = build_runtime(DataPaths(data_dir))
+        rt2 = build_runtime(DataPaths(data_dir))
+        await rt1.start()
+        await rt2.start()
+        topo1 = rt1.services["topology"]
+        topo2 = rt2.services["topology"]
+        prof1 = rt1.services["profiles"]
+        inv1 = rt1.services["inventory"]
+        assert isinstance(topo1, TopologyService)
+        assert isinstance(topo2, TopologyService)
+        assert isinstance(prof1, ProfilesService)
+        assert isinstance(inv1, InventoryService)
+        try:
+            # 1. Neon B1: Concurrent sync_external_changes() serializes so second caller NEVER sees stale snapshot
+            await topo2.create_draft(CreateDraftInput(draft_id="ext-sync-draft", title="External Draft"))
+            orig_reload = topo1.reload_from_db
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _slow_reload() -> object:
+                entered.set()
+                await release.wait()
+                return await orig_reload()
+
+            with monkeypatch.context() as mp:
+                mp.setattr(topo1, "reload_from_db", _slow_reload)
+                t1 = asyncio.create_task(rt1.sync_external_changes())
+                await entered.wait()
+                t2 = asyncio.create_task(rt1.sync_external_changes())
+                await asyncio.sleep(0.02)
+                assert not t2.done(), "second sync_external_changes caller must wait on _sync_lock"
+                release.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+            assert r1 is True and r2 is False
+            snap_drafts = [d.draft_id for d in topo1.state.drafts]
+            assert "ext-sync-draft" in snap_drafts
+
+            # Transient mid-reload failure does NOT advance _last_data_version, so next sync retries cleanly
+            await topo2.create_draft(CreateDraftInput(draft_id="ext-retry-draft", title="Retry Draft"))
+
+            async def _fail_once() -> object:
+                raise RuntimeError("transient reload failure")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(topo1, "reload_from_db", _fail_once)
+                with pytest.raises(RuntimeError, match="transient reload failure"):
+                    await rt1.sync_external_changes()
+            assert await rt1.sync_external_changes() is True
+            assert "ext-retry-draft" in [d.draft_id for d in topo1.state.drafts]
+
+            # 2. Claude B3: MCP full_operator CANNOT mint USB enrollment bundle for live hub brain-1 (403),
+            #    and re-enrolling an already-bound node with a different WireGuard public key fails (409)!
+            await prof1.update_config(
+                ProfilesConfig(hub_url="https://fleet.home.arpa", hub_cert_sha256=DUMMY_SHA, enrollment_ttl_s=3600)
+            )
+            mcp_full = FleetMcpServer(rt1, tier="full_operator", actor="agent-r10")
+            with pytest.raises(ActionError) as live_mcp_err:
+                await mcp_full.call_tool(
+                    "profiles__build_usb_bundle",
+                    {
+                        "node_id": "brain-1",
+                        "bundle": {"ssh_authorized_keys": [DUMMY_PUBKEY], "arcus_sha256": DUMMY_SHA},
+                    },
+                )
+            assert live_mcp_err.value.status == 403
+
+            # Planned node enrolls once with key A; a second enrollment with different key B is rejected (409)
+            bundle_a = await prof1.build_usb_bundle(
+                BuildUsbBundleInput(
+                    node_id="truenas-r1-c2",
+                    bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+                )
+            )
+            tok_a = json.loads(bundle_a.files["enrollment.json"])["one_time_token"]
+            res_a = await prof1.redeem_enrollment_token(
+                RedeemEnrollmentInput(
+                    node_id="truenas-r1-c2",
+                    one_time_token=tok_a,
+                    wireguard_public_key=DUMMY_WG_PUBKEY,
+                )
+            )
+            assert res_a.wireguard_public_key_stored is True
+
+            bundle_b = await prof1.build_usb_bundle(
+                BuildUsbBundleInput(
+                    node_id="truenas-r1-c2",
+                    bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+                )
+            )
+            tok_b = json.loads(bundle_b.files["enrollment.json"])["one_time_token"]
+            other_wg_pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+            with pytest.raises(ActionError) as rebind_err:
+                await prof1.redeem_enrollment_token(
+                    RedeemEnrollmentInput(
+                        node_id="truenas-r1-c2",
+                        one_time_token=tok_b,
+                        wireguard_public_key=other_wg_pub,
+                    )
+                )
+            assert rebind_err.value.status == 409
+
+            # 3. Grok B1 + Grok B2 + Claude NB1 + Grok NB2: Discovery scrubs secrets in suggested_id/source_path,
+            #    preserves colliding underscore/hyphen service slugs, and MCP errors never echo raw secrets!
+            raw_wg = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
+            secret_root = tmp_path / "r10-scan"
+            secret_dir = secret_root / raw_wg
+            secret_dir.mkdir(parents=True)
+            (secret_dir / "forge.project.toml").write_text(
+                '[project]\nid = "sk-ant-1234567890abcdef"\nname = "Benign"\n\n'
+                '[[services]]\nid = "AKIAABCDEFGHIJKLMNOP"\nlabel = "API"\n'
+                '[services.port]\npolicy = "pinned"\nport = 9180\n\n'
+                '[[services]]\nid = "notes_app"\nlabel = "Notes Underscore"\n'
+                '[services.port]\npolicy = "pinned"\nport = 9181\n\n'
+                '[[services]]\nid = "notes-app"\nlabel = "Notes Hyphen"\n'
+                '[services.port]\npolicy = "pinned"\nport = 9182\n',
+                encoding="utf-8",
+            )
+            await inv1.update_config(
+                InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(secret_root)])
+            )
+            scanned = await inv1.scan(NoInput())
+            assert len(scanned.discovered_services) == 3
+            serialized_scan = json.dumps(scanned.model_dump(mode="json"))
+            assert "sk-ant-" not in serialized_scan
+            assert "AKIAABCDEFGHIJKLMNOP" not in serialized_scan
+            assert "akiaabcdefghijklmnop" not in serialized_scan
+            assert raw_wg not in serialized_scan
+            assert len({s.suggested_id for s in scanned.discovered_services}) == 3
+
+            # MCP tool validation error scrubs secret tokens rather than echoing them back
+            mcp_plan = FleetMcpServer(rt1, tier="plan_only", actor="agent-scrub")
+            await mcp_plan.call_tool("topology__create_draft", {"draft_id": "scrub-test", "title": "Scrub"})
+            err_rpc = await mcp_plan.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "topology__upsert_node",
+                        "arguments": {
+                            "draft_id": "scrub-test",
+                            "node": {
+                                "id": "lab-sk-ant-1234567890abcdef",
+                                "label": "Leak",
+                                "config": {
+                                    "kind": "app_service",
+                                    "host_node_id": "workstation-1",
+                                    "port": 9990,
+                                    "launch_url": "http://127.0.0.1:9990",
+                                },
+                            },
+                        },
+                    },
+                }
+            )
+            assert err_rpc is not None and err_rpc["result"]["isError"] is True
+            assert "sk-ant-1234567890abcdef" not in err_rpc["result"]["content"][0]["text"]
+        finally:
+            await rt2.stop()
+            await rt1.stop()
+
+    asyncio.run(verify_r10())
