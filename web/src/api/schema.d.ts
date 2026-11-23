@@ -1302,6 +1302,11 @@ export interface components {
             source: "ui" | "cli" | "mcp" | "inventory_import";
             /** Title */
             title: string;
+            /**
+             * Topology Hash
+             * @default
+             */
+            topology_hash: string;
         };
         /** DraftRef */
         DraftRef: {

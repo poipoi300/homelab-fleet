@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -70,7 +71,7 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
             assert isinstance(topology, TopologyService)
             assert isinstance(profiles, ProfilesService)
             drafts = topology.state.drafts
-            if not drafts:
+            if not drafts and draft_id is None:
                 print("No open drafts.")
                 return 0
             target = topology.get_draft(draft_id) if draft_id else drafts[0]
@@ -160,7 +161,11 @@ async def _run_apply(
 async def _run_mcp(tier: CapabilityTier, actor: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
-    await runtime.start()
+    try:
+        await runtime.start()
+    except RuntimeError as error:
+        print(f"error (500): {error}", file=sys.stderr)
+        return 1
     try:
         server = FleetMcpServer(runtime, tier=tier, actor=actor)
         await server.serve_stdio()

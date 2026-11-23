@@ -12,7 +12,14 @@ from homelab_fleet.core.db import ApprovalConsumedError, TopologyConflictError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.seed import default_topology
-from homelab_fleet.domain.topology import Draft, FleetNode, TopologyEdge, TopologyGraph, validate_slug
+from homelab_fleet.domain.topology import (
+    Draft,
+    FleetNode,
+    TopologyEdge,
+    TopologyGraph,
+    canonical_topology_hash,
+    validate_slug,
+)
 from homelab_fleet.domain.ui import ui
 
 if TYPE_CHECKING:
@@ -113,6 +120,9 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     def committed(self) -> TopologyGraph:
         return self._committed
 
+    def drafts_map(self) -> dict[str, Draft]:
+        return dict(self._drafts)
+
     def get_draft(self, draft_id: str) -> Draft:
         draft = self._drafts.get(draft_id)
         if draft is None:
@@ -185,7 +195,9 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         def _apply(raw_draft: JsonValue) -> JsonValue:
             draft = Draft.model_validate(raw_draft)
             updated_graph = mutator(draft)
-            updated_draft = draft.model_copy(update={"graph": updated_graph})
+            updated_draft = draft.model_copy(
+                update={"graph": updated_graph, "topology_hash": canonical_topology_hash(updated_graph)}
+            )
             return updated_draft.model_dump(mode="json")
 
         try:
@@ -205,6 +217,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         *,
         expected_graph: TopologyGraph | None = None,
         expected_topology_hash: str | None = None,
+        expected_profile_version: int | None = None,
         approval_token_hash: str | None = None,
         approval_plan_id: str | None = None,
         forbid_actor_norm: str | None = None,
@@ -225,6 +238,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                 next_graph_json=next_graph.model_dump_json(),
                 draft_id=draft_id,
                 expected_draft_hash=expected_topology_hash,
+                expected_profile_version=expected_profile_version,
                 approval_token_hash=approval_token_hash,
                 approval_plan_id=approval_plan_id,
                 approval_topology_hash=expected_topology_hash,

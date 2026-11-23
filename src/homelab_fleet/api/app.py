@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
+import json
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
@@ -313,7 +313,21 @@ async def _stream(websocket: WebSocket, runtime: Runtime) -> None:
             async def receive() -> None:
                 try:
                     while True:
-                        message = await websocket.receive_json()
+                        raw = await websocket.receive()
+                        if raw.get("type") == "websocket.disconnect":
+                            group.cancel_scope.cancel()
+                            return
+                        text = raw.get("text")
+                        if not isinstance(text, str):
+                            await websocket.close(code=1003, reason="text JSON frames only")
+                            group.cancel_scope.cancel()
+                            return
+                        try:
+                            message = json.loads(text)
+                        except json.JSONDecodeError:
+                            await websocket.close(code=1003, reason="invalid JSON frame")
+                            group.cancel_scope.cancel()
+                            return
                         if isinstance(message, dict) and message.get("kind") == "resync":
                             runtime.states.flush()
                             hello = HelloMessage(states=runtime.states.snapshots())
@@ -443,8 +457,10 @@ def create_app(
         except ActionError:
             await websocket.close(code=1008)
             return
-        with contextlib.suppress(WebSocketDisconnect):
+        try:
             await _stream(websocket, runtime)
+        except* WebSocketDisconnect as disconnected:
+            del disconnected
 
     router = APIRouter()
     for service in runtime.services.values():

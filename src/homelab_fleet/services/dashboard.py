@@ -34,13 +34,15 @@ CardStatus = Literal["online", "stopped", "planned", "degraded", "unknown"]
 StatusSource = Literal["observed", "modeled"]
 
 
-def _url_port(url: str, *, default: int) -> int:
+def _url_port(url: str, *, default: int | None = None) -> int:
     try:
         scheme, _host, port, _path, _query, _fragment = parse_http_url(url, "url")
     except ValueError:
-        return default
+        return default if default is not None else 443
     if port is not None:
         return port
+    if default is not None:
+        return default
     return 443 if scheme == "https" else 80
 
 

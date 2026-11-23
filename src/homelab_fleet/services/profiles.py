@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING, override
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from homelab_fleet.core.db import EnrollmentError
+from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Done, Service, action
-from homelab_fleet.domain.planner import build_plan
+from homelab_fleet.domain.planner import build_plan, find_cut_vertices
 from homelab_fleet.domain.profiles import (
     HardwareMixin,
     NodeProfile,
@@ -225,14 +226,103 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         except (ProfileError, ValueError) as error:
             raise ActionError(str(error), status=400) from error
 
+    async def profile_version(self) -> int:
+        return await self.runtime.db.profile_version()
+
     async def _preflight_committed_nodes(
         self,
         candidate_profiles: dict[str, NodeProfile],
         candidate_mixins: dict[str, HardwareMixin],
     ) -> None:
-        """Ensure shared profile/mixin edits cannot break committed nodes or violate planner preflight invariants."""
+        """Ensure shared profile/mixin edits cannot bypass critical-node controls or violate fleet invariants."""
         await self._topology.reload_from_db()
         committed = self._topology.committed
+        cut_set = set(find_cut_vertices(committed))
+        ctx = current_invocation()
+
+        # Prevent non-interactive (MCP) shared profile/mixin edits from altering live control-plane/cut-vertex nodes,
+        # and reject shared profile edits that introduce typed-field mismatches against committed node.config values.
+        typed_sync_fields = (
+            "management_ip",
+            "hostname",
+            "ssh_user",
+            "ssh_port",
+            "os_family",
+            "arcus_profile",
+            "keep_lightweight",
+            "api_url",
+            "zfs_pools",
+        )
+        affected_critical: list[str] = []
+        config_mismatches: list[str] = []
+        for node in committed.nodes:
+            if node.lifecycle == "decommissioned" or not node.profile_id:
+                continue
+            try:
+                before_res = resolve_profile(
+                    node.profile_id,
+                    self._profiles,
+                    self._mixins,
+                    mixin_ids=node.mixins,
+                    overrides=node.overrides,
+                    params=node.params,
+                    node_id=node.id,
+                    defaults=node_kind_defaults(node.kind),
+                )
+                before_vals = before_res.values
+            except (ProfileError, ValueError):
+                before_vals = {}
+            try:
+                after_res = resolve_profile(
+                    node.profile_id,
+                    candidate_profiles,
+                    candidate_mixins,
+                    mixin_ids=node.mixins,
+                    overrides=node.overrides,
+                    params=node.params,
+                    node_id=node.id,
+                    defaults=node_kind_defaults(node.kind),
+                )
+                after_vals = after_res.values
+                after_explicit = {
+                    entry.path.split(".", 1)[0].split("[", 1)[0]
+                    for entry in after_res.provenance
+                    if entry.layer_kind != "default"
+                }
+            except (ProfileError, ValueError):
+                after_vals = None
+                after_explicit = set()
+            if after_vals != before_vals:
+                if node.lifecycle == "live" and (
+                    node.control_plane_role in {"hub", "operator", "critical_path"} or node.id in cut_set
+                ):
+                    affected_critical.append(node.id)
+                if after_vals is not None:
+                    config_mismatches.extend(
+                        f"PROFILE_CONFIG_MISMATCH: node {node.id!r} resolved {field!r} "
+                        f"({after_vals.get(field)!r}) disagrees with node.config.{field} "
+                        f"({getattr(node.config, field)!r})"
+                        for field in typed_sync_fields
+                        if (
+                            field in after_explicit
+                            and hasattr(node.config, field)
+                            and after_vals.get(field) != before_vals.get(field)
+                            and after_vals.get(field) != getattr(node.config, field)
+                        )
+                    )
+
+        if affected_critical and ctx is not None and ctx.channel == "mcp":
+            raise ActionError(
+                f"profile/mixin update alters live control-plane/cut-vertex node(s) {', '.join(affected_critical)} "
+                "and cannot be applied over MCP; edit interactively or stage a new profile",
+                status=403,
+            )
+        if config_mismatches:
+            raise ActionError(
+                f"profile/mixin update violates committed fleet invariants: {'; '.join(config_mismatches)}",
+                status=422,
+            )
+
         synthetic = Draft(
             draft_id="profile-preflight-check",
             title="Profile preflight validation",
@@ -282,7 +372,9 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 )
         await self._preflight_committed_nodes(candidate, self._mixins)
         self._profiles[request.profile.id] = request.profile
-        await self.runtime.db.kv_put("profiles", request.profile.id, request.profile.model_dump(mode="json"))
+        await self.runtime.db.put_profile_or_mixin_atomic(
+            "profiles", request.profile.id, request.profile.model_dump(mode="json"), now=time.time()
+        )
         self._publish()
         return request.profile
 
@@ -293,7 +385,9 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         candidate_mixins = {**self._mixins, request.mixin.id: request.mixin}
         await self._preflight_committed_nodes(self._profiles, candidate_mixins)
         self._mixins[request.mixin.id] = request.mixin
-        await self.runtime.db.kv_put("mixins", request.mixin.id, request.mixin.model_dump(mode="json"))
+        await self.runtime.db.put_profile_or_mixin_atomic(
+            "mixins", request.mixin.id, request.mixin.model_dump(mode="json"), now=time.time()
+        )
         self._publish()
         return request.mixin
 

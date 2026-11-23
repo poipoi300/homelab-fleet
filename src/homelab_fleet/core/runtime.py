@@ -229,6 +229,9 @@ class Runtime:
         except KeyError:
             raise ActionError(f"unknown action {service_id}.{action_id}", status=404) from None
 
+    def notify_config_updated(self, service_id: str) -> None:
+        self.publish(service_id, ConfigReloaded(service_id=service_id))
+
     async def record_audit(
         self,
         *,
@@ -241,10 +244,11 @@ class Runtime:
     ) -> AuditEntry | None:
         if self._db is None:
             return None
+        clean_actor = str(redact_sensitive(actor))
         clean_action = str(redact_sensitive(action))
         clean_summary = str(redact_sensitive(summary))
         return await self._db.record_audit(
-            actor=actor,
+            actor=clean_actor,
             channel=channel,
             tier=tier,
             action=clean_action,

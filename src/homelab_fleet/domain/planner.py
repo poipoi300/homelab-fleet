@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import heapq
 import ipaddress
-import json
 import time
 from collections import defaultdict, deque
 from collections.abc import Mapping
@@ -47,6 +45,7 @@ from homelab_fleet.domain.topology import (
     validate_hostname,
     validate_ip,
 )
+from homelab_fleet.domain.topology import canonical_topology_hash as canonical_topology_hash
 from homelab_fleet.domain.ui import ui
 
 DiagnosticSeverity = Literal["error", "warning", "info"]
@@ -239,12 +238,6 @@ def _upstream_ports_of(node: FleetNode) -> set[int] | None:
     return None
 
 
-def canonical_topology_hash(graph: TopologyGraph) -> str:
-    """Compute the deterministic full 64-hex SHA-256 digest of a serialized TopologyGraph."""
-    canonical = json.dumps(graph.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
 def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[str]], list[str]]:
     """Build the undirected physical underlay strictly over live nodes via `ethernet` and `hosts_workload` edges."""
     live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
@@ -318,12 +311,18 @@ def find_cut_vertices(graph: TopologyGraph) -> list[str]:
     return sorted(articulation)
 
 
+_PROFILE_CONFIG_SYNC_FIELDS: tuple[str, ...] = (
+    "management_ip",
+    "hostname",
+)
+
+
 def _effective_profile_values(
     node: FleetNode,
     profiles: Mapping[str, NodeProfile] | None,
     mixins: Mapping[str, HardwareMixin] | None,
-) -> tuple[dict[str, JsonValue], str | None]:
-    """Resolve effective profile + override + param values for preflight verification."""
+) -> tuple[dict[str, JsonValue], set[str], str | None]:
+    """Resolve effective profile + override + param values and explicit (non-default) top-level keys."""
     if node.profile_id and profiles is not None:
         try:
             resolved = resolve_profile(
@@ -336,9 +335,14 @@ def _effective_profile_values(
                 node_id=node.id,
                 defaults=node_kind_defaults(node.kind),
             )
-            return resolved.values, None
+            explicit_keys = {
+                entry.path.split(".", 1)[0].split("[", 1)[0]
+                for entry in resolved.provenance
+                if entry.layer_kind != "default"
+            }
+            return resolved.values, explicit_keys, None
         except (ProfileError, ValueError) as error:
-            return {}, str(error)
+            return {}, set(), str(error)
 
     merged: dict[str, JsonValue] = dict(node.overrides)
     if "mgmt_ip" in node.params and "management_ip" not in merged:
@@ -347,7 +351,7 @@ def _effective_profile_values(
         merged["management_ip"] = node.params["management_ip"]
     if "hostname" in node.params and "hostname" not in merged:
         merged["hostname"] = node.params["hostname"]
-    return merged, None
+    return merged, set(merged), None
 
 
 def _preflight(
@@ -383,7 +387,7 @@ def _preflight(
     for node in graph.nodes:
         if node.lifecycle == "decommissioned":
             continue
-        effective_values, prof_error = _effective_profile_values(node, profiles, mixins)
+        effective_values, explicit_keys, prof_error = _effective_profile_values(node, profiles, mixins)
         if prof_error is not None:
             diagnostics.append(
                 PreflightDiagnostic(
@@ -393,6 +397,24 @@ def _preflight(
                     node_ids=[node.id],
                 )
             )
+        else:
+            for sync_field in _PROFILE_CONFIG_SYNC_FIELDS:
+                if sync_field not in explicit_keys or not hasattr(node.config, sync_field):
+                    continue
+                resolved_val = effective_values.get(sync_field)
+                typed_val = getattr(node.config, sync_field)
+                if resolved_val != typed_val:
+                    diagnostics.append(
+                        PreflightDiagnostic(
+                            code="PROFILE_CONFIG_MISMATCH",
+                            severity="error",
+                            message=(
+                                f"Node {node.id!r} resolved profile field {sync_field!r} ({resolved_val!r}) "
+                                f"disagrees with node.config.{sync_field} ({typed_val!r})."
+                            ),
+                            node_ids=[node.id],
+                        )
+                    )
 
         ip_candidates: list[str] = []
         cfg_ip = management_ip_of(node)
@@ -569,9 +591,11 @@ def _preflight(
                 )
             )
 
+    http_routes_by_proxy: dict[tuple[str, str], list[str]] = defaultdict(list)
     for edge in graph.edges:
         if not isinstance(edge.data, HttpUpstreamEdgeData):
             continue
+        http_routes_by_proxy[(edge.source_node, edge.data.hostname.lower())].append(edge.id)
         target = nodes[edge.target_node]
         if target.lifecycle == "planned":
             diagnostics.append(
@@ -655,6 +679,21 @@ def _preflight(
                         edge_ids=[edge.id],
                     )
                 )
+
+    for (proxy_id, host_key), route_edge_ids in sorted(http_routes_by_proxy.items()):
+        if len(route_edge_ids) > 1:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="DUPLICATE_HTTP_HOSTNAME",
+                    severity="error",
+                    message=(
+                        f"Proxy {proxy_id!r} defines duplicate http_upstream routes for hostname {host_key!r}: "
+                        f"{', '.join(route_edge_ids)}."
+                    ),
+                    node_ids=[proxy_id],
+                    edge_ids=route_edge_ids,
+                )
+            )
 
     # 5. Physical underlay control-plane reachability: every live node must be reachable from a live hub
     current_hubs = {node.id for node in current.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}

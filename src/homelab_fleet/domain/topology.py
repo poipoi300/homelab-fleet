@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
 import re
 from typing import Annotated, Literal
 
@@ -1147,6 +1148,12 @@ class TopologyGraph(BaseModel):
         return {edge.id: edge for edge in self.edges}
 
 
+def canonical_topology_hash(graph: TopologyGraph) -> str:
+    """Compute a deterministic SHA-256 digest of a topology graph's canonical JSON serialization."""
+    canonical = json.dumps(graph.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class Draft(BaseModel):
     """Staged desired-state mutation pinned to a committed base revision."""
 
@@ -1158,6 +1165,7 @@ class Draft(BaseModel):
     source: Literal["ui", "cli", "mcp", "inventory_import"] = "ui"
     created_at: float
     graph: TopologyGraph
+    topology_hash: str = ""
 
     @field_validator("draft_id")
     @classmethod
@@ -1170,3 +1178,8 @@ class Draft(BaseModel):
         cleaned = validate_no_control_chars(value, "draft.title")
         assert_no_inline_secrets(cleaned, "draft.title")
         return cleaned
+
+    @model_validator(mode="after")
+    def _sync_topology_hash(self) -> Draft:
+        self.topology_hash = canonical_topology_hash(self.graph)
+        return self

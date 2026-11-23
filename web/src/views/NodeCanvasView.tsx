@@ -60,6 +60,7 @@ export function NodeCanvasView({
 }) {
   const [layer, setLayer] = useState<LayerFilter>("all");
   const [activeDraftId, setActiveDraftId] = useState<string>("committed");
+  const activeDraftIdRef = useRef<string>(activeDraftId);
   const [selectedId, setSelectedId] = useState<string | null>(nodes[0]?.id ?? null);
   const selectedIdRef = useRef<string | null>(selectedId);
   const [editedConfig, setEditedConfig] = useState<Record<string, unknown> | null>(null);
@@ -90,6 +91,10 @@ export function NodeCanvasView({
   useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
+
+  useEffect(() => {
+    activeDraftIdRef.current = activeDraftId;
+  }, [activeDraftId]);
 
   useEffect(() => {
     if (activeDraftId !== "committed" && !drafts.some((item) => item.draft_id === activeDraftId)) {
@@ -463,15 +468,19 @@ export function NodeCanvasView({
                         onSubmit={(event) => {
                           event.preventDefault();
                           setSaveError(null);
+                          const targetDraftId = activeDraft.draft_id;
                           const targetNodeId = selected.id;
                           const nextConfig = (editedConfig ??
                             selected.config) as FleetNode["config"];
-                          void onSaveNodeToDraft(activeDraft.draft_id, {
+                          void onSaveNodeToDraft(targetDraftId, {
                             ...selected,
                             config: nextConfig,
                           })
                             .then(() => {
-                              if (selectedIdRef.current === targetNodeId) {
+                              if (
+                                activeDraftIdRef.current === targetDraftId &&
+                                selectedIdRef.current === targetNodeId
+                              ) {
                                 setEditedConfig(null);
                               }
                               setSaveMessage(`Updated ${targetNodeId} in draft.`);
@@ -483,7 +492,7 @@ export function NodeCanvasView({
                         }}
                       >
                         <SchemaForm
-                          key={selected.id}
+                          key={`${activeDraft.draft_id}:${selected.id}`}
                           schema={selectedDriver.config_schema as JsonSchema}
                           value={
                             editedConfig ?? (selected.config as unknown as Record<string, unknown>)

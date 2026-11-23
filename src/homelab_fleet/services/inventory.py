@@ -126,6 +126,14 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         nodes = list(committed.nodes)
         edges = list(committed.edges)
         existing_edge_ids = {edge.id for edge in edges}
+        # Place imported apps in column 6 (x=1540) below existing apps with 220px stride so cards never overlap.
+        app_col_x = 1540.0
+        col_ys = [
+            node.canvas_pos.y
+            for node in nodes
+            if node.canvas_pos is not None and abs(node.canvas_pos.x - app_col_x) < 240.0
+        ]
+        next_y = (max(col_ys) + 220.0) if col_ys else 40.0
         try:
             for idx, item in enumerate(candidates):
                 nodes.append(
@@ -143,7 +151,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                             controllable=True,
                             forge_project_id=item.forge_project_id,
                         ),
-                        canvas_pos=CanvasPosition(x=1180, y=860 + idx * 80),
+                        canvas_pos=CanvasPosition(x=app_col_x, y=next_y + idx * 220.0),
                         tags=["discovered", item.runtime],
                     )
                 )

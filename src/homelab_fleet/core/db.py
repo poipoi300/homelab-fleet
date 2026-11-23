@@ -266,6 +266,46 @@ class Database:
         rows = await self.fetch_all("SELECT key, value FROM kv WHERE namespace = ?", (namespace,))
         return {str(row["key"]): json.loads(row["value"]) for row in rows}
 
+    async def profile_version(self) -> int:
+        """Return the monotonic profile/mixin mutation counter."""
+        raw = await self.kv_get("profiles_meta", "version")
+        return int(raw) if isinstance(raw, int) else 0
+
+    async def put_profile_or_mixin_atomic(
+        self,
+        namespace: str,
+        key: str,
+        value: JsonValue,
+        *,
+        now: float,
+    ) -> int:
+        """Atomically persist a profile/mixin entry and bump `profiles_meta.version` inside BEGIN IMMEDIATE."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+                ) as cursor:
+                    row = await cursor.fetchone()
+                next_ver = (int(json.loads(row["value"])) if row is not None else 0) + 1
+                await self._connection.execute(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT (namespace, key) DO UPDATE SET "
+                    "value = excluded.value, updated_at = excluded.updated_at",
+                    (namespace, key, json.dumps(value), now),
+                )
+                await self._connection.execute(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('profiles_meta', 'version', ?, ?) "
+                    "ON CONFLICT (namespace, key) DO UPDATE SET "
+                    "value = excluded.value, updated_at = excluded.updated_at",
+                    (json.dumps(next_ver), now),
+                )
+                await self._connection.execute("COMMIT")
+                return next_ver
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
+
     async def commit_topology_atomic(
         self,
         *,
@@ -273,13 +313,14 @@ class Database:
         next_graph_json: str,
         draft_id: str | None,
         expected_draft_hash: str | None = None,
+        expected_profile_version: int | None = None,
         approval_token_hash: str | None = None,
         approval_plan_id: str | None = None,
         approval_topology_hash: str | None = None,
         forbid_actor_norm: str | None = None,
         now: float,
     ) -> int:
-        """Atomically verify revision + stored draft hash, burn approval token, commit graph, and delete draft."""
+        """Atomically verify revision + stored draft hash + profile version, burn approval, commit, delete draft."""
         async with self._writing:
             await self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -292,6 +333,17 @@ class Database:
                     raise TopologyConflictError(
                         f"committed topology is at revision {stored_rev}, expected {expected_revision}"
                     )
+                if expected_profile_version is not None:
+                    async with self._connection.execute(
+                        "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+                    ) as prof_cursor:
+                        prof_row = await prof_cursor.fetchone()
+                    stored_prof_ver = int(json.loads(prof_row["value"])) if prof_row is not None else 0
+                    if stored_prof_ver != expected_profile_version:
+                        raise TopologyConflictError(
+                            f"profiles/mixins changed concurrently after planning "
+                            f"(expected version {expected_profile_version}, found {stored_prof_ver}); re-run fleet plan"
+                        )
                 if draft_id is not None and expected_draft_hash is not None:
                     async with self._connection.execute(
                         "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",

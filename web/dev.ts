@@ -1,11 +1,26 @@
-import { buildAllowedDevOrigins, isAllowedDevOrigin } from "./src/api/devOrigin";
+import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "./src/api/devOrigin";
 import index from "./src/index.html";
 
 const apiUrl = process.env.API_URL ?? "http://127.0.0.1:8780";
 const api = new URL(apiUrl);
 const devHost = process.env.HOST ?? "127.0.0.1";
 const devPort = Number(process.env.PORT ?? 5180);
+if (!isLoopbackHost(devHost)) {
+  console.error(
+    `Refusing non-loopback dev proxy HOST=${devHost}; run behind Caddy + Authelia with --trusted-proxy instead.`,
+  );
+  process.exit(1);
+}
 const allowedOrigins = buildAllowedDevOrigins(devHost, devPort);
+
+const STRIPPED_PROXY_HEADERS = [
+  "remote-user",
+  "remote-groups",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-forwarded-port",
+];
 
 type Upstream = { upstream: WebSocket | null; pending: string[] };
 
@@ -28,6 +43,7 @@ const server = Bun.serve<Upstream>({
       const url = new URL(request.url);
       const target = new URL(url.pathname + url.search, api);
       const headers = new Headers(request.headers);
+      for (const name of STRIPPED_PROXY_HEADERS) headers.delete(name);
       headers.set("host", api.host);
       if (headers.has("origin")) headers.set("origin", api.origin);
       return fetch(target, {

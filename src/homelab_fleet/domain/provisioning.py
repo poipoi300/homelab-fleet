@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import shlex
@@ -217,10 +218,59 @@ def _parse_tls_target(hub_url: str) -> tuple[bool, str, str]:
     return is_https, host, f"{connect_host}:{effective_port}"
 
 
+_SAFE_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "hostname",
+        "os_family",
+        "management_ip",
+        "ssh_user",
+        "ssh_port",
+        "arcus_profile",
+        "keep_lightweight",
+        "packages",
+        "timezone",
+        "zfs_pools",
+        "custom_hostname",
+        "hardware",
+        "api_url",
+        "bmc_node_id",
+        "vlans",
+        "port_count",
+        "gpu_passthrough",
+        "slog_device",
+    }
+)
+
+
+def _allowlisted_resolved_dump(resolved: ResolvedProfile) -> dict[str, object]:
+    """Emit only known provisioning/hardware profile fields into USB `profile.resolved.json`."""
+    safe_values = {key: val for key, val in resolved.values.items() if key in _SAFE_BUNDLE_PROFILE_KEYS}
+    safe_provenance = [
+        entry.model_dump(mode="json")
+        for entry in resolved.provenance
+        if entry.path.split(".", 1)[0].split("[", 1)[0] in _SAFE_BUNDLE_PROFILE_KEYS
+    ]
+    return {
+        "profile_id": resolved.profile_id,
+        "node_kind": resolved.node_kind,
+        "chain": list(resolved.chain),
+        "applied_mixins": list(resolved.applied_mixins),
+        "values": safe_values,
+        "provenance": safe_provenance,
+    }
+
+
 def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
     is_https, host, connect_target = _parse_tls_target(hub_url)
     if not is_https:
         return "CURL_TLS_ARGS=()\n# Loopback HTTP test hub URL; TLS certificate pinning skipped.\n"
+    is_ip_literal = False
+    try:
+        ipaddress.ip_address(host)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+    verify_host_flag = "-verify_ip" if is_ip_literal else "-verify_hostname"
     return (
         f"HUB_TLS_HOST={shlex.quote(host)}\n"
         f"HUB_TLS_CONNECT={shlex.quote(connect_target)}\n"
@@ -228,22 +278,42 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         'openssl s_client -showcerts -connect "$HUB_TLS_CONNECT" -servername "$HUB_TLS_HOST" '
         "</dev/null 2>/dev/null | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' > \"$TLS_DIR/chain.pem\"\n"
         'test -s "$TLS_DIR/chain.pem"\n'
-        'openssl x509 -in "$TLS_DIR/chain.pem" -out "$TLS_DIR/leaf.pem"\n'
+        'awk -v dir="$TLS_DIR" \'/BEGIN CERTIFICATE/{n++} n{print > (dir "/cert-" n ".pem")}\' '
+        '"$TLS_DIR/chain.pem"\n'
+        'test -s "$TLS_DIR/cert-1.pem"\n'
+        'cp "$TLS_DIR/cert-1.pem" "$TLS_DIR/leaf.pem"\n'
         'openssl x509 -in "$TLS_DIR/leaf.pem" -pubkey -noout > "$TLS_DIR/pubkey.pem"\n'
         "PIN_MATCHED=0\n"
+        "CURL_TLS_ARGS=()\n"
+        "LEAF_SHA=$(openssl x509 -in \"$TLS_DIR/leaf.pem\" -outform DER | sha256sum | awk '{print $1}')\n"
         'LEAF_SPKI_SHA=$(openssl pkey -pubin -in "$TLS_DIR/pubkey.pem" -outform DER '
         "| sha256sum | awk '{print $1}')\n"
-        'if [[ "$LEAF_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
+        'if [[ "$LEAF_SHA" == "$HUB_CERT_SHA256" || "$LEAF_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
         "  PIN_MATCHED=1\n"
-        "fi\n"
-        'if [[ "$PIN_MATCHED" -eq 0 ]]; then\n'
-        '  awk -v dir="$TLS_DIR" \'/BEGIN CERTIFICATE/{n++} n{print > (dir "/cert-" n ".pem")}\' '
-        '"$TLS_DIR/chain.pem"\n'
+        '  CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
+        "else\n"
         '  for cert_file in "$TLS_DIR"/cert-*.pem; do\n'
+        '    [[ "$cert_file" == "$TLS_DIR/cert-1.pem" ]] && continue\n'
         "    CERT_SHA=$(openssl x509 -in \"$cert_file\" -outform DER | sha256sum | awk '{print $1}')\n"
-        '    if [[ "$CERT_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
-        "      PIN_MATCHED=1\n"
-        "      break\n"
+        '    CERT_SPKI_SHA=$(openssl x509 -in "$cert_file" -pubkey -noout '
+        "| openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')\n"
+        '    if [[ "$CERT_SHA" == "$HUB_CERT_SHA256" || "$CERT_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
+        '      cp "$cert_file" "$TLS_DIR/pinned-ca.pem"\n'
+        '      : > "$TLS_DIR/untrusted.pem"\n'
+        '      for other_file in "$TLS_DIR"/cert-*.pem; do\n'
+        '        [[ "$other_file" == "$TLS_DIR/cert-1.pem" || "$other_file" == "$cert_file" ]] && continue\n'
+        '        cat "$other_file" >> "$TLS_DIR/untrusted.pem"\n'
+        "      done\n"
+        '      VERIFY_ARGS=(-CAfile "$TLS_DIR/pinned-ca.pem" '
+        f'{verify_host_flag} "$HUB_TLS_HOST")\n'
+        '      if [[ -s "$TLS_DIR/untrusted.pem" ]]; then\n'
+        '        VERIFY_ARGS+=(-untrusted "$TLS_DIR/untrusted.pem")\n'
+        "      fi\n"
+        '      if openssl verify "${VERIFY_ARGS[@]}" "$TLS_DIR/leaf.pem" >/dev/null 2>&1; then\n'
+        "        PIN_MATCHED=1\n"
+        '        CURL_TLS_ARGS=(--cacert "$TLS_DIR/pinned-ca.pem")\n'
+        "        break\n"
+        "      fi\n"
         "    fi\n"
         "  done\n"
         "fi\n"
@@ -251,7 +321,6 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         '  echo "Hub TLS certificate, SPKI, or CA fingerprint mismatch" >&2\n'
         "  exit 1\n"
         "fi\n"
-        'CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
     )
 
 
@@ -266,7 +335,10 @@ def _cidata_copy_script(target_prefix: str) -> str:
         'if [ -z "$DEV" ] && [ -e /dev/disk/by-label/CIDATA ]; then DEV=/dev/disk/by-label/CIDATA; fi; '
         'if [ -z "$DEV" ] && [ -e /dev/disk/by-label/cidata ]; then DEV=/dev/disk/by-label/cidata; fi; '
         'if [ -n "$DEV" ]; then '
-        'mkdir -p "$MNT" && mount -o ro "$DEV" "$MNT" && [ -f "$MNT/enrollment.json" ] && SRC="$MNT"; '
+        'REAL_DEV=$(readlink -f "$DEV" 2>/dev/null || printf "%s" "$DEV"); '
+        "EXISTING_MNT=$(awk -v d=\"$REAL_DEV\" '$1 == d {print $2; exit}' /proc/mounts 2>/dev/null || true); "
+        'if [ -n "$EXISTING_MNT" ] && [ -f "$EXISTING_MNT/enrollment.json" ]; then SRC="$EXISTING_MNT"; '
+        'elif mkdir -p "$MNT" && mount -o ro "$DEV" "$MNT" && [ -f "$MNT/enrollment.json" ]; then SRC="$MNT"; fi; '
         "fi; fi; "
         'if [ -z "$SRC" ]; then echo "CIDATA enrollment bundle not found" >&2; exit 1; fi; '
         f"mkdir -p {target_prefix}/etc/homelab-fleet {target_prefix}/usr/local/sbin "
@@ -309,7 +381,7 @@ def build_usb_bundle(
         )
         + "\n"
     )
-    resolved_doc = json.dumps(resolved.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    resolved_doc = json.dumps(_allowlisted_resolved_dump(resolved), indent=2, sort_keys=True) + "\n"
     tls_pin_check = _tls_pin_snippet(ticket.hub_url, ticket.hub_cert_sha256)
 
     files: dict[str, str]

@@ -103,10 +103,17 @@ def test_access_helpers_enforce_fail_closed_trusted_proxies_and_no_testclient_by
         "full_operator",
     )
 
-    # Trusted-proxy X-Forwarded-For extracts rightmost untrusted client IP for /api/enroll rate limiting
+    # Trusted-proxy X-Forwarded-For extracts rightmost untrusted client IP and normalizes IPv6 to /64
     xff_headers = Headers({"x-forwarded-for": "203.0.113.5, 192.168.2.6, 127.0.0.1"})
     assert resolve_enroll_client_key(xff_headers, "127.0.0.1", frozenset({"127.0.0.1"})) == "192.168.2.6"
     assert resolve_enroll_client_key(xff_headers, "::ffff:192.168.2.7", frozenset({"127.0.0.1"})) == "192.168.2.7"
+    v6_a = resolve_enroll_client_key(
+        Headers({"x-forwarded-for": "2001:db8:abcd:1::1"}), "127.0.0.1", frozenset({"127.0.0.1"})
+    )
+    v6_b = resolve_enroll_client_key(
+        Headers({"x-forwarded-for": "2001:db8:abcd:1::9999"}), "127.0.0.1", frozenset({"127.0.0.1"})
+    )
+    assert v6_a == v6_b == "2001:db8:abcd:1::/64"
 
     # Non-blocked bucket eviction when max_keys is full while another peer is blocked
     lim2 = _SlidingWindowRateLimiter(max_requests=2, window_s=60.0, max_keys=2)
@@ -254,7 +261,7 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
             assert res.status_code == 200
             ws.send_json({"kind": "resync"})
             seen_kinds: set[str] = set()
-            for _ in range(4):
+            for _ in range(10):
                 frame = ws.receive_json()
                 seen_kinds.add(frame["kind"])
                 if "hello" in seen_kinds and ("state" in seen_kinds or "event" in seen_kinds):
@@ -1184,8 +1191,47 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
         ):
             ws.receive_json()
         assert ws_err.value.code == 1008
+        # Origin with userinfo or non-empty path is rejected fail-closed (403)
+        assert (
+            client.get("/api/services", headers={**sso_headers, "Origin": "https://evil@fleet.home.arpa"}).status_code
+            == 403
+        )
+        assert (
+            client.get("/api/services", headers={**sso_headers, "Origin": "https://fleet.home.arpa/path"}).status_code
+            == 403
+        )
+        # Non-JSON and binary WebSocket frames close cleanly with 1003 without crashing server task group
         with client.websocket_connect("/api/events", headers=sso_headers) as ws:
             assert ws.receive_json()["kind"] == "hello"
+            ws.send_text("{not-json")
+            with pytest.raises(WebSocketDisconnect) as bad_json_ws:
+                ws.receive_json()
+            assert bad_json_ws.value.code == 1003
+        with client.websocket_connect("/api/events", headers=sso_headers) as ws:
+            assert ws.receive_json()["kind"] == "hello"
+            ws.send_bytes(b"\x00\x01\x02")
+            with pytest.raises(WebSocketDisconnect) as bin_ws:
+                ws.receive_json()
+            assert bin_ws.value.code == 1003
+        # Same-process PUT /config emits service.config_reloaded event over live WS
+        with client.websocket_connect("/api/events", headers=sso_headers) as ws:
+            assert ws.receive_json()["kind"] == "hello"
+            cur_cfg = client.get("/api/services/dashboard/config", headers=sso_headers).json()
+            assert (
+                client.put(
+                    "/api/services/dashboard/config",
+                    headers=sso_headers,
+                    json={**cur_cfg, "show_planned_cards": not cur_cfg["show_planned_cards"]},
+                ).status_code
+                == 200
+            )
+            reloaded_seen = False
+            for _ in range(5):
+                frame = ws.receive_json()
+                if frame.get("kind") == "event" and frame["event"]["type"] == "service.config_reloaded":
+                    reloaded_seen = True
+                    break
+            assert reloaded_seen is True
 
     # --no-local-operator (allow_local_operator=False) rejects direct loopback while allowing trusted proxy
     no_local_app = build_app(
@@ -1230,7 +1276,7 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
         )
         assert spoofed.status_code == 403
 
-    # 2. IPv6 forge.project.toml discovery, long-slug uniqueness, and ValidationError -> 422 in import_to_draft
+    # 2. IPv6 + depth-2 forge.project.toml discovery skips non-UTF-8 files and bool ports cleanly
     repos = tmp_path / "v6-repos"
     for idx, host in enumerate(("::1", "127.0.0.1")):
         proj_id = f"very-long-forge-project-identifier-prefix-{'x' * 30}-{idx}"
@@ -1243,10 +1289,27 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
             f'port = {{ policy = "pinned", port = {9443 + idx} }}\nopen = "/health"\n',
             encoding="utf-8",
         )
+    # Depth-2 nested repo, non-UTF-8 corrupt manifest, and boolean port must all behave cleanly
+    nested_dir = repos / "group" / "nested-app"
+    nested_dir.mkdir(parents=True)
+    (nested_dir / "forge.project.toml").write_text(
+        'schema = 1\n[project]\nname = "Nested"\nid = "nested-app"\n'
+        '[[services]]\nid = "web"\nlabel = "Web"\nhost = "127.0.0.1"\n'
+        'port = { policy = "pinned", port = 9446 }\nopen = "/"\n'
+        '[[services]]\nid = "badbool"\nlabel = "BadBool"\nhost = "127.0.0.1"\n'
+        'port = { policy = "pinned", port = true }\nopen = "/"\n',
+        encoding="utf-8",
+    )
+    junk_dir = repos / "junk-utf8"
+    junk_dir.mkdir(parents=True)
+    (junk_dir / "forge.project.toml").write_bytes(b"\xff\xfe\x00not-utf8")
+
     found = discover_forge_projects([repos], host_node_id="workstation-1")
-    assert len(found) == 2
-    assert len({item.suggested_id for item in found}) == 2
+    assert len(found) == 3
+    assert len({item.suggested_id for item in found}) == 3
     assert any(item.launch_url == "http://[::1]:9443/health" for item in found)
+    assert any(item.suggested_id == "nested-app-web" for item in found)
+    assert not any("badbool" in item.suggested_id for item in found)
 
     async def verify_ops_fixes() -> None:
         rt1 = build_runtime(DataPaths(tmp_path / "ops-data"))
@@ -1267,11 +1330,83 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
             assert isinstance(rack1, RackService)
             assert isinstance(planner1, PlannerService)
 
-            # IPv6 + long-slug discovery imports cleanly into a draft
+            # IPv6 + depth-2 discovery imports cleanly into a draft with zero overlapping canvas positions
             await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(repos)]))
             await inv.scan(NoInput())
             imported = await inv.import_to_draft(ImportDiscoveredInput(draft_id="ipv6-import"))
-            assert len(imported.graph.nodes) == len(topo1.committed.nodes) + 2
+            assert len(imported.graph.nodes) == len(topo1.committed.nodes) + 3
+            for i, left in enumerate(imported.graph.nodes):
+                assert left.canvas_pos is not None
+                for right in imported.graph.nodes[i + 1 :]:
+                    assert right.canvas_pos is not None
+                    assert not (
+                        abs(left.canvas_pos.x - right.canvas_pos.x) < 208.0
+                        and abs(left.canvas_pos.y - right.canvas_pos.y) < 160.0
+                    ), f"imported canvas overlap: {left.id} and {right.id}"
+
+            # Planner automatically invalidates last_plan when draft is mutated, and MCP cannot alter live hub profile
+            sim_imp = await planner1.simulate(SimulateInput(draft_id="ipv6-import"))
+            assert planner1.state.last_plan is not None and planner1.state.last_plan.plan_id == sim_imp.plan_id
+            st_node = imported.graph.node_map()["sillytavern-app"]
+            await topo1.upsert_node(
+                UpsertNodeInput(draft_id="ipv6-import", node=st_node.model_copy(update={"label": "Silly Edited"}))
+            )
+            assert planner1.state.last_plan is None
+
+            prof1 = rt1.services["profiles"]
+            assert isinstance(prof1, ProfilesService)
+            base_ubuntu = prof1.profiles_map()["ubuntu-server-base"]
+            mcp_ops = FleetMcpServer(rt1, tier="full_operator", actor="agent-x")
+            with pytest.raises(ActionError) as mcp_prof_err:
+                await mcp_ops.call_tool(
+                    "profiles__upsert_profile",
+                    {
+                        "profile": base_ubuntu.model_copy(
+                            update={"values": {**base_ubuntu.values, "timezone": "UTC"}}
+                        ).model_dump(mode="json")
+                    },
+                )
+            assert mcp_prof_err.value.status == 403
+            # Interactive profile edit disagreeing with brain-1.config.management_ip fails 422 PROFILE_CONFIG_MISMATCH
+            with pytest.raises(ActionError) as mismatch_prof_err:
+                await prof1.upsert_profile(
+                    UpsertProfileInput(
+                        profile=base_ubuntu.model_copy(
+                            update={"values": {**base_ubuntu.values, "management_ip": "192.168.2.99"}}
+                        )
+                    )
+                )
+            assert mismatch_prof_err.value.status == 422
+            assert "PROFILE_CONFIG_MISMATCH" in mismatch_prof_err.value.message
+
+            # Cross-process profile version CAS blocks stale commit_topology_atomic
+            ver_before = await rt1.db.profile_version()
+            await rt2.db.put_profile_or_mixin_atomic(
+                "profiles",
+                "unused-prof",
+                NodeProfile(id="unused-prof", title="Unused", node_kind="linux_host").model_dump(mode="json"),
+                now=100.0,
+            )
+            with pytest.raises(TopologyConflictError, match="profiles/mixins changed concurrently"):
+                await rt1.db.commit_topology_atomic(
+                    expected_revision=topo1.committed.revision,
+                    next_graph_json=topo1.committed.model_dump_json(),
+                    draft_id=None,
+                    expected_profile_version=ver_before,
+                    now=101.0,
+                )
+
+            # Audit redacts secrets in actor too
+            await rt1.record_audit(
+                actor="sk-ant-1234567890abcdef1234567890",
+                channel="api",
+                tier="read_only",
+                action="test.actor",
+                summary="actor redaction check",
+                outcome="ok",
+            )
+            latest_audit = (await rt1.db.list_audit(5))[0]
+            assert latest_audit.actor == "[REDACTED]"
 
             # Missing local_host_node_id raises ActionError(422), never unhandled ValidationError(500)
             await inv.update_config(InventoryConfig(local_host_node_id="missing-host", forge_scan_roots=[str(repos)]))
@@ -1416,6 +1551,11 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
             await Database.open(future_db)
 
     asyncio.run(verify_ops_fixes())
+    # CLI plan --draft-id on an empty DB returns exit 1 (404), not silent exit 0
+    empty_cli_dir = tmp_path / "empty-cli"
+    assert cli_main(["--data-dir", str(empty_cli_dir), "plan", "--draft-id", "missing-draft"]) == 1
+    assert "error (404)" in capsys.readouterr().out
+
     for args in (
         ["--data-dir", str(tmp_path / "future-cli"), "plan"],
         ["--data-dir", str(tmp_path / "future-cli"), "approve", "--draft-id", "d1", "--topology-hash", "0" * 64],
@@ -1423,3 +1563,5 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
     ):
         assert cli_main(args) == 1
         assert "error (500): database schema user_version 99" in capsys.readouterr().out
+    assert cli_main(["--data-dir", str(tmp_path / "future-cli"), "mcp"]) == 1
+    assert "error (500): database schema user_version 99" in capsys.readouterr().err

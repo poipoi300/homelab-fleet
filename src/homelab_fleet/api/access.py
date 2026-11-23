@@ -72,7 +72,17 @@ def origin_scheme_host_port(origin: str) -> tuple[str, str, int] | None:
     except ValueError:
         return None
     scheme = parts.scheme.lower()
-    if scheme not in ("http", "https") or not host:
+    if (
+        scheme not in ("http", "https")
+        or not host
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    if parts.path == "/":
         return None
     normalized = normalize_peer_ip(host) or host.lower()
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
@@ -155,6 +165,14 @@ def _is_trusted_proxy_peer(peer: str | None, trusted_proxies: frozenset[str]) ->
     return is_loopback_peer(peer) and any(is_loopback_peer(proxy) for proxy in normalized_proxies)
 
 
+def _rate_limit_key(ip_text: str) -> str:
+    """Normalize IPv6 addresses to their /64 prefix so /64 cycling cannot exhaust the rate-limit table."""
+    literal = _ip_literal(ip_text)
+    if isinstance(literal, ipaddress.IPv6Address) and not literal.is_loopback:
+        return str(ipaddress.IPv6Network((literal, 64), strict=False))
+    return ip_text
+
+
 def resolve_enroll_client_key(
     headers: Headers,
     client_host: str | None,
@@ -167,8 +185,8 @@ def resolve_enroll_client_key(
         chain = [normalize_peer_ip(part) for header in xff_values for part in header.split(",") if part.strip()]
         for candidate in reversed(chain):
             if candidate and not _is_trusted_proxy_peer(candidate, trusted_proxies):
-                return candidate
-    return peer or "unknown"
+                return _rate_limit_key(candidate)
+    return _rate_limit_key(peer) if peer else "unknown"
 
 
 def _extract_remote_user(headers: Headers) -> str | None:

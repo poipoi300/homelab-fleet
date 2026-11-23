@@ -1483,6 +1483,13 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
         "Basic YTpi",
         "ipmitool -I lanplus -H 192.168.2.5 -U ADMIN -P ADMIN power status",
         "mysql -u root -pSuperSecret123",
+        "sshpass -p hunter2-ssh ssh root@192.168.2.10",
+        "curl -u admin:hunter2-curl https://nas.lan",
+        "wg set wg0 private-key /tmp/secretkey",
+        "xoxb-1234567890-1234567890-abcdefghijklmnopqrstuvwx",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc",
+        "$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
+        "passphrase=my-disk-passphrase",
         "123456789:AAH_abcdefghijklmnopqrstuvwxyz123456",
         "https://192.168.2.50:8000/api?auth=SuperSecret123",
         fake_jwt,
@@ -1495,17 +1502,47 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
             assert_no_inline_secrets(secret_sample)
         assert redact_sensitive(secret_sample) == "[REDACTED]"
 
-    for bad_key in ("preshared_key", "authorization", "psk", "cookie", "auth"):
+    for bad_key in (
+        "preshared_key",
+        "authorization",
+        "psk",
+        "cookie",
+        "auth",
+        "DB_PASS",
+        "pwd",
+        "user_pw",
+        "wifi_pin",
+        "snmp_community",
+        "passphrase",
+        "privkey",
+    ):
         with pytest.raises(ValueError, match="inline secret"):
             assert_no_inline_secrets({bad_key: "raw-secret-value"})
 
-    # Benign prose and non-secret keys pass cleanly without false positives
+    # Token-metadata fields reject lowercase secret patterns (PATs, API keys, service tokens)
+    for meta_key in ("token_id", "enrollment_token_id", "approval_token_id"):
+        for smuggled in (
+            "ghp_1234567890abcdef1234567890",
+            "sk-ant-api03-1234567890abcdef1234567890",
+            "sk-proj-1234567890abcdef1234567890",
+            "xai-1234567890abcdef1234567890",
+            "op_service_account_1234567890abcdef",
+        ):
+            with pytest.raises(ValueError, match="opaque lowercase token identifier"):
+                assert_no_inline_secrets({meta_key: smuggled})
+            assert redact_sensitive({meta_key: smuggled}) == {meta_key: "[REDACTED]"}
+
+    # Benign prose and non-secret keys (including gpu_passthrough, pinned, bypass, valid token_id) pass cleanly
     assert_no_inline_secrets(
         {
             "sudo": "ALL=(ALL) NOPASSWD:ALL",
             "note": "Basic documentation for homelab setup",
             "author": "operator",
             "auth_required": True,
+            "gpu_passthrough": True,
+            "bypass": False,
+            "pinned": True,
+            "token_id": "enr-12345678",
         }
     )
 
@@ -1669,3 +1706,237 @@ def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> Non
         dst = node_map[edge.target_node]
         assert src.canvas_pos is not None and dst.canvas_pos is not None
         assert src.canvas_pos.x < dst.canvas_pos.x, f"seed edge {edge.id} is not left-to-right"
+
+    # 7. PROFILE_CONFIG_MISMATCH and DUPLICATE_HTTP_HOSTNAME preflight diagnostics
+    mismatch_profiles = {
+        **default_profiles(),
+        "ubuntu-server-base": default_profiles()["ubuntu-server-base"].model_copy(
+            update={"values": {**default_profiles()["ubuntu-server-base"].values, "management_ip": "192.168.2.99"}}
+        ),
+    }
+    mismatch_plan = build_plan(
+        base,
+        Draft(draft_id="prof-mismatch", title="Profile mismatch", base_revision=1, created_at=1.0, graph=base),
+        profiles=mismatch_profiles,
+        mixins=default_mixins(),
+    )
+    assert mismatch_plan.blocked is True
+    assert any(d.code == "PROFILE_CONFIG_MISMATCH" and "brain-1" in d.node_ids for d in mismatch_plan.diagnostics)
+
+    dup_http_edge = TopologyEdge(
+        id="http-dup-tavern",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="comfyui-app",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(hostname="tavern.home.arpa", upstream_port=8188, auth_required=True),
+    )
+    dup_http_plan = build_plan(
+        base,
+        Draft(
+            draft_id="dup-http",
+            title="Duplicate Caddy hostname",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=[*base.edges, dup_http_edge]),
+        ),
+    )
+    assert dup_http_plan.blocked is True
+    assert any(d.code == "DUPLICATE_HTTP_HOSTNAME" for d in dup_http_plan.diagnostics)
+
+    # 8. USB profile.resolved.json allowlists known fields and omits arbitrary custom override keys
+    brain = base.node_map()["brain-1"]
+    resolved_custom = resolve_profile(
+        "ubuntu-server-base",
+        default_profiles(),
+        default_mixins(),
+        overrides={"arcus_profile": "server-brain", "custom_unlisted_note": "should-not-export"},
+        defaults=node_kind_defaults("linux_host"),
+    )
+    bundle = build_usb_bundle(
+        brain,
+        resolved_custom,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-12345678",
+            node_id="brain-1",
+            hub_url="https://192.168.2.2:8443",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="short-lived-bootstrap-token-value",
+        ),
+    )
+    assert "custom_unlisted_note" not in bundle.files["profile.resolved.json"]
+    assert '"server-brain"' in bundle.files["profile.resolved.json"]
+    assert "/proc/mounts" in bundle.files["user-data"]
+
+
+def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytest.TempPathFactory) -> None:
+    """Execute generated _tls_pin_snippet against real TLS servers: CA pin must reject spoofed self-signed leaves."""
+    import hashlib
+    import http.server
+    import ssl
+    import subprocess
+    import threading
+    from pathlib import Path
+
+    from homelab_fleet.domain.provisioning import _tls_pin_snippet
+
+    work = Path(str(tmp_path))
+    # Generate internal CA, valid hub leaf signed by CA, and attacker self-signed leaf
+    ext_cfg = work / "san.cnf"
+    ext_cfg.write_text("subjectAltName=IP:127.0.0.1\n", encoding="utf-8")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "ca.key"),
+            "-out",
+            str(work / "ca.crt"),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Homelab-Test-CA",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "hub.key"),
+            "-out",
+            str(work / "hub.csr"),
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(work / "hub.csr"),
+            "-CA",
+            str(work / "ca.crt"),
+            "-CAkey",
+            str(work / "ca.key"),
+            "-CAcreateserial",
+            "-out",
+            str(work / "hub.crt"),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext_cfg),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "evil.key"),
+            "-out",
+            str(work / "evil.crt"),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    hub_chain = work / "hub-chain.pem"
+    hub_chain.write_text(
+        (work / "hub.crt").read_text(encoding="utf-8") + (work / "ca.crt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    evil_chain = work / "evil-chain.pem"
+    evil_chain.write_text(
+        (work / "evil.crt").read_text(encoding="utf-8") + (work / "ca.crt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    ca_der = subprocess.run(
+        ["openssl", "x509", "-in", str(work / "ca.crt"), "-outform", "DER"], check=True, capture_output=True
+    ).stdout
+    ca_sha = hashlib.sha256(ca_der).hexdigest()
+    hub_pub = subprocess.run(
+        ["openssl", "x509", "-in", str(work / "hub.crt"), "-pubkey", "-noout"], check=True, capture_output=True
+    ).stdout
+    hub_spki_der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"], input=hub_pub, check=True, capture_output=True
+    ).stdout
+    hub_spki_sha = hashlib.sha256(hub_spki_der).hexdigest()
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"ENROLL_OK"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    def _run_probe(chain_file: Path, key_file: Path, pin_sha: str) -> subprocess.CompletedProcess[str]:
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(chain_file), keyfile=str(key_file))
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"https://127.0.0.1:{port}"
+            snippet = _tls_pin_snippet(url, pin_sha)
+            script = (
+                "set -euo pipefail\n"
+                "TLS_DIR=$(mktemp -d)\n"
+                "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
+                f"{snippet}"
+                f'curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{url}/api/enroll"\n'
+            )
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # 1. Attacker self-signed leaf + real CA MUST be rejected under CA pin (never sends curl!)
+    evil_res = _run_probe(evil_chain, work / "evil.key", ca_sha)
+    assert evil_res.returncode != 0
+    assert "ENROLL_OK" not in evil_res.stdout
+
+    # 2. Valid hub leaf signed by pinned CA MUST succeed (survives Caddy leaf renewal)
+    ca_ok = _run_probe(hub_chain, work / "hub.key", ca_sha)
+    assert ca_ok.returncode == 0, ca_ok.stderr
+    assert "ENROLL_OK" in ca_ok.stdout
+
+    # 3. Valid hub leaf under direct leaf SPKI pin MUST succeed
+    spki_ok = _run_probe(hub_chain, work / "hub.key", hub_spki_sha)
+    assert spki_ok.returncode == 0, spki_ok.stderr
+    assert "ENROLL_OK" in spki_ok.stdout

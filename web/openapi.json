@@ -1276,6 +1276,11 @@
             "minLength": 1,
             "title": "Title",
             "type": "string"
+          },
+          "topology_hash": {
+            "default": "",
+            "title": "Topology Hash",
+            "type": "string"
           }
         },
         "required": [
@@ -1284,7 +1289,8 @@
           "base_revision",
           "source",
           "created_at",
-          "graph"
+          "graph",
+          "topology_hash"
         ],
         "title": "Draft",
         "type": "object"

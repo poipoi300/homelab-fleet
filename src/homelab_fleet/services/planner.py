@@ -133,14 +133,31 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self._applied_count = 0
         self._apply_lock = asyncio.Lock()
 
+    def _on_topology_changed(self, committed: object) -> None:
+        del committed
+        last = self.state.last_plan
+        if last is None:
+            return
+        current_draft = self._topology.drafts_map().get(last.draft_id)
+        if (
+            current_draft is None
+            or current_draft.topology_hash != last.topology_hash
+            or current_draft.base_revision != last.base_revision
+            or self._topology.committed.revision != last.committed_revision
+        ):
+            self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
+
     @override
     async def start(self) -> None:
+        self._topology.listen(self._on_topology_changed)
         self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
 
-    async def _build_plan_fresh(self, draft_id: str) -> tuple[Draft, ExecutionPlan]:
+    async def _build_plan_fresh(self, draft_id: str) -> tuple[Draft, ExecutionPlan, int | None]:
         await self._topology.reload_from_db()
+        profile_version: int | None = None
         if self._profiles is not None:
             await self._profiles.reload_from_db()
+            profile_version = await self._profiles.profile_version()
         draft = self._topology.get_draft(draft_id)
         plan = build_plan(
             self._topology.committed,
@@ -148,12 +165,12 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             profiles=self._profiles.profiles_map() if self._profiles is not None else None,
             mixins=self._profiles.mixins_map() if self._profiles is not None else None,
         )
-        return draft, plan
+        return draft, plan, profile_version
 
     @action(title="Run preflight plan", query=True, min_tier="read_only")
     async def simulate(self, request: SimulateInput) -> ExecutionPlan:
         """Simulate `fleet plan` against a staged draft without mutating live infrastructure."""
-        _draft, plan = await self._build_plan_fresh(request.draft_id)
+        _draft, plan, _profile_version = await self._build_plan_fresh(request.draft_id)
         self.set_state(PlannerState(last_plan=plan, applied_count=self._applied_count))
         return plan
 
@@ -186,7 +203,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             raise ActionError(
                 "human approval tokens must be minted interactively from UI or CLI, never MCP", status=403
             )
-        _draft, plan = await self._build_plan_fresh(request.draft_id)
+        _draft, plan, _profile_version = await self._build_plan_fresh(request.draft_id)
         self._assert_reviewed_plan(
             plan,
             expected_topology_hash=request.expected_topology_hash,
@@ -240,7 +257,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
     async def apply(self, request: ApplyPlanInput) -> ApplyResult:
         """Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit."""
         async with self._apply_lock:
-            draft, plan = await self._build_plan_fresh(request.draft_id)
+            draft, plan, profile_version = await self._build_plan_fresh(request.draft_id)
             self._assert_reviewed_plan(
                 plan,
                 expected_topology_hash=request.expected_topology_hash,
@@ -284,6 +301,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 draft.draft_id,
                 expected_graph=draft.graph,
                 expected_topology_hash=plan.topology_hash,
+                expected_profile_version=profile_version,
                 approval_token_hash=token_hash,
                 approval_plan_id=plan.plan_id,
                 forbid_actor_norm=forbid_actor_norm,

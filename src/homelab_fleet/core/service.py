@@ -136,6 +136,8 @@ class Service[ConfigT: BaseModel, StateT: BaseModel]:
         self.config = config
         await self.runtime.db.kv_put("config", self.id, config.model_dump(mode="json"))
         await self.on_config_changed(previous)
+        if config != previous:
+            self.runtime.notify_config_updated(self.id)
         return self.config
 
     def set_state(self, state: StateT) -> None:

@@ -90,6 +90,8 @@ export function App({
   const [connectionState, setConnectionState] = useState<"live" | "reconnecting">("live");
   const [states, setStates] = useState<FleetStates>(initialStates);
   const statesRef = useRef<FleetStates>(initialStates);
+  // Render-only optimistic draft overlay — NEVER mutates statesRef.current so WS RFC 6902 patches stay exact.
+  const [optimisticDrafts, setOptimisticDrafts] = useState<Record<string, Draft>>({});
   const [plansByDraft, setPlansByDraft] = useState<Record<string, ExecutionPlan>>({});
   const [staleDraftIds, setStaleDraftIds] = useState<string[]>([]);
   const draftSignaturesRef = useRef<Record<string, string>>({});
@@ -224,6 +226,12 @@ export function App({
         const result = applyStreamMessage(statesRef.current, message);
         statesRef.current = result.states;
         setStates(result.states);
+        if (
+          message.kind === "hello" ||
+          (message.kind === "state" && message.patch.service === "topology")
+        ) {
+          setOptimisticDrafts({});
+        }
         if (message.kind === "event" && message.event.type === "service.config_reloaded") {
           const svcId = message.event.service;
           void fetchServiceConfig(svcId)
@@ -255,29 +263,17 @@ export function App({
     };
   }, [disableLiveFetch]);
 
-  const mergeDraftIntoState = (updatedDraft: Draft) => {
+  const stageOptimisticDraft = (updatedDraft: Draft) => {
     if (!updatedDraft?.draft_id || !updatedDraft.graph) return;
-    setStates((prev) => {
-      const existingTopo = prev.topology;
-      if (!existingTopo) return prev;
-      const topoStateObj = existingTopo.state as Partial<TopologyState>;
-      const prevDrafts = Array.isArray(topoStateObj.drafts) ? topoStateObj.drafts : [];
-      const exists = prevDrafts.some((item) => item.draft_id === updatedDraft.draft_id);
-      const nextDrafts = exists
-        ? prevDrafts.map((item) => (item.draft_id === updatedDraft.draft_id ? updatedDraft : item))
-        : [updatedDraft, ...prevDrafts];
-      const nextStates: FleetStates = {
-        ...prev,
-        topology: {
-          ...existingTopo,
-          state: {
-            ...existingTopo.state,
-            drafts: nextDrafts as unknown as Record<string, unknown>,
-          },
-        },
-      };
-      statesRef.current = nextStates;
-      return nextStates;
+    setOptimisticDrafts((prev) => ({ ...prev, [updatedDraft.draft_id]: updatedDraft }));
+  };
+
+  const clearOptimisticDraft = (draftId: string) => {
+    setOptimisticDrafts((prev) => {
+      if (!(draftId in prev)) return prev;
+      const next = { ...prev };
+      delete next[draftId];
+      return next;
     });
   };
 
@@ -304,6 +300,15 @@ export function App({
     off_rack_nodes: [],
   }) as unknown as FleetRackSnapshot;
   const topologyState = (states.topology?.state ?? {}) as Partial<TopologyState>;
+  const displayDrafts: Draft[] = (() => {
+    const serverDrafts = topologyState.drafts ?? [];
+    const optimisticList = Object.values(optimisticDrafts);
+    if (optimisticList.length === 0) return serverDrafts;
+    const merged = serverDrafts.map((draft) => optimisticDrafts[draft.draft_id] ?? draft);
+    const seenIds = new Set(serverDrafts.map((draft) => draft.draft_id));
+    const additions = optimisticList.filter((draft) => !seenIds.has(draft.draft_id));
+    return [...additions, ...merged];
+  })();
   const driversState = (states.drivers?.state ?? {}) as { drivers?: DriverDescriptor[] };
   const plannerState = (states.planner?.state ?? {}) as { last_plan?: ExecutionPlan | null };
   const profilesState = (states.profiles?.state ?? {}) as {
@@ -425,7 +430,7 @@ export function App({
             <NodeCanvasView
               nodes={topologyState.committed?.nodes ?? []}
               edges={topologyState.committed?.edges ?? []}
-              drafts={topologyState.drafts ?? []}
+              drafts={displayDrafts}
               drivers={driversState.drivers ?? []}
               onSaveNodeToDraft={async (draftId, node: FleetNode) => {
                 setError(null);
@@ -434,7 +439,7 @@ export function App({
                   node,
                 });
                 if (updated && typeof updated.draft_id === "string" && updated.graph) {
-                  mergeDraftIntoState(updated);
+                  stageOptimisticDraft(updated);
                 }
                 invalidateDraftPlan(draftId);
               }}
@@ -445,7 +450,7 @@ export function App({
                   edge,
                 });
                 if (updated && typeof updated.draft_id === "string" && updated.graph) {
-                  mergeDraftIntoState(updated);
+                  stageOptimisticDraft(updated);
                 }
                 invalidateDraftPlan(draftId);
               }}
@@ -456,7 +461,7 @@ export function App({
                   edge_id: edgeId,
                 });
                 if (updated && typeof updated.draft_id === "string" && updated.graph) {
-                  mergeDraftIntoState(updated);
+                  stageOptimisticDraft(updated);
                 }
                 invalidateDraftPlan(draftId);
               }}
@@ -464,7 +469,7 @@ export function App({
           ) : null}
           {activeView === "plan" ? (
             <PlanView
-              drafts={topologyState.drafts ?? []}
+              drafts={displayDrafts}
               committedRevision={topologyState.committed?.revision}
               lastPlan={plannerState.last_plan ?? null}
               plansByDraft={plansByDraft}
@@ -477,7 +482,7 @@ export function App({
                   source: "ui",
                 });
                 if (created && typeof created.draft_id === "string" && created.graph) {
-                  mergeDraftIntoState(created);
+                  stageOptimisticDraft(created);
                 }
               }}
               onSimulate={async (draftId) => {
@@ -505,6 +510,7 @@ export function App({
                   expected_plan_id: expectedPlanId,
                   ...(approvalToken ? { approval_token: approvalToken } : {}),
                 });
+                clearOptimisticDraft(draftId);
                 invalidateDraftPlan(draftId, { markStale: false });
                 return result;
               }}

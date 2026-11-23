@@ -13,7 +13,7 @@ import {
   safeHttpUrl,
   updateServiceConfig,
 } from "@/api/client";
-import { buildAllowedDevOrigins, isAllowedDevOrigin } from "@/api/devOrigin";
+import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "@/api/devOrigin";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView, StatusBadge } from "@/schema/SchemaView";
 import {
@@ -1311,7 +1311,13 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
   });
 
   test("validates dev proxy origin guard, draft save merge, SecretRef reset, PlanView reuse, and dotted provenance paths", async () => {
-    // 1. Dev server Origin guard accepts exact loopback origins and rejects foreign or cross-port origins
+    // 1. Dev server Origin guard enforces loopback-only HOST and exact loopback origins
+    expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("localhost")).toBe(true);
+    expect(isLoopbackHost("::1")).toBe(true);
+    expect(isLoopbackHost("172.17.0.1")).toBe(false);
+    expect(isLoopbackHost("0.0.0.0")).toBe(false);
+    expect(() => buildAllowedDevOrigins("172.17.0.1", 5180)).toThrow(/loopback/);
     const allowed = buildAllowedDevOrigins("127.0.0.1", 5180);
     expect(isAllowedDevOrigin("http://127.0.0.1:5180", allowed)).toBe(true);
     expect(isAllowedDevOrigin("http://localhost:5180", allowed)).toBe(true);
@@ -1400,8 +1406,30 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(providerSelect.options[0]?.text).toBe("Bitwarden Vault");
     fireEvent.change(providerSelect, { target: { value: "env" } });
     expect(providerSelect.value).toBe("env");
-    // Switching to another truenas_blade node resets SecretRef provider state via key={selected.id}
+    // Switching to another truenas_blade node resets SecretRef provider state via key
     fireEvent.click(screen.getByText("Blade 2"));
+    expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe(
+      "bitwarden",
+    );
+    // Switching between two drafts with the SAME node selected also resets SecretRef provider state
+    const secondBladeDraft = { ...bladeDraft, draft_id: "blade-draft-2", title: "Blade Draft 2" };
+    rerender(
+      <NodeCanvasView
+        nodes={twoBlades as never}
+        edges={[]}
+        drafts={[bladeDraft, secondBladeDraft] as never}
+        drivers={[bladeDriver] as never}
+        onSaveNodeToDraft={async () => {}}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          addedEdges.push(edge);
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Api secret provider"), { target: { value: "env" } });
+    expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe("env");
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "blade-draft-2" },
+    });
     expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe(
       "bitwarden",
     );
@@ -1490,7 +1518,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect((screen.getByLabelText("Management ip") as HTMLInputElement).value).toBe("192.168.2.25");
     cleanup();
 
-    // 4. PlanView refuses to resurrect a previous lastPlan when a draft_id is reused at a newer revision/timestamp
+    // 4. PlanView refuses stale lastPlan when draft topology_hash mismatches (e.g. external edit + reload)
     const oldPlan = SAMPLE_STATES.planner?.state.last_plan;
     const baseDraft = (
       (SAMPLE_STATES.topology?.state.drafts ?? []) as Array<Record<string, unknown>>
@@ -1511,7 +1539,151 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
     cleanup();
 
-    // 5. ProfilesView resolves keyed provenance paths with dots (e.g. hardware.nics[eth0.10].speed_mbps)
+    const editedSameRevDraft = {
+      ...baseDraft,
+      topology_hash: "f".repeat(64),
+    };
+    render(
+      <PlanView
+        drafts={[editedSameRevDraft] as never}
+        committedRevision={1}
+        lastPlan={oldPlan as never}
+        onSimulate={async () => oldPlan as never}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    cleanup();
+
+    // PlanView renders clear empty-diff message when phases=[] and SchemaForm renders (s) for widget="duration"
+    const emptyDiffPlan = { ...(oldPlan as Record<string, unknown>), phases: [] };
+    render(
+      <div>
+        <PlanView
+          drafts={[baseDraft] as never}
+          committedRevision={1}
+          lastPlan={emptyDiffPlan as never}
+          onSimulate={async () => emptyDiffPlan as never}
+        />
+        <SchemaForm
+          schema={{
+            type: "object",
+            properties: {
+              approval_ttl_s: {
+                type: "integer",
+                "x-ui": { widget: "duration" },
+              },
+            },
+          }}
+          value={{ approval_ttl_s: 900 }}
+          onChange={() => {}}
+        />
+      </div>,
+    );
+    expect(screen.getByText(/No changes relative to committed revision/)).toBeTruthy();
+    expect(screen.getByText("(s)")).toBeTruthy();
+    cleanup();
+
+    // 5. Optimistic draft save + subsequent live WS RFC 6902 patch NEVER duplicates drafts or corrupts nodes
+    let wsLive: {
+      onopen: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+    } | null = null;
+    class LivePatchWs {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        wsLive = this;
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = LivePatchWs as unknown as typeof WebSocket;
+    const createdDraftObj = {
+      draft_id: "ws-fresh-draft",
+      title: "WS Fresh",
+      base_revision: 1,
+      source: "ui",
+      created_at: 200,
+      topology_hash: "1".repeat(64),
+      graph: {
+        schema_version: 1,
+        revision: 1,
+        racks: [],
+        nodes: SAMPLE_NODES,
+        edges: SAMPLE_EDGES,
+      },
+    };
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({ show_planned_cards: true }), { status: 200 });
+      }
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify(createdDraftObj), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const { unmount: unmountWs } = render(<App />);
+    await waitFor(() => expect(wsLive).not.toBeNull());
+    act(() => {
+      wsLive?.onopen?.();
+      wsLive?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: ((SAMPLE_STATES.topology?.state ?? {}) as Record<string, unknown>)
+                  .committed,
+                drafts: [],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+          ],
+        }),
+      });
+    });
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.change(screen.getByPlaceholderText("add-caddy-route"), {
+      target: { value: "ws-fresh-draft" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Describe the change..."), {
+      target: { value: "WS Fresh" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
+    await waitFor(() => expect(screen.getByText("Staged Drafts (1)")).toBeTruthy());
+    // Now deliver the delayed server RFC 6902 rev 2 patch adding the same draft — MUST stay 1, never 2!
+    act(() => {
+      wsLive?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "add", path: "/drafts/0", value: createdDraftObj }],
+          },
+        }),
+      });
+    });
+    expect(screen.getByText("Staged Drafts (1)")).toBeTruthy();
+    expect(screen.getAllByText(/ws-fresh-draft/).length).toBe(1);
+    unmountWs();
+    cleanup();
+
+    // 6. ProfilesView resolves keyed provenance paths with dots (e.g. hardware.nics[eth0.10].speed_mbps)
     render(
       <ProfilesView
         profiles={SAMPLE_STATES.profiles?.state.profiles as never}

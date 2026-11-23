@@ -12,7 +12,7 @@ from pydantic import JsonValue
 _BASIC_AUTH_RE = re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
 
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
     ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
     ("wireguard-preshared-key", re.compile(r"(?im)^\s*PresharedKey\s*=\s*\S+")),
     ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@")),
@@ -23,6 +23,7 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,})"
         ),
     ),
+    ("slack-token", re.compile(r"(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}")),
     ("telegram-bot-token", re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}")),
     ("anthropic-key", re.compile(r"(?<![A-Za-z0-9-])sk-ant-[A-Za-z0-9_-]{16,}")),
     ("openai-key", re.compile(r"(?<![A-Za-z0-9-])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
@@ -37,13 +38,29 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("basic-auth-header", _BASIC_AUTH_RE),
     ("jwt-token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-    ("cli-inline-password", re.compile(r"(?i)\b(?:ipmitool\b[^\r\n]*?-P\s+\S+|mysql\b[^\r\n]*?-p[^\s]+)")),
+    (
+        "password-hash",
+        re.compile(r"(?:\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}|\$apr1\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{22}|\$[56]\$[^\s:]+)"),
+    ),
+    (
+        "cli-inline-password",
+        re.compile(
+            r"(?i)\b(?:"
+            r"ipmitool\b[^\r\n]*?-P\s+\S+"
+            r"|mysql\b[^\r\n]*?-p[^\s]+"
+            r"|sshpass\b[^\r\n]*?-p\s*\S+"
+            r"|curl\b[^\r\n]*?(?:-u|--user)(?:\s+|=)[^\s:]+:[^\s]+"
+            r"|wg\s+set\b[^\r\n]*?\b(?:private-key|preshared-key)\s+\S+"
+            r")"
+        ),
+    ),
     ("url-auth-param", re.compile(r"(?i)[?&#]auth=[^\s&#\"']+")),
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;#])[\"']?([a-z0-9_.-]*?(?:password|passwd|private[_-]?key|preshared[_-]?key|"
-            r"api[_-]?key|token|secret|credentials?|bearer|master[_-]?key|webpassword))[\"']?"
+            r"(?im)(?:^|[\s{,&?;#])[\"']?([a-z0-9_.-]*?(?:password|passwd|passphrase|private[_-]?key|priv[_-]?key|"
+            r"preshared[_-]?key|api[_-]?key|token|secret|credentials?|bearer|master[_-]?key|webpassword|"
+            r"(?:^|[_.-])(?:pass|pwd|pw)))[\"']?"
             r"\s*[:=]\s*[\"']?([^\s\"',}&;#]+)",
         ),
     ),
@@ -56,8 +73,10 @@ _NON_SECRET_ASSIGNMENT_LITERALS: frozenset[str] = frozenset(
 _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "privatekey",
+    "privkey",
     "presharedkey",
     "psk",
     "apikey",
@@ -68,7 +87,15 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "bearer",
     "authorization",
     "cookie",
+    "signingkey",
+    "encryptionkey",
+    "hmackey",
+    "masterkey",
+    "snmpcommunity",
 )
+
+_SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "community"})
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 # Strictly opaque structural token-identifier fields (never secret_ref, api_token_id, password_token_id, etc.).
 _SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid", "approvaltokenid"})
@@ -81,6 +108,11 @@ def _normalize_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]", "", key.lower())
 
 
+def _key_segments(key: str) -> tuple[str, ...]:
+    split_camel = _CAMEL_BOUNDARY_RE.sub("_", key)
+    return tuple(part.lower() for part in re.split(r"[^A-Za-z0-9]+", split_camel) if part)
+
+
 def is_sensitive_key(key: str) -> bool:
     """Return True when a field/dict key name denotes a credential or secret (case/camelCase/hyphen-insensitive)."""
     norm = _normalize_key(key)
@@ -88,7 +120,9 @@ def is_sensitive_key(key: str) -> bool:
         return False
     if norm in {"token", "auth"} or norm.endswith("token"):
         return True
-    return any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS)
+    if any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS):
+        return True
+    return any(seg in _SENSITIVE_KEY_SEGMENTS for seg in _key_segments(key))
 
 
 def _is_safe_token_meta_value(key_norm: str, value: object) -> bool:
@@ -96,7 +130,9 @@ def _is_safe_token_meta_value(key_norm: str, value: object) -> bool:
         return False
     if value is None:
         return True
-    return isinstance(value, str) and bool(_SAFE_TOKEN_ID_VALUE_RE.fullmatch(value))
+    if not isinstance(value, str) or not _SAFE_TOKEN_ID_VALUE_RE.fullmatch(value):
+        return False
+    return find_secret_violation(value) is None
 
 
 def is_secret_ref_dict(value: object) -> bool:

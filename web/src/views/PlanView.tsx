@@ -61,7 +61,8 @@ export function PlanView({
     lastPlan.draft_id === selectedDraft.draft_id &&
     lastPlan.base_revision === selectedDraft.base_revision &&
     (committedRevision === undefined || lastPlan.committed_revision === committedRevision) &&
-    lastPlan.generated_at >= selectedDraft.created_at;
+    lastPlan.generated_at >= selectedDraft.created_at &&
+    (!selectedDraft.topology_hash || lastPlan.topology_hash === selectedDraft.topology_hash);
   const activePlan = activeDraftId
     ? (plansByDraft[activeDraftId] ?? (lastPlanMatchesSelected ? lastPlan : null))
     : null;
@@ -323,6 +324,11 @@ export function PlanView({
           ) : null}
 
           <div className="flex flex-col gap-3">
+            {activePlan.phases.length === 0 ? (
+              <p className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2 text-xs text-[var(--fleet-muted)]">
+                No changes relative to committed revision {activePlan.committed_revision}.
+              </p>
+            ) : null}
             {activePlan.phases.map((phase) => (
               <div
                 key={phase.phase_id}

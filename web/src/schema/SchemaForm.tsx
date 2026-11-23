@@ -262,6 +262,7 @@ function FieldRow({
   const id = useId();
   const label = labelOf(field.name, field.schema);
   const help = field.ui.help ?? field.schema.description;
+  const unit = field.ui.unit ?? (field.ui.widget === "duration" ? "s" : undefined);
   const isBool = field.schema.type === "boolean";
 
   return (
@@ -276,9 +277,7 @@ function FieldRow({
       <div className="flex flex-col gap-0.5">
         <label htmlFor={id} className="text-xs font-medium text-[var(--fleet-text)]">
           {label}
-          {field.ui.unit ? (
-            <span className="ml-1 text-[var(--fleet-muted)]">({field.ui.unit})</span>
-          ) : null}
+          {unit ? <span className="ml-1 text-[var(--fleet-muted)]">({unit})</span> : null}
         </label>
         {help ? <p className="text-xs text-[var(--fleet-muted)]">{help}</p> : null}
       </div>

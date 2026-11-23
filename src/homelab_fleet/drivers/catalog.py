@@ -230,13 +230,22 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
     for root in roots:
         if not root.is_dir():
             continue
-        candidates = [root / "forge.project.toml", *sorted(root.glob("*/forge.project.toml"))]
+        seen_paths: set[Path] = set()
+        candidates: list[Path] = []
+        for path in (
+            root / "forge.project.toml",
+            *sorted(root.glob("*/forge.project.toml")),
+            *sorted(root.glob("*/*/forge.project.toml")),
+        ):
+            if path not in seen_paths:
+                seen_paths.add(path)
+                candidates.append(path)
         for manifest_path in candidates:
             if not manifest_path.is_file():
                 continue
             try:
                 data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, tomllib.TOMLDecodeError):
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
                 continue
             project = data.get("project")
             if not isinstance(project, dict) or not isinstance(project.get("id"), str):
@@ -288,8 +297,11 @@ def _extract_port(port_cfg: object) -> int | None:
     if not isinstance(port_cfg, dict):
         return None
     policy = port_cfg.get("policy")
-    if policy == "pinned" and isinstance(port_cfg.get("port"), int):
-        return int(port_cfg["port"])
-    if policy == "dynamic" and isinstance(port_cfg.get("preferred"), int):
-        return int(port_cfg["preferred"])
+    raw_port: object = None
+    if policy == "pinned":
+        raw_port = port_cfg.get("port")
+    elif policy == "dynamic":
+        raw_port = port_cfg.get("preferred")
+    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+        return raw_port
     return None
