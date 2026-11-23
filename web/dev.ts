@@ -17,9 +17,12 @@ const server = Bun.serve<Upstream>({
     "/api/*": (request: Request) => {
       const url = new URL(request.url);
       const target = new URL(url.pathname + url.search, api);
+      const headers = new Headers(request.headers);
+      headers.set("host", api.host);
+      if (headers.has("origin")) headers.set("origin", api.origin);
       return fetch(target, {
         method: request.method,
-        headers: request.headers,
+        headers,
         body: request.body,
       });
     },

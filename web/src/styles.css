@@ -6,10 +6,13 @@
     color-scheme: dark light;
     --fleet-bg: #f8fafc;
     --fleet-surface: #ffffff;
+    --fleet-surface-subtle: #f1f5f9;
     --fleet-border: #e2e8f0;
     --fleet-text: #0f172a;
     --fleet-muted: #475569;
-    --fleet-accent: #0284c7;
+    --fleet-accent: #0369a1;
+    --fleet-edge-stroke: #0369a1;
+    --fleet-edge-label: #334155;
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
@@ -18,20 +21,26 @@
     color-scheme: dark;
     --fleet-bg: #09090b;
     --fleet-surface: #18181b;
+    --fleet-surface-subtle: #111114;
     --fleet-border: #27272a;
     --fleet-text: #f4f4f5;
     --fleet-muted: #a1a1aa;
     --fleet-accent: #38bdf8;
+    --fleet-edge-stroke: #38bdf8;
+    --fleet-edge-label: #a1a1aa;
   }
 
   :root[data-theme="light"] {
     color-scheme: light;
     --fleet-bg: #f8fafc;
     --fleet-surface: #ffffff;
+    --fleet-surface-subtle: #f1f5f9;
     --fleet-border: #e2e8f0;
     --fleet-text: #0f172a;
     --fleet-muted: #475569;
-    --fleet-accent: #0284c7;
+    --fleet-accent: #0369a1;
+    --fleet-edge-stroke: #0369a1;
+    --fleet-edge-label: #334155;
   }
 
   body {
@@ -56,5 +65,16 @@
 
   .figures {
     font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
   }
 }

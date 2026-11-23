@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.topology import (
@@ -126,52 +126,55 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         nodes = list(committed.nodes)
         edges = list(committed.edges)
         existing_edge_ids = {edge.id for edge in edges}
-        for idx, item in enumerate(candidates):
-            nodes.append(
-                FleetNode(
-                    id=item.suggested_id,
-                    label=item.label,
-                    lifecycle="live",
-                    config=AppServiceConfig(
-                        host_node_id=item.host_node_id,
-                        category=item.category,
-                        runtime=item.runtime,
-                        port=item.port,
-                        launch_url=item.launch_url,
-                        health_path=item.health_path,
-                        controllable=True,
-                        forge_project_id=item.forge_project_id,
-                    ),
-                    canvas_pos=CanvasPosition(x=1180, y=860 + idx * 80),
-                    tags=["discovered", item.runtime],
-                )
-            )
-            edge_id = bounded_slug("host-", item.suggested_id)
-            if item.host_node_id in existing and edge_id not in existing_edge_ids:
-                edges.append(
-                    TopologyEdge(
-                        id=edge_id,
-                        source_node=item.host_node_id,
-                        source_socket="workloads",
-                        target_node=item.suggested_id,
-                        target_socket="hosted-on",
-                        data=HostsWorkloadEdgeData(isolation="native"),
+        try:
+            for idx, item in enumerate(candidates):
+                nodes.append(
+                    FleetNode(
+                        id=item.suggested_id,
+                        label=item.label,
+                        lifecycle="live",
+                        config=AppServiceConfig(
+                            host_node_id=item.host_node_id,
+                            category=item.category,
+                            runtime=item.runtime,
+                            port=item.port,
+                            launch_url=item.launch_url,
+                            health_path=item.health_path,
+                            controllable=True,
+                            forge_project_id=item.forge_project_id,
+                        ),
+                        canvas_pos=CanvasPosition(x=1180, y=860 + idx * 80),
+                        tags=["discovered", item.runtime],
                     )
                 )
-                existing_edge_ids.add(edge_id)
+                edge_id = bounded_slug("host-", item.suggested_id)
+                if item.host_node_id in existing and edge_id not in existing_edge_ids:
+                    edges.append(
+                        TopologyEdge(
+                            id=edge_id,
+                            source_node=item.host_node_id,
+                            source_socket="workloads",
+                            target_node=item.suggested_id,
+                            target_socket="hosted-on",
+                            data=HostsWorkloadEdgeData(isolation="native"),
+                        )
+                    )
+                    existing_edge_ids.add(edge_id)
 
-        draft = Draft(
-            draft_id=draft_id,
-            title=f"Import {len(candidates)} discovered service(s)",
-            base_revision=committed.revision,
-            source="inventory_import",
-            created_at=time.time(),
-            graph=TopologyGraph(
-                schema_version=committed.schema_version,
-                revision=committed.revision,
-                racks=committed.racks,
-                nodes=nodes,
-                edges=edges,
-            ),
-        )
+            draft = Draft(
+                draft_id=draft_id,
+                title=f"Import {len(candidates)} discovered service(s)",
+                base_revision=committed.revision,
+                source="inventory_import",
+                created_at=time.time(),
+                graph=TopologyGraph(
+                    schema_version=committed.schema_version,
+                    revision=committed.revision,
+                    racks=committed.racks,
+                    nodes=nodes,
+                    edges=edges,
+                ),
+            )
+        except ValidationError as error:
+            raise ActionError(f"cannot import discovered services into draft: {error}", status=422) from error
         return await self._topology.save_draft(draft, create_only=True)

@@ -209,8 +209,17 @@ def observe_local_host(node_id: str) -> NodeObservation:
 
 
 def _slugify(raw: str) -> str:
-    cleaned = _SLUG_CLEAN_RE.sub("-", raw.lower()).strip("-")
-    return cleaned[:60] or "app"
+    from homelab_fleet.domain.topology import bounded_slug
+
+    cleaned = _SLUG_CLEAN_RE.sub("-", raw.lower()).strip("-") or "app"
+    return bounded_slug("", cleaned)
+
+
+def _format_url_host(raw_host: str) -> str:
+    host = raw_host.strip() or "127.0.0.1"
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
 
 
 def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "workstation-1") -> list[DiscoveredService]:
@@ -248,7 +257,7 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
                 if suggested in seen_ids:
                     continue
                 seen_ids.add(suggested)
-                host = str(svc.get("host") or "127.0.0.1")
+                host = _format_url_host(str(svc.get("host") or "127.0.0.1"))
                 open_path = str(svc.get("open") or "/")
                 if not open_path.startswith("/"):
                     open_path = f"/{open_path}"

@@ -53,14 +53,14 @@ AuditListener = Callable[[AuditEntry], None]
 
 MIGRATIONS: tuple[str, ...] = (
     """
-    CREATE TABLE kv (
+    CREATE TABLE IF NOT EXISTS kv (
         namespace TEXT NOT NULL,
         key TEXT NOT NULL,
         value TEXT NOT NULL,
         updated_at REAL NOT NULL,
         PRIMARY KEY (namespace, key)
     );
-    CREATE TABLE audit_log (
+    CREATE TABLE IF NOT EXISTS audit_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts REAL NOT NULL,
         actor TEXT NOT NULL,
@@ -70,8 +70,8 @@ MIGRATIONS: tuple[str, ...] = (
         summary TEXT NOT NULL,
         outcome TEXT NOT NULL
     );
-    CREATE INDEX audit_log_ts ON audit_log (ts);
-    CREATE TABLE enrollment_tokens (
+    CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts);
+    CREATE TABLE IF NOT EXISTS enrollment_tokens (
         token_id TEXT PRIMARY KEY,
         node_id TEXT NOT NULL,
         token_hash TEXT NOT NULL,
@@ -80,7 +80,7 @@ MIGRATIONS: tuple[str, ...] = (
         consumed_at REAL,
         revoked_at REAL
     );
-    CREATE TABLE approval_tokens (
+    CREATE TABLE IF NOT EXISTS approval_tokens (
         token_hash TEXT PRIMARY KEY,
         plan_id TEXT NOT NULL,
         topology_hash TEXT NOT NULL,
@@ -138,6 +138,10 @@ class Database:
         async with self._connection.execute("PRAGMA user_version") as cursor:
             row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
+        if version > len(MIGRATIONS):
+            raise RuntimeError(
+                f"database schema user_version {version} is newer than supported version {len(MIGRATIONS)}"
+            )
         for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
             try:
                 await self._connection.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {index};\nCOMMIT;")

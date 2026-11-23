@@ -324,7 +324,7 @@ def _effective_profile_values(
     mixins: Mapping[str, HardwareMixin] | None,
 ) -> tuple[dict[str, JsonValue], str | None]:
     """Resolve effective profile + override + param values for preflight verification."""
-    if node.profile_id and profiles is not None and node.profile_id in profiles:
+    if node.profile_id and profiles is not None:
         try:
             resolved = resolve_profile(
                 node.profile_id,
@@ -698,11 +698,17 @@ def _preflight(
             dep_adj[edge.target_node].add(edge.source_node)
         elif isinstance(edge.data, DnsRecordEdgeData):
             dst_node = nodes.get(edge.target_node)
-            dst_stage = _CREATE_STAGE_ORDER[dst_node.kind][0] if dst_node is not None else 0
-            if dst_stage >= _CREATE_STAGE_ORDER["pihole_dns"][0]:
-                dep_adj[edge.target_node].add(edge.source_node)
-            else:
+            # DNS records depend on IP-bearing underlay hosts, and precede apps/ingress that resolve them.
+            if dst_node is not None and dst_node.kind in {
+                "gateway",
+                "unifi_switch",
+                "ipmi_bmc",
+                "truenas_blade",
+                "linux_host",
+            }:
                 dep_adj[edge.source_node].add(edge.target_node)
+            else:
+                dep_adj[edge.target_node].add(edge.source_node)
         elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
             dep_adj[edge.source_node].add(edge.target_node)
     for node in graph.nodes:
@@ -928,12 +934,17 @@ def _step_dependencies(
             add_dep(edge.source_node, edge.target_node)
         elif isinstance(edge.data, DnsRecordEdgeData):
             dst_node = target_nodes.get(edge.target_node)
-            dst_stage = _CREATE_STAGE_ORDER[dst_node.kind][0] if dst_node is not None else 0
-            # DNS records expand before ingress/auth cutover, after host/storage/workloads exist
-            if dst_stage >= _CREATE_STAGE_ORDER["pihole_dns"][0]:
-                add_dep(edge.source_node, edge.target_node)
-            else:
+            # DNS records run after IP-bearing hosts exist and before apps/ingress that resolve them.
+            if dst_node is not None and dst_node.kind in {
+                "gateway",
+                "unifi_switch",
+                "ipmi_bmc",
+                "truenas_blade",
+                "linux_host",
+            }:
                 add_dep(edge.target_node, edge.source_node)
+            else:
+                add_dep(edge.source_node, edge.target_node)
         elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
             # source depends on target (or caddy proxies to target) -> target runs before source
             add_dep(edge.target_node, edge.source_node)

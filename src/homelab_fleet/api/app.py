@@ -349,7 +349,7 @@ def create_app(
             await runtime.stop()
 
     app = FastAPI(title="homelab-fleet", version="1", lifespan=lifespan)
-    restrict_access(app, allowed_hosts)
+    restrict_access(app, allowed_hosts, trusted_proxies=proxy_set)
 
     @app.exception_handler(ActionError)
     async def action_error(_request: Request, error: ActionError) -> JSONResponse:

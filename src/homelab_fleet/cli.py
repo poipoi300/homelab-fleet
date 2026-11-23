@@ -84,32 +84,23 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
         else:
             print(json.dumps(plan.model_dump(mode="json"), indent=2, sort_keys=True))
         return 1 if plan.blocked else 0
+    except ActionError as error:
+        print(f"error ({error.status}): {error.message}")
+        return 1
     finally:
         await runtime.stop()
 
 
-async def _run_approve(draft_id: str, topology_hash: str | None, data_dir: Path | None) -> int:
+async def _run_approve(draft_id: str, topology_hash: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     await runtime.start()
     try:
         actor = getpass.getuser()
-        resolved_hash = topology_hash
-        if resolved_hash is None:
-            simulated = await runtime.invoke(
-                "planner",
-                "simulate",
-                {"draft_id": draft_id},
-                actor=actor,
-                channel="cli",
-                tier="full_operator",
-            )
-            assert isinstance(simulated, ExecutionPlan)
-            resolved_hash = simulated.topology_hash
         receipt = await runtime.invoke(
             "planner",
             "mint-approval",
-            {"draft_id": draft_id, "expected_topology_hash": resolved_hash},
+            {"draft_id": draft_id, "expected_topology_hash": topology_hash},
             actor=actor,
             channel="cli",
             tier="full_operator",
@@ -126,27 +117,15 @@ async def _run_approve(draft_id: str, topology_hash: str | None, data_dir: Path 
 async def _run_apply(
     draft_id: str,
     approval_token: str | None,
-    topology_hash: str | None,
-    actor: str,
+    topology_hash: str,
     data_dir: Path | None,
 ) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     await runtime.start()
     try:
-        resolved_hash = topology_hash
-        if resolved_hash is None:
-            simulated = await runtime.invoke(
-                "planner",
-                "simulate",
-                {"draft_id": draft_id},
-                actor=actor,
-                channel="cli",
-                tier="full_operator",
-            )
-            assert isinstance(simulated, ExecutionPlan)
-            resolved_hash = simulated.topology_hash
-        payload: dict[str, JsonValue] = {"draft_id": draft_id, "expected_topology_hash": resolved_hash}
+        actor = getpass.getuser()
+        payload: dict[str, JsonValue] = {"draft_id": draft_id, "expected_topology_hash": topology_hash}
         if approval_token is not None:
             payload["approval_token"] = approval_token
         result = await runtime.invoke(
@@ -201,13 +180,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     approve_cmd = sub.add_parser("approve", help="Mint an interactive single-use human approval token for a draft.")
     approve_cmd.add_argument("--draft-id", required=True)
-    approve_cmd.add_argument("--topology-hash", default=None, help="Pin approval strictly to a reviewed topology_hash.")
+    approve_cmd.add_argument(
+        "--topology-hash",
+        required=True,
+        help="Reviewed 64-hex topology_hash from `homelab-fleet plan`.",
+    )
 
     apply_cmd = sub.add_parser("apply", help="Apply a staged draft through preflight and approval gates.")
     apply_cmd.add_argument("--draft-id", required=True)
     apply_cmd.add_argument("--approval-token", default=None)
-    apply_cmd.add_argument("--topology-hash", default=None, help="Pin apply strictly to a reviewed topology_hash.")
-    apply_cmd.add_argument("--actor", default=getpass.getuser())
+    apply_cmd.add_argument(
+        "--topology-hash",
+        required=True,
+        help="Reviewed 64-hex topology_hash from `homelab-fleet plan`.",
+    )
 
     mcp_cmd = sub.add_parser("mcp", help="Run the policy-gated MCP server on stdio.")
     mcp_cmd.add_argument(
@@ -229,16 +215,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "approve":
         return asyncio.run(_run_approve(args.draft_id, args.topology_hash, args.data_dir))
     if args.command == "apply":
-        return asyncio.run(
-            _run_apply(args.draft_id, args.approval_token, args.topology_hash, args.actor, args.data_dir)
-        )
+        return asyncio.run(_run_apply(args.draft_id, args.approval_token, args.topology_hash, args.data_dir))
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":
         paths = DataPaths(args.data_dir.resolve()) if args.data_dir else DataPaths.default()
         allowed = [*LOOPBACK_HOSTS, *args.allow_host]
         app = build_app(paths=paths, allowed_hosts=allowed, trusted_proxies=args.trusted_proxy)
-        uvicorn.run(app, host=args.host, port=args.port)
+        # Preserve the real TCP peer address so fail-closed trusted_proxies / OriginGuard cannot be bypassed.
+        uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
         return 0
     return 2
 

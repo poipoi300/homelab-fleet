@@ -47,10 +47,14 @@ export function PlanView({
   const [applyBanner, setApplyBanner] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
-  const selectedIsStale = selectedDraftId !== null && staleDraftIds.includes(selectedDraftId);
-  const activePlan = selectedDraftId
-    ? (plansByDraft[selectedDraftId] ??
-      (!selectedIsStale && lastPlan && lastPlan.draft_id === selectedDraftId ? lastPlan : null))
+  const selectedDraft = selectedDraftId
+    ? (drafts.find((draft) => draft.draft_id === selectedDraftId) ?? null)
+    : null;
+  const activeDraftId = selectedDraft?.draft_id ?? null;
+  const selectedIsStale = activeDraftId !== null && staleDraftIds.includes(activeDraftId);
+  const activePlan = activeDraftId
+    ? (plansByDraft[activeDraftId] ??
+      (!selectedIsStale && lastPlan && lastPlan.draft_id === activeDraftId ? lastPlan : null))
     : null;
 
   const needsApproval =
@@ -66,8 +70,8 @@ export function PlanView({
   return (
     <section className="mx-auto flex w-full max-w-5xl flex-col gap-6">
       <div>
-        <h1 className="text-xl font-semibold text-slate-900 dark:text-zinc-50">Plan &amp; Apply</h1>
-        <p className="text-sm text-slate-600 dark:text-zinc-400">
+        <h1 className="text-xl font-semibold text-[var(--fleet-text)]">Plan &amp; Apply</h1>
+        <p className="text-sm text-[var(--fleet-muted)]">
           Create drafts, run preflight checks, inspect cut-vertex reachability and field diffs, mint
           human approval tokens, and apply safely.
         </p>
@@ -89,26 +93,26 @@ export function PlanView({
               })
               .catch((err: unknown) => setPlanError(String(err)));
           }}
-          className="flex flex-wrap items-end gap-2 rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/40"
+          className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4"
         >
-          <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-zinc-400">
+          <label className="flex flex-col gap-1 text-xs text-[var(--fleet-muted)]">
             <span>Draft ID</span>
             <input
               type="text"
               placeholder="add-caddy-route"
               value={newDraftId}
               onChange={(event) => setNewDraftId(event.target.value)}
-              className="w-48 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              className="w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)]"
             />
           </label>
-          <label className="flex flex-1 flex-col gap-1 text-xs text-slate-600 dark:text-zinc-400">
+          <label className="flex flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
             <span>Title</span>
             <input
               type="text"
               placeholder="Describe the change..."
               value={newTitle}
               onChange={(event) => setNewTitle(event.target.value)}
-              className="min-w-48 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              className="min-w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-text)]"
             />
           </label>
           <button
@@ -138,33 +142,33 @@ export function PlanView({
         </div>
       ) : null}
 
-      <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
-        <h2 className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
+      <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+        <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
           Staged Drafts ({drafts.length})
         </h2>
         {drafts.length === 0 ? (
-          <p className="mt-2 text-xs text-slate-600 dark:text-zinc-400">
+          <p className="mt-2 text-xs text-[var(--fleet-muted)]">
             No staged drafts yet. Create a draft above or via CLI/MCP (`topology__create_draft`).
           </p>
         ) : (
           <ul className="mt-3 flex flex-col gap-2">
             {drafts.map((draft) => {
-              const isSelected = selectedDraftId === draft.draft_id;
+              const isSelected = activeDraftId === draft.draft_id;
               return (
                 <li
                   key={draft.draft_id}
                   aria-current={isSelected ? "true" : undefined}
                   className={
                     isSelected
-                      ? "flex items-center justify-between rounded-lg border border-sky-500 bg-sky-50/40 px-3 py-2 dark:border-sky-600 dark:bg-sky-950/20"
-                      : "flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-950"
+                      ? "flex items-center justify-between rounded-lg border border-sky-600 bg-sky-50/40 px-3 py-2 dark:border-sky-500 dark:bg-sky-950/20"
+                      : "flex items-center justify-between rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2"
                   }
                 >
                   <div>
-                    <div className="text-sm font-medium text-slate-900 dark:text-zinc-100">
+                    <div className="text-sm font-medium text-[var(--fleet-text)]">
                       {draft.title}
                     </div>
-                    <div className="figures font-mono text-xs text-slate-500 dark:text-zinc-400">
+                    <div className="figures font-mono text-xs text-[var(--fleet-muted)]">
                       {draft.draft_id} · base rev {draft.base_revision} · {draft.source}
                     </div>
                   </div>
@@ -178,7 +182,7 @@ export function PlanView({
                         setPlanError(String(err)),
                       );
                     }}
-                    className="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500"
+                    className="rounded-md bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600"
                   >
                     Run fleet plan
                   </button>
@@ -194,8 +198,8 @@ export function PlanView({
           role="alert"
           className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200"
         >
-          Draft <code className="font-mono">{selectedDraftId}</code> changed after the last plan
-          run. Re-run <strong>Run fleet plan</strong> to inspect the updated diff before applying.
+          Draft <code className="font-mono">{activeDraftId}</code> changed after the last plan run.
+          Re-run <strong>Run fleet plan</strong> to inspect the updated diff before applying.
         </div>
       ) : null}
 
@@ -251,13 +255,14 @@ export function PlanView({
                     )
                       .then((result) => {
                         setReceipt(null);
+                        setSelectedDraftId(null);
                         setApplyBanner(
                           `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`,
                         );
                       })
                       .catch((err: unknown) => setPlanError(String(err)));
                   }}
-                  className="rounded-md bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="rounded-md bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Apply Plan
                 </button>
@@ -290,7 +295,7 @@ export function PlanView({
               {activePlan.diagnostics.map((diag) => (
                 <div
                   key={`${diag.code}:${diag.severity}:${diag.message}`}
-                  className="flex items-start gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                  className="flex items-start gap-2 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2 text-xs"
                 >
                   <StatusBadge
                     label={diag.severity}
@@ -302,7 +307,7 @@ export function PlanView({
                           : "info"
                     }
                   />
-                  <span className="text-slate-800 dark:text-zinc-200">{diag.message}</span>
+                  <span className="text-[var(--fleet-text)]">{diag.message}</span>
                 </div>
               ))}
             </div>
@@ -312,13 +317,13 @@ export function PlanView({
             {activePlan.phases.map((phase) => (
               <div
                 key={phase.phase_id}
-                className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-zinc-800 dark:bg-zinc-950"
+                className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3"
               >
-                <div className="flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-zinc-200">
+                <div className="flex items-center justify-between text-xs font-semibold text-[var(--fleet-text)]">
                   <span>
                     Phase {phase.order}: {phase.title}
                   </span>
-                  <span className="text-slate-500 dark:text-zinc-400">
+                  <span className="text-[var(--fleet-muted)]">
                     {phase.parallel_safe ? "parallel-safe" : "ordered"}
                   </span>
                 </div>
@@ -326,13 +331,13 @@ export function PlanView({
                   {phase.steps.map((step) => (
                     <li
                       key={step.step_id}
-                      className="flex flex-col gap-1.5 rounded border border-slate-200 bg-white p-2 text-xs text-slate-700 dark:border-zinc-900 dark:bg-zinc-900/40 dark:text-zinc-300"
+                      className="flex flex-col gap-1.5 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2 text-xs text-[var(--fleet-text)]"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span>{step.summary}</span>
                         <StatusBadge label={step.risk} tone={RISK_TONE[step.risk]} />
                       </div>
-                      <div className="flex flex-wrap gap-3 font-mono text-[11px] text-slate-500 dark:text-zinc-400">
+                      <div className="flex flex-wrap gap-3 font-mono text-[11px] text-[var(--fleet-muted)]">
                         <span>driver: {step.driver}</span>
                         <span>verify: {step.verification.check_kind}</span>
                         {step.rollback ? (
@@ -345,7 +350,7 @@ export function PlanView({
                         ) : null}
                       </div>
                       {step.changes.length > 0 ? (
-                        <ul className="space-y-0.5 border-t border-slate-200 pt-1 font-mono text-[11px] text-slate-600 dark:border-zinc-800/80 dark:text-zinc-400">
+                        <ul className="space-y-0.5 border-t border-[var(--fleet-border)] pt-1 font-mono text-[11px] text-[var(--fleet-muted)]">
                           {step.changes.map((change) => (
                             <li key={change.field}>
                               {change.field}: {JSON.stringify(change.before)} -&gt;{" "}

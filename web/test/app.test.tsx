@@ -755,9 +755,9 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(document.documentElement.dataset.theme).toBe(initialTheme);
 
     // Category filter & empty search state
-    fireEvent.click(screen.getByRole("tab", { name: "Core" }));
+    fireEvent.click(screen.getByRole("button", { name: "Core" }));
     expect(screen.queryByText("SillyTavern")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "All (2)" }));
+    fireEvent.click(screen.getByRole("button", { name: "All (2)" }));
     fireEvent.change(screen.getByLabelText("Filter services"), { target: { value: "no-match" } });
     expect(screen.getByText("No services match the current filter.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Filter services"), { target: { value: "" } });
@@ -784,7 +784,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
     expect(screen.getByRole("heading", { name: "Node Canvas" })).toBeTruthy();
     expect(screen.getByText(/workloads ●/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "apps" }));
+    fireEvent.click(screen.getByRole("button", { name: "apps" }));
     fireEvent.change(screen.getByLabelText("Active graph source"), {
       target: { value: "demo-draft" },
     });
@@ -799,9 +799,10 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge dep-brain-silly"),
     );
-    // Exercise ethernet + http_upstream + hosts_workload + edge removal + blank edge validation
+    // Exercise ethernet (port + VLAN), http_upstream, auth_policy (bypass), hosts_workload, wireguard_peer, removal
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
     fireEvent.change(screen.getByLabelText("Ethernet switch port"), { target: { value: "14" } });
+    fireEvent.change(screen.getByLabelText("Ethernet VLAN ID"), { target: { value: "20" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
@@ -817,7 +818,27 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge http-extra"),
     );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "auth_policy" } });
+    fireEvent.change(screen.getByLabelText("Auth policy level"), { target: { value: "bypass" } });
+    fireEvent.change(screen.getByLabelText("Bypass justification"), {
+      target: { value: "Native client auth" },
+    });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "auth-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge auth-extra"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "wireguard_peer" } });
+    fireEvent.change(screen.getByLabelText("WireGuard allowed IPs"), {
+      target: { value: "10.8.0.20/32" },
+    });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "wg-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge wg-extra"),
+    );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "hosts_workload" } });
+    fireEvent.change(screen.getByLabelText("Workload isolation"), { target: { value: "vm" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "host-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
@@ -859,14 +880,18 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       expect(statusText).toContain("desired_state_commit_only");
     });
 
-    // Profiles & USB: inspect provenance and preview USB bundle
+    // Profiles & USB: inspect provenance (showing resolved value) and inspect USB bundle file contents
     fireEvent.click(screen.getByRole("button", { name: "Profiles & USB" }));
     const [firstInspect] = screen.getAllByRole("button", { name: "Inspect provenance" });
     expect(firstInspect).toBeDefined();
     if (firstInspect) fireEvent.click(firstInspect);
     await waitFor(() => expect(screen.getByText(/Field Provenance/)).toBeTruthy());
+    expect(screen.getByText("operator")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Preview USB Bundle" }));
-    await waitFor(() => expect(screen.getByText("user-data")).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("button", { name: "user-data" })).toBeTruthy());
+    expect(screen.getByLabelText("Preview of user-data").textContent).toContain("#cloud-config");
+    fireEvent.click(screen.getByRole("button", { name: "SHA256SUMS" }));
+    expect(screen.getByLabelText("Preview of SHA256SUMS").textContent).toContain("abc");
 
     // Settings: save succeeds
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
@@ -1120,5 +1145,166 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       </div>,
     );
     expect(container.querySelector("a")).toBeNull();
+    cleanup();
+  });
+
+  test("handles real SecretRef/nullable SchemaForm fields, zero ghost Apply after apply, and committed.revision invalidation", async () => {
+    // 1. Real driver-style SecretRef + nullable string SchemaForm (never [object Object] or "" for nullables)
+    const driverLikeSchema: JsonSchema = {
+      type: "object",
+      $defs: {
+        SecretRef: {
+          title: "SecretRef",
+          type: "object",
+          properties: {
+            provider: {
+              type: "string",
+              enum: ["bitwarden", "onepassword", "keyring", "env"],
+              default: "bitwarden",
+            },
+            ref: { type: "string", minLength: 1 },
+          },
+          required: ["ref"],
+        },
+      },
+      properties: {
+        dhcp_range_start: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
+        api_secret: {
+          anyOf: [{ $ref: "#/$defs/SecretRef" }, { type: "null" }],
+          default: null,
+          "x-ui": { advanced: true },
+        },
+      },
+    };
+    let formVal: Record<string, unknown> = {
+      dhcp_range_start: "192.168.2.100",
+      api_secret: { provider: "bitwarden", ref: "bw://homelab/unifi/api" },
+    };
+    const { rerender } = render(
+      <SchemaForm
+        schema={driverLikeSchema}
+        value={formVal}
+        onChange={(next) => {
+          formVal = next;
+        }}
+      />,
+    );
+    // Clearing nullable string emits null, not ""
+    fireEvent.change(screen.getByLabelText("Dhcp range start"), { target: { value: "" } });
+    expect(formVal.dhcp_range_start).toBeNull();
+
+    // Expanding advanced reveals "Api secret" (NOT "SecretRef") with real provider + ref inputs
+    fireEvent.click(screen.getByText(/Show advanced/));
+    expect(screen.queryByText("SecretRef")).toBeNull();
+    const refInput = screen.getByLabelText("Api secret ref") as HTMLInputElement;
+    expect(refInput.value).toBe("bw://homelab/unifi/api");
+    expect(refInput.value).not.toContain("[object Object]");
+    fireEvent.change(screen.getByLabelText("Api secret provider"), {
+      target: { value: "onepassword" },
+    });
+    expect(formVal.api_secret).toEqual({ provider: "onepassword", ref: "bw://homelab/unifi/api" });
+    rerender(
+      <SchemaForm
+        schema={driverLikeSchema}
+        value={formVal}
+        onChange={(next) => {
+          formVal = next;
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Api secret ref"), { target: { value: "" } });
+    expect(formVal.api_secret).toBeNull();
+    cleanup();
+
+    // 2. PlanView NEVER shows ghost Apply Plan when drafts=[] even if planner.last_plan references old draft
+    const demoPlan = SAMPLE_STATES.planner?.state.last_plan;
+    render(
+      <PlanView
+        drafts={[]}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => demoPlan as never}
+        onApply={async () => ({
+          plan_id: "plan-demo",
+          new_revision: 2,
+          executed_steps: 1,
+          highest_risk: "low",
+          execution_mode: "desired_state_commit_only",
+        })}
+      />,
+    );
+    expect(screen.getByText("Staged Drafts (0)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    cleanup();
+
+    // 3. External committed.revision bump via WS invalidates open draft plan & guards malformed JSON
+    let liveSocket: {
+      onopen: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+    } | null = null;
+    class MockWs {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        liveSocket = this;
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = MockWs as unknown as typeof WebSocket;
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({ show_planned_cards: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify(demoPlan), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(liveSocket).not.toBeNull());
+    act(() => {
+      liveSocket?.onopen?.();
+      liveSocket?.onmessage?.({ data: "{broken-json" });
+      liveSocket?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "topology", rev: 1, state: SAMPLE_STATES.topology?.state ?? {} },
+            { service: "planner", rev: 1, state: SAMPLE_STATES.planner?.state ?? {} },
+          ],
+        }),
+      });
+    });
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Plan" })).toBeTruthy());
+
+    // External commit bumps committed.revision 1 -> 2 while demo-draft stays at base_revision 1
+    act(() => {
+      liveSocket?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "replace", path: "/committed/revision", value: 2 }],
+          },
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("changed after the last plan"),
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    unmount();
   });
 });

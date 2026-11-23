@@ -9,7 +9,78 @@ export interface SchemaFormProps {
 }
 
 const INPUT_CLASS =
-  "w-full rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-sm text-slate-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100";
+  "w-full rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-sm text-[var(--fleet-text)]";
+
+function SecretRefFieldControl({
+  id,
+  label,
+  field,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  field: ResolvedField;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  const providerSchema = field.schema.properties?.provider;
+  const refSchema = field.schema.properties?.ref;
+  const providers =
+    providerSchema?.enum && providerSchema.enum.length > 0
+      ? providerSchema.enum.map(String)
+      : ["bitwarden", "onepassword", "keyring", "env"];
+  const obj =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const [selectedProvider, setSelectedProvider] = useState<string>(
+    typeof obj?.provider === "string"
+      ? obj.provider
+      : String(providerSchema?.default ?? providers[0] ?? "bitwarden"),
+  );
+  const activeProvider = typeof obj?.provider === "string" ? obj.provider : selectedProvider;
+  const activeRef = typeof obj?.ref === "string" ? obj.ref : "";
+
+  return (
+    <div className="grid grid-cols-[8.5rem_1fr] gap-2">
+      <select
+        aria-label={`${label} provider`}
+        value={activeProvider}
+        onChange={(event) => {
+          const nextProvider = event.target.value;
+          setSelectedProvider(nextProvider);
+          if (activeRef.trim() !== "") {
+            onChange({ provider: nextProvider, ref: activeRef });
+          }
+        }}
+        className={INPUT_CLASS}
+      >
+        {providers.map((option) => (
+          <option key={option} value={option}>
+            {option}
+          </option>
+        ))}
+      </select>
+      <input
+        id={id}
+        type="text"
+        aria-label={`${label} ref`}
+        value={activeRef}
+        placeholder={refSchema?.["x-ui"]?.placeholder ?? "bw://homelab/service/token"}
+        onChange={(event) => {
+          const nextRef = event.target.value;
+          if (nextRef === "" && field.nullable) {
+            onChange(null);
+          } else {
+            onChange({ provider: activeProvider, ref: nextRef });
+          }
+        }}
+        className={`font-mono ${INPUT_CLASS}`}
+      />
+    </div>
+  );
+}
 
 function ArrayFieldControl({
   id,
@@ -72,10 +143,36 @@ function ArrayFieldControl({
 function renderControl(
   field: ResolvedField,
   id: string,
+  label: string,
+  rootSchema: JsonSchema,
   value: unknown,
   onChange: (next: unknown) => void,
 ) {
   const type = Array.isArray(field.schema.type) ? field.schema.type[0] : field.schema.type;
+
+  if (type === "object" && field.schema.properties) {
+    if (field.schema.properties.provider && field.schema.properties.ref) {
+      return (
+        <SecretRefFieldControl
+          id={id}
+          label={label}
+          field={field}
+          value={value}
+          onChange={onChange}
+        />
+      );
+    }
+    const objValue =
+      value && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
+    const nestedSchema: JsonSchema = { ...field.schema, $defs: rootSchema.$defs };
+    return (
+      <div className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-2.5">
+        <SchemaForm schema={nestedSchema} value={objValue} onChange={onChange} />
+      </div>
+    );
+  }
 
   if (field.schema.enum && field.schema.enum.length > 0) {
     const labels = field.ui.enum_labels ?? {};
@@ -142,7 +239,9 @@ function renderControl(
       type={field.ui.widget === "secret" ? "password" : "text"}
       value={value === null || value === undefined ? "" : String(value)}
       placeholder={field.ui.placeholder}
-      onChange={(event) => onChange(event.target.value)}
+      onChange={(event) =>
+        onChange(event.target.value === "" && field.nullable ? null : event.target.value)
+      }
       className={INPUT_CLASS}
     />
   );
@@ -150,10 +249,12 @@ function renderControl(
 
 function FieldRow({
   field,
+  rootSchema,
   value,
   onChange,
 }: {
   field: ResolvedField;
+  rootSchema: JsonSchema;
   value: unknown;
   onChange: (next: unknown) => void;
 }) {
@@ -167,20 +268,20 @@ function FieldRow({
       data-field={field.name}
       className={
         isBool
-          ? "flex items-center justify-between gap-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 dark:border-zinc-800/80 dark:bg-zinc-900/50"
+          ? "flex items-center justify-between gap-4 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2"
           : "flex flex-col gap-1"
       }
     >
       <div className="flex flex-col gap-0.5">
-        <label htmlFor={id} className="text-xs font-medium text-slate-800 dark:text-zinc-200">
+        <label htmlFor={id} className="text-xs font-medium text-[var(--fleet-text)]">
           {label}
           {field.ui.unit ? (
-            <span className="ml-1 text-slate-500 dark:text-zinc-400">({field.ui.unit})</span>
+            <span className="ml-1 text-[var(--fleet-muted)]">({field.ui.unit})</span>
           ) : null}
         </label>
-        {help ? <p className="text-xs text-slate-500 dark:text-zinc-400">{help}</p> : null}
+        {help ? <p className="text-xs text-[var(--fleet-muted)]">{help}</p> : null}
       </div>
-      {renderControl(field, id, value, onChange)}
+      {renderControl(field, id, label, rootSchema, value, onChange)}
     </div>
   );
 }
@@ -206,6 +307,7 @@ export function SchemaForm({ schema, value, onChange, omit = [] }: SchemaFormPro
         <FieldRow
           key={field.name}
           field={field}
+          rootSchema={schema}
           value={value[field.name]}
           onChange={(next) => setField(field.name, next)}
         />
@@ -216,7 +318,7 @@ export function SchemaForm({ schema, value, onChange, omit = [] }: SchemaFormPro
             type="button"
             aria-expanded={showAdvanced}
             onClick={() => setShowAdvanced((open) => !open)}
-            className="self-start text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+            className="self-start text-xs font-medium text-[var(--fleet-muted)] hover:text-[var(--fleet-text)]"
           >
             {showAdvanced ? "Hide advanced" : `Show advanced (${advanced.length})`}
           </button>
@@ -225,6 +327,7 @@ export function SchemaForm({ schema, value, onChange, omit = [] }: SchemaFormPro
                 <FieldRow
                   key={field.name}
                   field={field}
+                  rootSchema={schema}
                   value={value[field.name]}
                   onChange={(next) => setField(field.name, next)}
                 />

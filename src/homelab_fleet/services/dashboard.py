@@ -284,6 +284,11 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             raise ActionError(f"node {request.node_id!r} is not a toggleable app_service", status=400)
         if not node.config.controllable:
             raise ActionError(f"service {request.node_id!r} is marked non-controllable", status=403)
+        if node.lifecycle != "live":
+            raise ActionError(
+                f"cannot quick-toggle {node.lifecycle} service {request.node_id!r}; only live services can be toggled",
+                status=409,
+            )
         if node.config.enabled == request.enabled:
             self._rebuild(graph)
             for card in self.state.cards:
@@ -300,9 +305,9 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             nodes=next_nodes,
             edges=graph.edges,
         )
-        draft_id = bounded_slug("toggle-", node.id, f"-{int(time.time() * 1000)}")
+        toggle_label = bounded_slug("toggle-", node.id, f"-{int(time.time() * 1000)}")
         draft = Draft(
-            draft_id=draft_id,
+            draft_id=toggle_label,
             title=f"{'Enable' if request.enabled else 'Disable'} {node.label}",
             base_revision=graph.revision,
             source="ui",
@@ -324,17 +329,11 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 status=403,
             )
 
-        await self._topology.save_draft(draft, create_only=True)
-        try:
-            await self._topology.commit_draft(
-                draft_id,
-                expected_graph=draft.graph,
-                expected_topology_hash=plan.topology_hash,
-            )
-        except ActionError:
-            await self.runtime.db.kv_delete("drafts", draft_id)
-            await self._topology.reload_from_db()
-            raise
+        await self._topology.commit_direct(
+            expected_revision=graph.revision,
+            next_graph=next_graph,
+            label=toggle_label,
+        )
         self.publish(ServiceToggled(node_id=node.id, enabled=request.enabled))
         for card in self.state.cards:
             if card.node_id == node.id:

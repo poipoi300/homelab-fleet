@@ -71,8 +71,15 @@ export function NodeCanvasView({
   const [edgeTargetNode, setEdgeTargetNode] = useState("");
   const [edgeKind, setEdgeKind] = useState<EdgeKind>("depends_on");
   const [edgeSwitchPort, setEdgeSwitchPort] = useState("12");
+  const [edgeVlanId, setEdgeVlanId] = useState("1");
   const [edgeHostOrFqdn, setEdgeHostOrFqdn] = useState("app.home.arpa");
   const [edgeUpstreamPort, setEdgeUpstreamPort] = useState("8000");
+  const [edgeAuthPolicy, setEdgeAuthPolicy] = useState<
+    "two_factor" | "one_factor" | "bypass" | "deny"
+  >("two_factor");
+  const [edgeAuthJustification, setEdgeAuthJustification] = useState("");
+  const [edgeIsolation, setEdgeIsolation] = useState<"native" | "docker" | "vm" | "lxc">("native");
+  const [edgeAllowedIps, setEdgeAllowedIps] = useState("10.8.0.10/32");
 
   const activeDraft = useMemo(
     () => drafts.find((item) => item.draft_id === activeDraftId) ?? null,
@@ -137,11 +144,15 @@ export function NodeCanvasView({
     const target_socket = dstSocket ?? defaultDst;
 
     const host = edgeHostOrFqdn.trim() || "app.home.arpa";
+    const allowedIps = edgeAllowedIps
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
     const dataMap: Record<EdgeKind, TopologyEdge["data"]> = {
       ethernet: {
         kind: "ethernet",
         switch_port: Number.parseInt(edgeSwitchPort, 10) || 1,
-        vlan_id: 1,
+        vlan_id: Number.parseInt(edgeVlanId, 10) || 1,
         trunk_vlans: [],
         poe: false,
         speed_mbps: 1000,
@@ -159,15 +170,15 @@ export function NodeCanvasView({
       auth_policy: {
         kind: "auth_policy",
         domain_pattern: host,
-        policy: "two_factor",
-        justification: null,
+        policy: edgeAuthPolicy,
+        justification: edgeAuthJustification.trim() || null,
       },
       wireguard_peer: {
         kind: "wireguard_peer",
-        allowed_ips: ["10.8.0.10/32"],
+        allowed_ips: allowedIps.length > 0 ? allowedIps : ["10.8.0.10/32"],
         keepalive_s: 25,
       },
-      hosts_workload: { kind: "hosts_workload", isolation: "native" },
+      hosts_workload: { kind: "hosts_workload", isolation: edgeIsolation },
       depends_on: { kind: "depends_on", hard: true },
     };
 
@@ -185,14 +196,14 @@ export function NodeCanvasView({
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold text-slate-900 dark:text-zinc-50">Node Canvas</h1>
-          <p className="text-sm text-slate-600 dark:text-zinc-400">
+          <h1 className="text-xl font-semibold text-[var(--fleet-text)]">Node Canvas</h1>
+          <p className="text-sm text-[var(--fleet-muted)]">
             Typed topology graph with declared node sockets, layer lenses, and schema-driven draft
             editing.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-zinc-400">
+          <label className="flex items-center gap-1.5 text-xs text-[var(--fleet-muted)]">
             <span>Graph</span>
             <select
               aria-label="Active graph source"
@@ -203,7 +214,7 @@ export function NodeCanvasView({
                 setSaveMessage(null);
                 setSaveError(null);
               }}
-              className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs text-[var(--fleet-text)]"
             >
               <option value="committed">Committed (read-only)</option>
               {drafts.map((draft) => (
@@ -213,67 +224,66 @@ export function NodeCanvasView({
               ))}
             </select>
           </label>
-          <div className="flex gap-1.5" role="tablist" aria-label="Canvas layer filter">
+          <fieldset className="m-0 flex gap-1.5 border-0 p-0" aria-label="Canvas layer filter">
             {(["all", "physical", "network", "apps"] as const).map((option) => (
               <button
                 key={option}
                 type="button"
-                role="tab"
-                aria-selected={layer === option}
+                aria-pressed={layer === option}
                 onClick={() => setLayer(option)}
                 className={
                   layer === option
-                    ? "rounded-md border border-sky-500 bg-sky-50 px-3 py-1 text-xs font-medium text-sky-900 dark:border-sky-600 dark:bg-sky-950/60 dark:text-sky-200"
-                    : "rounded-md border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+                    ? "rounded-md border border-sky-600 bg-sky-50 px-3 py-1 text-xs font-medium text-sky-900 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-200"
+                    : "rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-3 py-1 text-xs font-medium text-[var(--fleet-muted)] hover:text-[var(--fleet-text)]"
                 }
               >
                 {option}
               </button>
             ))}
-          </div>
+          </fieldset>
         </div>
       </div>
 
       <div className="grid gap-4 lg:grid-cols-[1fr_22rem]">
-        <div className="relative min-h-[34rem] overflow-auto rounded-xl border border-slate-200 bg-slate-100/70 p-4 dark:border-zinc-800 dark:bg-zinc-950">
-          <svg
-            aria-label="Topology edges"
-            className="pointer-events-none absolute inset-0 h-[920px] w-[1420px]"
-          >
-            {visibleEdges.map((edge) => {
-              const src = nodeMap.get(edge.source_node);
-              const dst = nodeMap.get(edge.target_node);
-              if (!src || !dst) return null;
-              const srcPos = src.canvas_pos ?? { x: 0, y: 0 };
-              const dstPos = dst.canvas_pos ?? { x: 0, y: 0 };
-              const x1 = srcPos.x + 208;
-              const y1 = srcPos.y + 34;
-              const x2 = dstPos.x;
-              const y2 = dstPos.y + 34;
-              const mx = (x1 + x2) / 2;
-              return (
-                <g key={edge.id}>
-                  <path
-                    d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
-                    fill="none"
-                    stroke="#0284c7"
-                    strokeOpacity={0.55}
-                    strokeWidth={1.75}
-                  />
-                  <text
-                    x={mx}
-                    y={(y1 + y2) / 2 - 4}
-                    textAnchor="middle"
-                    fill="#64748b"
-                    fontSize={10}
-                  >
-                    {edge.data.kind}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-          <div className="relative h-[900px] w-[1400px]">
+        <div className="relative min-h-[34rem] overflow-auto rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-4">
+          <div className="relative h-[960px] w-[1420px]">
+            <svg
+              aria-label="Topology edges"
+              className="pointer-events-none absolute inset-0 h-[960px] w-[1420px]"
+            >
+              {visibleEdges.map((edge) => {
+                const src = nodeMap.get(edge.source_node);
+                const dst = nodeMap.get(edge.target_node);
+                if (!src || !dst) return null;
+                const srcPos = src.canvas_pos ?? { x: 0, y: 0 };
+                const dstPos = dst.canvas_pos ?? { x: 0, y: 0 };
+                const x1 = srcPos.x + 208;
+                const y1 = srcPos.y + 34;
+                const x2 = dstPos.x;
+                const y2 = dstPos.y + 34;
+                const mx = (x1 + x2) / 2;
+                return (
+                  <g key={edge.id}>
+                    <path
+                      d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                      fill="none"
+                      stroke="var(--fleet-edge-stroke)"
+                      strokeOpacity={0.65}
+                      strokeWidth={1.75}
+                    />
+                    <text
+                      x={mx}
+                      y={(y1 + y2) / 2 - 4}
+                      textAnchor="middle"
+                      fill="var(--fleet-edge-label)"
+                      fontSize={10}
+                    >
+                      {edge.data.kind}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
             {activeNodes.map((node) => {
               const active = node.id === selected?.id;
               const drv = driverMap.get(node.config.kind);
@@ -287,21 +297,21 @@ export function NodeCanvasView({
                   style={{ left: node.canvas_pos?.x ?? 0, top: node.canvas_pos?.y ?? 0 }}
                   className={
                     active
-                      ? "absolute w-52 rounded-lg border border-sky-500 bg-white p-2.5 text-left shadow-lg dark:bg-zinc-900"
-                      : "absolute w-52 rounded-lg border border-slate-300 bg-white/95 p-2.5 text-left hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900/90 dark:hover:border-zinc-600"
+                      ? "absolute w-52 rounded-lg border border-sky-600 bg-[var(--fleet-surface)] p-2.5 text-left shadow-lg dark:border-sky-500"
+                      : "absolute w-52 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2.5 text-left hover:border-slate-400 dark:hover:border-zinc-600"
                   }
                 >
                   <div className="flex items-center justify-between gap-1">
-                    <span className="truncate text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                    <span className="truncate text-xs font-semibold text-[var(--fleet-text)]">
                       {node.label}
                     </span>
                   </div>
-                  <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-zinc-400">
+                  <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--fleet-muted)]">
                     <span className="font-mono">{node.config.kind}</span>
                     <span>{node.lifecycle}</span>
                   </div>
                   {inSockets.length > 0 || outSockets.length > 0 ? (
-                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-slate-200 pt-1.5 text-[10px] dark:border-zinc-800">
+                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-[10px]">
                       <div className="flex flex-col gap-0.5 text-emerald-700 dark:text-emerald-300">
                         {inSockets.map((sock) => (
                           <span key={sock.id} data-socket={`in:${sock.id}`}>
@@ -309,7 +319,7 @@ export function NodeCanvasView({
                           </span>
                         ))}
                       </div>
-                      <div className="flex flex-col items-end gap-0.5 text-sky-700 dark:text-sky-300">
+                      <div className="flex flex-col items-end gap-0.5 text-sky-800 dark:text-sky-300">
                         {outSockets.map((sock) => (
                           <span key={sock.id} data-socket={`out:${sock.id}`}>
                             {sock.id} ●
@@ -324,7 +334,7 @@ export function NodeCanvasView({
           </div>
         </div>
 
-        <aside className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/60">
+        <aside className="flex flex-col gap-3 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
           {saveError ? (
             <div
               role="alert"
@@ -346,12 +356,10 @@ export function NodeCanvasView({
             <>
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                  <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
                     {selected.label}
                   </h2>
-                  <code className="font-mono text-xs text-slate-500 dark:text-zinc-400">
-                    {selected.id}
-                  </code>
+                  <code className="font-mono text-xs text-[var(--fleet-muted)]">{selected.id}</code>
                 </div>
                 <StatusBadge
                   label={selected.lifecycle}
@@ -360,10 +368,8 @@ export function NodeCanvasView({
               </div>
               {selectedDriver ? (
                 <>
-                  <p className="text-xs text-slate-600 dark:text-zinc-400">
-                    {selectedDriver.description}
-                  </p>
-                  <div className="border-t border-slate-200 pt-3 dark:border-zinc-800">
+                  <p className="text-xs text-[var(--fleet-muted)]">{selectedDriver.description}</p>
+                  <div className="border-t border-[var(--fleet-border)] pt-3">
                     {activeDraft && onSaveNodeToDraft ? (
                       <form
                         className="flex flex-col gap-3"
@@ -376,7 +382,10 @@ export function NodeCanvasView({
                             ...selected,
                             config: nextConfig,
                           })
-                            .then(() => setSaveMessage(`Updated ${selected.id} in draft.`))
+                            .then(() => {
+                              setEditedConfig(null);
+                              setSaveMessage(`Updated ${selected.id} in draft.`);
+                            })
                             .catch((err: unknown) => {
                               setSaveMessage(null);
                               setSaveError(String(err));
@@ -393,7 +402,7 @@ export function NodeCanvasView({
                         />
                         <button
                           type="submit"
-                          className="self-start rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                          className="self-start rounded-md bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-600"
                         >
                           Save node to draft
                         </button>
@@ -409,17 +418,17 @@ export function NodeCanvasView({
               ) : null}
 
               {activeDraft && onDeleteEdgeFromDraft && selectedEdges.length > 0 ? (
-                <div className="flex flex-col gap-1.5 border-t border-slate-200 pt-3 dark:border-zinc-800">
-                  <h3 className="text-xs font-semibold text-slate-800 dark:text-zinc-200">
+                <div className="flex flex-col gap-1.5 border-t border-[var(--fleet-border)] pt-3">
+                  <h3 className="text-xs font-semibold text-[var(--fleet-text)]">
                     Connected Edges ({selectedEdges.length})
                   </h3>
                   <ul className="flex flex-col gap-1">
                     {selectedEdges.map((edge) => (
                       <li
                         key={edge.id}
-                        className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] dark:border-zinc-800 dark:bg-zinc-950"
+                        className="flex items-center justify-between gap-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-[11px]"
                       >
-                        <span className="truncate font-mono text-slate-700 dark:text-zinc-300">
+                        <span className="truncate font-mono text-[var(--fleet-text)]">
                           {edge.id} ({edge.data.kind})
                         </span>
                         <button
@@ -445,14 +454,14 @@ export function NodeCanvasView({
               ) : null}
             </>
           ) : (
-            <p className="text-xs text-slate-600 dark:text-zinc-400">
+            <p className="text-xs text-[var(--fleet-muted)]">
               Select a node to inspect its schema.
             </p>
           )}
 
           {activeDraft && onSaveEdgeToDraft && activeNodes.length >= 2 ? (
             <form
-              className="flex flex-col gap-2 border-t border-slate-200 pt-3 dark:border-zinc-800"
+              className="flex flex-col gap-2 border-t border-[var(--fleet-border)] pt-3"
               onSubmit={(event) => {
                 event.preventDefault();
                 setSaveError(null);
@@ -472,22 +481,20 @@ export function NodeCanvasView({
                   });
               }}
             >
-              <h3 className="text-xs font-semibold text-slate-800 dark:text-zinc-200">
-                Add Edge to Draft
-              </h3>
+              <h3 className="text-xs font-semibold text-[var(--fleet-text)]">Add Edge to Draft</h3>
               <input
                 type="text"
                 aria-label="New edge ID"
                 placeholder="edge-id (e.g. dep-app-db)"
                 value={edgeId}
                 onChange={(event) => setEdgeId(event.target.value)}
-                className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 font-mono text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
               />
               <select
                 aria-label="Edge kind"
                 value={edgeKind}
                 onChange={(event) => setEdgeKind(event.target.value as EdgeKind)}
-                className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
               >
                 {EDGE_KINDS.map((kind) => (
                   <option key={kind} value={kind}>
@@ -500,7 +507,7 @@ export function NodeCanvasView({
                   aria-label="Edge source node"
                   value={edgeSourceNode || activeNodes[0]?.id || ""}
                   onChange={(event) => setEdgeSourceNode(event.target.value)}
-                  className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                 >
                   {activeNodes.map((node) => (
                     <option key={node.id} value={node.id}>
@@ -512,7 +519,7 @@ export function NodeCanvasView({
                   aria-label="Edge target node"
                   value={edgeTargetNode || activeNodes[1]?.id || ""}
                   onChange={(event) => setEdgeTargetNode(event.target.value)}
-                  className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                 >
                   {activeNodes.map((node) => (
                     <option key={node.id} value={node.id}>
@@ -522,15 +529,26 @@ export function NodeCanvasView({
                 </select>
               </div>
               {edgeKind === "ethernet" ? (
-                <input
-                  type="number"
-                  aria-label="Ethernet switch port"
-                  min={1}
-                  max={64}
-                  value={edgeSwitchPort}
-                  onChange={(event) => setEdgeSwitchPort(event.target.value)}
-                  className="figures rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="number"
+                    aria-label="Ethernet switch port"
+                    min={1}
+                    max={96}
+                    value={edgeSwitchPort}
+                    onChange={(event) => setEdgeSwitchPort(event.target.value)}
+                    className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                  />
+                  <input
+                    type="number"
+                    aria-label="Ethernet VLAN ID"
+                    min={1}
+                    max={4094}
+                    value={edgeVlanId}
+                    onChange={(event) => setEdgeVlanId(event.target.value)}
+                    className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                  />
+                </div>
               ) : null}
               {edgeKind === "dns_record" ||
               edgeKind === "http_upstream" ||
@@ -541,7 +559,7 @@ export function NodeCanvasView({
                   placeholder="app.home.arpa"
                   value={edgeHostOrFqdn}
                   onChange={(event) => setEdgeHostOrFqdn(event.target.value)}
-                  className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 font-mono text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
                 />
               ) : null}
               {edgeKind === "http_upstream" ? (
@@ -552,12 +570,66 @@ export function NodeCanvasView({
                   max={65535}
                   value={edgeUpstreamPort}
                   onChange={(event) => setEdgeUpstreamPort(event.target.value)}
-                  className="figures rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                />
+              ) : null}
+              {edgeKind === "auth_policy" ? (
+                <div className="flex flex-col gap-1.5">
+                  <select
+                    aria-label="Auth policy level"
+                    value={edgeAuthPolicy}
+                    onChange={(event) =>
+                      setEdgeAuthPolicy(
+                        event.target.value as "two_factor" | "one_factor" | "bypass" | "deny",
+                      )
+                    }
+                    className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                  >
+                    <option value="two_factor">two_factor</option>
+                    <option value="one_factor">one_factor</option>
+                    <option value="bypass">bypass</option>
+                    <option value="deny">deny</option>
+                  </select>
+                  {edgeAuthPolicy === "bypass" ? (
+                    <input
+                      type="text"
+                      aria-label="Bypass justification"
+                      placeholder="Justification for auth bypass"
+                      value={edgeAuthJustification}
+                      onChange={(event) => setEdgeAuthJustification(event.target.value)}
+                      className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+              {edgeKind === "hosts_workload" ? (
+                <select
+                  aria-label="Workload isolation"
+                  value={edgeIsolation}
+                  onChange={(event) =>
+                    setEdgeIsolation(event.target.value as "native" | "docker" | "vm" | "lxc")
+                  }
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                >
+                  <option value="native">native</option>
+                  <option value="docker">docker</option>
+                  <option value="vm">vm</option>
+                  <option value="lxc">lxc</option>
+                </select>
+              ) : null}
+              {edgeKind === "wireguard_peer" ? (
+                <input
+                  type="text"
+                  aria-label="WireGuard allowed IPs"
+                  placeholder="10.8.0.10/32"
+                  value={edgeAllowedIps}
+                  onChange={(event) => setEdgeAllowedIps(event.target.value)}
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
                 />
               ) : null}
               <button
                 type="submit"
-                className="self-start rounded-md border border-sky-600 bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500"
+                className="self-start rounded-md border border-sky-700 bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600"
               >
                 Add edge to draft
               </button>

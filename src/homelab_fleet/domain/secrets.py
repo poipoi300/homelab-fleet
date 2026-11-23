@@ -10,7 +10,15 @@ from pydantic import JsonValue
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
+    ("wireguard-preshared-key", re.compile(r"(?im)^\s*PresharedKey\s*=\s*\S+")),
     ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@")),
+    (
+        "webhook-secret-url",
+        re.compile(
+            r"https://(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|"
+            r"(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,})"
+        ),
+    ),
     ("anthropic-key", re.compile(r"(?<![A-Za-z0-9-])sk-ant-[A-Za-z0-9_-]{16,}")),
     ("openai-key", re.compile(r"(?<![A-Za-z0-9-])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
     ("xai-key", re.compile(r"(?<![A-Za-z0-9-])xai-[A-Za-z0-9_-]{16,}")),
@@ -19,11 +27,14 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("google-api-key", re.compile(r"(?<![A-Za-z0-9-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
     ("op-service-token", re.compile(r"(?<![A-Za-z0-9-])op_service_account_[A-Za-z0-9_-]{12,}")),
     ("bearer-header", re.compile(r"(?i)(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,}")),
+    ("basic-auth-header", re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")),
+    ("jwt-token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;])[\"']?([a-z0-9_.-]*?(?:password|passwd|private[_-]?key|api[_-]?key|"
-            r"token|secret|credentials?|bearer|master[_-]?key|webpassword))[\"']?\s*[:=]\s*[\"']?([^\s\"',}&;]+)",
+            r"(?im)(?:^|[\s{,&?;#])[\"']?([a-z0-9_.-]*?(?:password|passwd|private[_-]?key|preshared[_-]?key|"
+            r"api[_-]?key|token|secret|credentials?|bearer|master[_-]?key|webpassword))[\"']?"
+            r"\s*[:=]\s*[\"']?([^\s\"',}&;#]+)",
         ),
     ),
 )
@@ -37,6 +48,7 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "passwd",
     "secret",
     "privatekey",
+    "presharedkey",
     "apikey",
     "apitoken",
     "authtoken",
@@ -97,6 +109,7 @@ def find_secret_violation(text: str, *, allow_keys: frozenset[str] = frozenset()
                     _is_safe_token_meta_value(norm_key, val)
                     or norm_key in allowed_norm
                     or val in _NON_SECRET_ASSIGNMENT_LITERALS
+                    or (key_name == "NOPASSWD" and val == "ALL")
                 ):
                     continue
             return label

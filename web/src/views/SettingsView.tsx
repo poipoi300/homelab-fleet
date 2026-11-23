@@ -36,8 +36,8 @@ export function SettingsView({
   return (
     <section className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <div>
-        <h1 className="text-xl font-semibold text-slate-900 dark:text-zinc-50">Settings</h1>
-        <p className="text-sm text-slate-600 dark:text-zinc-400">
+        <h1 className="text-xl font-semibold text-[var(--fleet-text)]">Settings</h1>
+        <p className="text-sm text-[var(--fleet-muted)]">
           Every form below is generated directly from each backend service&apos;s JSON Schema.
         </p>
       </div>
@@ -75,13 +75,11 @@ export function SettingsView({
                   setError(`Failed to save ${desc.title}: ${String(err)}`);
                 });
             }}
-            className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/50"
+            className="flex flex-col gap-4 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-5"
           >
             <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                {desc.title}
-              </h2>
-              <p className="text-xs text-slate-600 dark:text-zinc-400">{desc.description}</p>
+              <h2 className="text-sm font-semibold text-[var(--fleet-text)]">{desc.title}</h2>
+              <p className="text-xs text-[var(--fleet-muted)]">{desc.description}</p>
             </div>
             <SchemaForm
               schema={desc.config_schema as JsonSchema}

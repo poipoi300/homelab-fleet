@@ -37,6 +37,8 @@ export interface JsonSchema {
   default?: unknown;
   minimum?: number;
   maximum?: number;
+  minLength?: number;
+  maxLength?: number;
   "x-ui"?: UiHints;
 }
 
@@ -59,8 +61,9 @@ export function deref(schema: JsonSchema, root: JsonSchema): JsonSchema {
     const target = root.$defs?.[name];
     if (!target) return current;
     const { $ref: _ignored, ...siblings } = current;
+    const { title: _targetTitle, ...targetRest } = target;
     current = {
-      ...target,
+      ...targetRest,
       ...siblings,
       ...(target["x-ui"] || siblings["x-ui"]
         ? { "x-ui": { ...target["x-ui"], ...siblings["x-ui"] } }
@@ -77,7 +80,7 @@ export function resolve(
   let current = deref(schema, root);
   let nullable = false;
   if (current.allOf?.length === 1 && current.allOf[0]) {
-    const inner = deref(current.allOf[0], root);
+    const { title: _innerTitle, ...inner } = deref(current.allOf[0], root);
     current = {
       ...inner,
       ...current,
@@ -92,7 +95,7 @@ export function resolve(
     const nonNull = branches.filter((branch) => branch.type !== "null");
     nullable = nonNull.length < branches.length;
     if (nonNull.length === 1 && nonNull[0]) {
-      const inner = resolve(nonNull[0], root).schema;
+      const { title: _innerTitle, ...inner } = resolve(nonNull[0], root).schema;
       current = {
         ...inner,
         ...current,

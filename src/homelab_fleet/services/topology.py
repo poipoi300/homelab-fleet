@@ -242,6 +242,30 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         self._publish()
         return next_graph
 
+    async def commit_direct(
+        self,
+        *,
+        expected_revision: int,
+        next_graph: TopologyGraph,
+        label: str,
+    ) -> TopologyGraph:
+        """Atomically commit a preflight-verified direct topology update without creating a temporary draft row."""
+        committed_graph = next_graph.model_copy(update={"revision": expected_revision + 1})
+        try:
+            await self.runtime.db.commit_topology_atomic(
+                expected_revision=expected_revision,
+                next_graph_json=committed_graph.model_dump_json(),
+                draft_id=None,
+                now=time.time(),
+            )
+        except TopologyConflictError as error:
+            await self.reload_from_db()
+            raise ActionError(str(error), status=409) from error
+        self._committed = committed_graph
+        self.publish(TopologyChanged(revision=committed_graph.revision, draft_id=label))
+        self._publish()
+        return committed_graph
+
     @action(title="Create draft", min_tier="plan_only")
     async def create_draft(self, request: CreateDraftInput) -> Draft:
         """Create a staged draft cloned from the current committed topology."""

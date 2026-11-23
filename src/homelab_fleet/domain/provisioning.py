@@ -205,8 +205,8 @@ def _resolved_str_list(resolved: ResolvedProfile, key: str, fallback: list[str])
     return list(fallback)
 
 
-def _dump_yaml(document: object) -> str:
-    return yaml.safe_dump(document, sort_keys=True, default_flow_style=False, allow_unicode=False)
+def _dump_yaml(document: object, *, sort_keys: bool = True) -> str:
+    return yaml.safe_dump(document, sort_keys=sort_keys, default_flow_style=False, allow_unicode=False)
 
 
 def _parse_tls_target(hub_url: str) -> tuple[bool, str, str]:
@@ -229,13 +229,56 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         "</dev/null 2>/dev/null | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' > \"$TLS_DIR/chain.pem\"\n"
         'test -s "$TLS_DIR/chain.pem"\n'
         'openssl x509 -in "$TLS_DIR/chain.pem" -out "$TLS_DIR/leaf.pem"\n'
-        "PEER_CERT_SHA=$(openssl x509 -in \"$TLS_DIR/leaf.pem\" -outform DER | sha256sum | awk '{print $1}')\n"
-        'if [[ "$PEER_CERT_SHA" != "$HUB_CERT_SHA256" ]]; then\n'
-        '  echo "Hub TLS certificate fingerprint mismatch" >&2\n'
+        'openssl x509 -in "$TLS_DIR/leaf.pem" -pubkey -noout > "$TLS_DIR/pubkey.pem"\n'
+        "PIN_MATCHED=0\n"
+        'LEAF_SPKI_SHA=$(openssl pkey -pubin -in "$TLS_DIR/pubkey.pem" -outform DER '
+        "| sha256sum | awk '{print $1}')\n"
+        'if [[ "$LEAF_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
+        "  PIN_MATCHED=1\n"
+        "fi\n"
+        'if [[ "$PIN_MATCHED" -eq 0 ]]; then\n'
+        '  awk -v dir="$TLS_DIR" \'/BEGIN CERTIFICATE/{n++} n{print > (dir "/cert-" n ".pem")}\' '
+        '"$TLS_DIR/chain.pem"\n'
+        '  for cert_file in "$TLS_DIR"/cert-*.pem; do\n'
+        "    CERT_SHA=$(openssl x509 -in \"$cert_file\" -outform DER | sha256sum | awk '{print $1}')\n"
+        '    if [[ "$CERT_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
+        "      PIN_MATCHED=1\n"
+        "      break\n"
+        "    fi\n"
+        "  done\n"
+        "fi\n"
+        'if [[ "$PIN_MATCHED" -ne 1 ]]; then\n'
+        '  echo "Hub TLS certificate, SPKI, or CA fingerprint mismatch" >&2\n'
         "  exit 1\n"
         "fi\n"
-        'openssl x509 -in "$TLS_DIR/leaf.pem" -pubkey -noout > "$TLS_DIR/pubkey.pem"\n'
         'CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
+    )
+
+
+def _cidata_copy_script(target_prefix: str) -> str:
+    """POSIX /bin/sh command that locates or mounts CIDATA, copies bootstrap files, and fails loudly if missing."""
+    return (
+        'set -e; SRC=""; MNT="/run/homelab-cidata"; '
+        "for d in /cdrom /cdrom/nocloud /mnt/cidata; do "
+        'if [ -f "$d/enrollment.json" ]; then SRC="$d"; break; fi; done; '
+        'if [ -z "$SRC" ]; then '
+        "DEV=$(blkid -L CIDATA 2>/dev/null || blkid -L cidata 2>/dev/null || true); "
+        'if [ -z "$DEV" ] && [ -e /dev/disk/by-label/CIDATA ]; then DEV=/dev/disk/by-label/CIDATA; fi; '
+        'if [ -z "$DEV" ] && [ -e /dev/disk/by-label/cidata ]; then DEV=/dev/disk/by-label/cidata; fi; '
+        'if [ -n "$DEV" ]; then '
+        'mkdir -p "$MNT" && mount -o ro "$DEV" "$MNT" && [ -f "$MNT/enrollment.json" ] && SRC="$MNT"; '
+        "fi; fi; "
+        'if [ -z "$SRC" ]; then echo "CIDATA enrollment bundle not found" >&2; exit 1; fi; '
+        f"mkdir -p {target_prefix}/etc/homelab-fleet {target_prefix}/usr/local/sbin "
+        f"{target_prefix}/etc/systemd/system; "
+        f'cp "$SRC/enrollment.json" {target_prefix}/etc/homelab-fleet/enrollment.json; '
+        f"chmod 0600 {target_prefix}/etc/homelab-fleet/enrollment.json; "
+        f'cp "$SRC/bootstrap/install.sh" {target_prefix}/usr/local/sbin/homelab-fleet-bootstrap.sh; '
+        f"chmod 0755 {target_prefix}/usr/local/sbin/homelab-fleet-bootstrap.sh; "
+        f'cp "$SRC/bootstrap/homelab-fleet-bootstrap.service" '
+        f"{target_prefix}/etc/systemd/system/homelab-fleet-bootstrap.service; "
+        f"chmod 0644 {target_prefix}/etc/systemd/system/homelab-fleet-bootstrap.service; "
+        'if [ "$SRC" = "$MNT" ]; then umount "$MNT" || true; rmdir "$MNT" || true; fi'
     )
 
 
@@ -283,6 +326,10 @@ def build_usb_bundle(
         hostname = validate_hostname(_resolved_str(resolved, "hostname", node.config.hostname))
         management_ip = validate_ip(_resolved_str(resolved, "management_ip", node.config.management_ip))
         ssh_user = validate_linux_user(_resolved_str(resolved, "ssh_user", node.config.ssh_user))
+        if ssh_user == "root":
+            raise ValueError(
+                "USB provisioning requires a non-root admin ssh_user (e.g. 'operator' or 'ubuntu'), not 'root'"
+            )
         arcus_profile = validate_slug(
             _resolved_str(resolved, "arcus_profile", node.config.arcus_profile or resolved.profile_id),
             "arcus_profile",
@@ -317,9 +364,10 @@ def build_usb_bundle(
             "WG_PUBKEY=$(cat /etc/wireguard/public.key)\n"
             'SSH_HOME=$(getent passwd "$SSH_USER" | cut -d: -f6 || true)\n'
             'if [[ -z "$SSH_HOME" ]]; then\n'
-            '  if [[ "$SSH_USER" == "root" ]]; then SSH_HOME="/root"; else SSH_HOME="/home/${SSH_USER}"; fi\n'
+            '  SSH_HOME="/home/${SSH_USER}"\n'
             "fi\n"
-            "su - \"$SSH_USER\" -s /bin/bash -c 'mkdir -p ~/.local/share/arcus ~/.config/systemd/user'\n"
+            'su - "$SSH_USER" -s /bin/bash -c '
+            "'mkdir -p ~/.local/share/arcus ~/.config/systemd/user/timers.target.wants'\n"
             'su - "$SSH_USER" -s /bin/bash -c '
             '\'test -d ~/.dotfiles || git clone --depth=1 -- "$1" ~/.dotfiles\' _ "$DOTFILES_URL"\n'
             'su - "$SSH_USER" -s /bin/bash -c \'arcus profile select -- "$1" || true\' _ "$ARCUS_PROFILE"\n'
@@ -328,7 +376,11 @@ def build_usb_bundle(
             "Description=Sync ~/.agents configuration from dotfiles repo\n"
             "[Service]\n"
             "Type=oneshot\n"
-            "ExecStart=/usr/bin/git -C %h/.dotfiles pull --ff-only\n"
+            'ExecStart=/bin/bash -lc \'git -C "$HOME/.dotfiles" pull --ff-only && '
+            'if [[ -x "$HOME/.agents/launch.py" || -f "$HOME/.agents/launch.py" ]]; then '
+            'python3 "$HOME/.agents/launch.py" sync; '
+            'elif [[ -f "$HOME/.dotfiles/agents/launch.py" ]]; then '
+            'python3 "$HOME/.dotfiles/agents/launch.py" sync; fi\'\n'
             "UNIT\n"
             "cat <<'TIMER' > \"${SSH_HOME}/.config/systemd/user/agents-sync.timer\"\n"
             "[Unit]\n"
@@ -339,7 +391,12 @@ def build_usb_bundle(
             "[Install]\n"
             "WantedBy=timers.target\n"
             "TIMER\n"
+            'ln -sf ../agents-sync.timer "${SSH_HOME}/.config/systemd/user/timers.target.wants/agents-sync.timer"\n'
             'chown -R "${SSH_USER}:${SSH_USER}" "${SSH_HOME}/.config/systemd"\n'
+            'if ! loginctl enable-linger "$SSH_USER" 2>/dev/null; then\n'
+            "  install -d -m 0755 /var/lib/systemd/linger\n"
+            '  touch "/var/lib/systemd/linger/${SSH_USER}"\n'
+            "fi\n"
             f"{tls_pin_check}"
             "ENROLL_PAYLOAD=$(python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
@@ -351,43 +408,63 @@ def build_usb_bundle(
             'shred -u "$ENROLLMENT_FILE" 2>/dev/null || rm -f "$ENROLLMENT_FILE"\n'
         )
 
-        # Copy directly from the mounted CIDATA root (or /cdrom/nocloud fallback).
-        late_copy = (
-            'for d in /cdrom /cdrom/nocloud; do if [ -f "$d/enrollment.json" ]; then '
-            "mkdir -p /target/etc/homelab-fleet && "
-            'cp "$d/enrollment.json" /target/etc/homelab-fleet/enrollment.json && '
-            "chmod 0600 /target/etc/homelab-fleet/enrollment.json && "
-            'cp "$d/bootstrap/install.sh" /target/usr/local/sbin/homelab-fleet-bootstrap.sh && '
-            "chmod 0755 /target/usr/local/sbin/homelab-fleet-bootstrap.sh && "
-            'cp "$d/bootstrap/homelab-fleet-bootstrap.service" '
-            "/target/etc/systemd/system/homelab-fleet-bootstrap.service && break; fi; done"
-        )
-        autoinstall_doc = {
-            "autoinstall": {
-                "version": 1,
-                "identity": {
-                    "hostname": hostname,
-                    "username": ssh_user,
-                    "password": "!",
-                },
-                "ssh": {
-                    "install-server": True,
-                    "allow-pw": False,
-                    "authorized-keys": list(request.ssh_authorized_keys),
-                },
+        cloud_user_entry: dict[str, object] = {
+            "name": ssh_user,
+            "groups": ["adm", "sudo"],
+            "shell": "/bin/bash",
+            "lock_passwd": True,
+            "sudo": "ALL=(ALL) NOPASSWD:ALL",
+            "ssh_authorized_keys": list(request.ssh_authorized_keys),
+        }
+        if target_os == "ubuntu":
+            # Ubuntu 24.04 Subiquity: omit `identity` (mutually exclusive with `user-data.users`) so
+            # cloud-init creates the SSH-key-only NOPASSWD sudo admin without embedding any password hash.
+            late_copy = _cidata_copy_script("/target")
+            user_data_doc: dict[str, object] = {
+                "autoinstall": {
+                    "version": 1,
+                    "interactive-sections": [],
+                    "ssh": {
+                        "install-server": True,
+                        "allow-pw": False,
+                        "authorized-keys": list(request.ssh_authorized_keys),
+                    },
+                    "user-data": {
+                        "hostname": hostname,
+                        "manage_etc_hosts": True,
+                        "disable_root": True,
+                        "users": [cloud_user_entry],
+                    },
+                    "packages": packages,
+                    "storage": {"layout": {"name": "lvm"}},
+                    "late-commands": [
+                        late_copy,
+                        "curtin in-target --target=/target -- systemctl enable homelab-fleet-bootstrap.service",
+                    ],
+                }
+            }
+        else:
+            # Debian cloud images / NoCloud: emit native cloud-init config (not Ubuntu Subiquity `autoinstall`).
+            debian_copy = _cidata_copy_script("")
+            user_data_doc = {
+                "hostname": hostname,
+                "manage_etc_hosts": True,
+                "disable_root": True,
+                "package_update": True,
                 "packages": packages,
-                "storage": {"layout": {"name": "lvm"}},
-                "late-commands": [
-                    late_copy,
-                    "curtin in-target --target=/target -- systemctl enable homelab-fleet-bootstrap.service",
+                "ssh_pwauth": False,
+                "users": [cloud_user_entry],
+                "runcmd": [
+                    ["/bin/sh", "-c", debian_copy],
+                    ["systemctl", "daemon-reload"],
+                    ["systemctl", "enable", "--now", "homelab-fleet-bootstrap.service"],
                 ],
             }
-        }
         bootstrap_unit = (
             "[Unit]\n"
             "Description=homelab-fleet first-boot arcus bootstrap and hub enrollment\n"
-            "After=network-online.target\n"
-            "Wants=network-online.target\n"
+            "After=network-online.target cloud-config.service\n"
+            "Wants=network-online.target cloud-config.service\n"
             "ConditionPathExists=/etc/homelab-fleet/enrollment.json\n"
             "\n"
             "[Service]\n"
@@ -397,7 +474,7 @@ def build_usb_bundle(
             "[Install]\n"
             "WantedBy=multi-user.target\n"
         )
-        user_data = "#cloud-config\n" + _dump_yaml(autoinstall_doc)
+        user_data = "#cloud-config\n" + _dump_yaml(user_data_doc)
         meta_data = _dump_yaml({"instance-id": node.id, "local-hostname": hostname})
         network_config = _dump_yaml(
             {
@@ -411,7 +488,8 @@ def build_usb_bundle(
                         "nameservers": {"addresses": [request.dns_ip]},
                     }
                 },
-            }
+            },
+            sort_keys=False,
         )
         files = {
             "meta-data": meta_data,
@@ -455,12 +533,28 @@ def build_usb_bundle(
             f"MGMT_IP={shlex.quote(management_ip)}\n"
             f"HUB_URL={shlex.quote(ticket.hub_url)}\n"
             'BUNDLE_DIR="$(cd "$(dirname "$0")/.." && pwd)"\n'
+            'SEED_FILE="${BUNDLE_DIR}/truenas-seed.json"\n'
             'ENROLLMENT_FILE="${BUNDLE_DIR}/enrollment.json"\n'
+            'test -f "$SEED_FILE"\n'
             'test -f "$ENROLLMENT_FILE"\n'
             "TLS_DIR=$(mktemp -d)\n"
             "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
-            "midclt call system.general.update \"$(python3 -c 'import json,sys; "
-            'print(json.dumps({"hostname": sys.argv[1]}))\' "$BLADE_HOSTNAME")" >/dev/null\n'
+            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
+            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
+            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
+            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
+            "SSH_KEYS=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
+            'print("\\n".join(s.get("ssh_authorized_keys", [])))\' "$SEED_FILE")\n'
+            'if [[ -n "$SSH_KEYS" ]]; then\n'
+            '  ADMIN_UID=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\' '
+            "| python3 -c 'import json,sys; rows=json.load(sys.stdin); "
+            'print(rows[0]["id"] if rows else "")\' || true)\n'
+            '  if [[ -n "$ADMIN_UID" ]]; then\n'
+            "    SSH_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({\"sshpubkey\": sys.argv[1]}))' "
+            '"$SSH_KEYS")\n'
+            '    midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'
+            "  fi\n"
+            "fi\n"
             f"{tls_pin_check}"
             "ENROLL_PAYLOAD=$(python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "

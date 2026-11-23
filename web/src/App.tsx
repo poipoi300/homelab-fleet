@@ -93,16 +93,27 @@ export function App({
   const [staleDraftIds, setStaleDraftIds] = useState<string[]>([]);
   const draftSignaturesRef = useRef<Record<string, string>>({});
   const [descriptors, setDescriptors] = useState<ServiceDescriptor[]>(initialDescriptors);
+  const descriptorsRef = useRef<ServiceDescriptor[]>(initialDescriptors);
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>(initialConfigs);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    descriptorsRef.current = descriptors;
+  }, [descriptors]);
+
+  useEffect(() => {
     statesRef.current = states;
-    const rawDrafts = (states.topology?.state as Partial<TopologyState> | undefined)?.drafts ?? [];
+    const topo = states.topology?.state as Partial<TopologyState> | undefined;
+    const rawDrafts = topo?.drafts ?? [];
+    const committedRevision = topo?.committed?.revision ?? 0;
     const nextSigs: Record<string, string> = {};
     const changed: string[] = [];
     for (const draft of rawDrafts) {
-      const sig = JSON.stringify({ base_revision: draft.base_revision, graph: draft.graph });
+      const sig = JSON.stringify({
+        committed_revision: committedRevision,
+        base_revision: draft.base_revision,
+        graph: draft.graph,
+      });
       nextSigs[draft.draft_id] = sig;
       const prevSig = draftSignaturesRef.current[draft.draft_id];
       if (prevSig !== undefined && prevSig !== sig) {
@@ -169,18 +180,25 @@ export function App({
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let activeSocket: WebSocket | null = null;
 
-    void fetchDescriptors()
-      .then(async (list) => {
-        if (closed) return;
-        setDescriptors(list);
-        const entries = await Promise.all(
-          list.map(async (desc) => [desc.id, await fetchServiceConfig(desc.id)] as const),
-        );
-        if (!closed) setConfigs(Object.fromEntries(entries));
-      })
-      .catch((err: unknown) => {
-        if (!closed) setError(String(err));
-      });
+    const loadMetadata = () => {
+      void fetchDescriptors()
+        .then(async (list) => {
+          if (closed) return;
+          setDescriptors(list);
+          const entries = await Promise.all(
+            list.map(async (desc) => [desc.id, await fetchServiceConfig(desc.id)] as const),
+          );
+          if (!closed) {
+            setConfigs(Object.fromEntries(entries));
+            setError(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!closed) setError(String(err));
+        });
+    };
+
+    loadMetadata();
 
     const connect = () => {
       if (closed) return;
@@ -188,11 +206,20 @@ export function App({
       const socket = new WebSocket(`${protocol}//${window.location.host}/api/events`);
       activeSocket = socket;
       socket.onopen = () => {
+        const reconnected = attempt > 0;
         attempt = 0;
         setConnectionState("live");
+        if (reconnected || descriptorsRef.current.length === 0) {
+          loadMetadata();
+        }
       };
       socket.onmessage = (event) => {
-        const message = JSON.parse(String(event.data)) as StreamMessage;
+        let message: StreamMessage;
+        try {
+          message = JSON.parse(String(event.data)) as StreamMessage;
+        } catch {
+          return;
+        }
         const result = applyStreamMessage(statesRef.current, message);
         statesRef.current = result.states;
         setStates(result.states);
@@ -317,14 +344,14 @@ export function App({
             ) : null}
           </div>
           <div className="flex items-center gap-3">
-            <span className="text-xs text-slate-500 dark:text-zinc-500">
+            <span className="text-xs text-[var(--fleet-muted)]">
               Press [ to toggle operator tools
             </span>
             <button
               type="button"
               aria-label="Toggle color theme"
               onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
-              className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-700 transition-colors duration-150 hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700"
+              className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-1.5 text-[var(--fleet-text)] transition-colors duration-150 hover:border-slate-400 dark:hover:border-zinc-700"
             >
               {theme === "dark" ? (
                 <Sun className="h-3.5 w-3.5" />

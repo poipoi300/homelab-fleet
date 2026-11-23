@@ -961,13 +961,43 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     } <= set(ubuntu_bundle.files)
     parsed_userdata = yaml.safe_load(ubuntu_bundle.files["user-data"])
     assert "autoinstall" in parsed_userdata
-    assert "/cdrom /cdrom/nocloud" in parsed_userdata["autoinstall"]["late-commands"][0]
+    assert "identity" not in parsed_userdata["autoinstall"]
+    assert parsed_userdata["autoinstall"]["interactive-sections"] == []
+    ubuntu_users = parsed_userdata["autoinstall"]["user-data"]["users"]
+    assert ubuntu_users[0]["name"] == "operator"
+    assert ubuntu_users[0]["lock_passwd"] is True
+    assert ubuntu_users[0]["sudo"] == "ALL=(ALL) NOPASSWD:ALL"
+    late_copy = parsed_userdata["autoinstall"]["late-commands"][0]
+    assert "blkid -L CIDATA" in late_copy
+    assert "exit 1" in late_copy
+    assert ubuntu_bundle.files["network-config"].startswith("version: 2\n")
+    assert "cloud-config.service" in ubuntu_bundle.files["bootstrap/homelab-fleet-bootstrap.service"]
     install_sh = ubuntu_bundle.files["bootstrap/install.sh"]
     assert "/api/enroll" in install_sh
     assert "192.168.2.2:8443" in install_sh
     assert "192.168.2.2:8443:443" not in install_sh
     assert "releases/download/v0.4.0/arcus" in install_sh
     assert '"$1"' in install_sh
+    assert "timers.target.wants/agents-sync.timer" in install_sh
+    assert "loginctl enable-linger" in install_sh
+    assert "launch.py" in install_sh
+    assert "LEAF_SPKI_SHA" in install_sh
+
+    # Debian target emits native cloud-init user-data (not Ubuntu Subiquity autoinstall)
+    resolved_debian = resolve_profile(
+        "ubuntu-server-base",
+        profiles,
+        mixins,
+        overrides={"os_family": "debian"},
+        defaults=node_kind_defaults("linux_host"),
+    )
+    debian_bundle = build_usb_bundle(brain, resolved_debian, req, ticket_ubuntu)
+    assert debian_bundle.target_os == "debian"
+    parsed_debian = yaml.safe_load(debian_bundle.files["user-data"])
+    assert "autoinstall" not in parsed_debian
+    assert parsed_debian["users"][0]["lock_passwd"] is True
+    assert parsed_debian["ssh_pwauth"] is False
+    assert any("blkid -L CIDATA" in str(cmd) for cmd in parsed_debian["runcmd"])
 
     # Loopback HTTP test hub URL skips openssl s_client TLS pin; remote HTTP and malformed hub URLs fail
     local_ticket = ticket_ubuntu.model_copy(update={"hub_url": "http://127.0.0.1:8780"})
@@ -1020,6 +1050,8 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     assert '"nvme-fast"' in blade_bundle.files["truenas-seed.json"]
     assert '"post_install_seed"' in blade_bundle.files["truenas-seed.json"]
     assert "/api/enroll" in blade_bundle.files["bootstrap/register-blade.sh"]
+    assert "network.configuration.update" in blade_bundle.files["bootstrap/register-blade.sh"]
+    assert "user.update" in blade_bundle.files["bootstrap/register-blade.sh"]
 
     # Injection regressions: dotfiles_repo_url command sub, multiline SSH key, bad hostname, unpinned version
     with pytest.raises(ValidationError):
@@ -1050,7 +1082,7 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     # Non-JSON content in a .json file with no secret tokens does not crash the scanner
     scan_bundle_for_secrets({"note.json": "not-json-plain-text"})
 
-    # Default Ubuntu bundle always includes wireguard-tools + openssl + curl, pins TLS on curl, supports root ssh_user
+    # Default Ubuntu bundle includes wireguard-tools + openssl + curl, pins TLS on curl, rejects ssh_user=root
     assert "wireguard-tools" in parsed_userdata["autoinstall"]["packages"]
     assert "openssl" in parsed_userdata["autoinstall"]["packages"]
     assert "--cacert" in install_sh and "--pinnedpubkey" in install_sh
@@ -1063,10 +1095,8 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
         overrides={"ssh_user": "root"},
         defaults=node_kind_defaults("linux_host"),
     )
-    root_bundle = build_usb_bundle(brain, root_resolved, req, ticket_ubuntu)
-    assert "/home/${SSH_USER}/.config/systemd" not in root_bundle.files["bootstrap/install.sh"]
-    assert "${SSH_HOME}/.config/systemd" in root_bundle.files["bootstrap/install.sh"]
-    assert 'SSH_HOME="/root"' in root_bundle.files["bootstrap/install.sh"]
+    with pytest.raises(ValueError, match="non-root admin ssh_user"):
+        build_usb_bundle(brain, root_resolved, req, ticket_ubuntu)
 
     # Rejects apt CLI flag injection in packages, leading-hyphen hosts, and invalid ports
     bad_pkg_resolved = resolve_profile(
@@ -1438,3 +1468,75 @@ def test_round4_secret_url_planner_and_profile_regressions() -> None:
     )
     assert resolved_empty.values["nics"] == []
     assert isinstance(AutheliaAuthConfig(host_node_id="brain-1"), AutheliaAuthConfig)
+
+
+def test_round5_secrets_unknown_profile_and_dns_app_dep_regressions() -> None:
+    # 1. Secret scanner catches WireGuard PresharedKey, HTTP Basic, JWT, webhooks, and URL fragment secrets
+    fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b21teSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    for secret_sample in (
+        "[Peer]\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "Authorization: Basic dG9tbXk6aHVudGVyMnNlY3JldA==",
+        fake_jwt,
+        "https://hooks.slack.com/services/T00000001/B00000002/XXXXXXXXXXXXXXXXXXXXXXXX",
+        "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234",
+        "https://192.168.2.50:8000#token=SuperSecret123456",
+        "nopasswd=hunter2secret",
+    ):
+        with pytest.raises(ValueError, match="raw secret material"):
+            assert_no_inline_secrets(secret_sample)
+        assert redact_sensitive(secret_sample) == "[REDACTED]"
+    with pytest.raises(ValueError, match="inline secret"):
+        assert_no_inline_secrets({"preshared_key": "raw-psk-value"})
+    # Sudoers NOPASSWD:ALL passes cleanly without false positive
+    assert_no_inline_secrets({"sudo": "ALL=(ALL) NOPASSWD:ALL"})
+
+    # 2. Preflight flags unknown node.profile_id with PROFILE_RESOLUTION_ERROR instead of silently skipping
+    base = default_topology()
+    typo_nodes = [
+        node.model_copy(update={"profile_id": "nonexistent-profile-typo"}) if node.id == "brain-1" else node
+        for node in base.nodes
+    ]
+    typo_plan = build_plan(
+        base,
+        Draft(
+            draft_id="typo-prof",
+            title="Unknown profile ID",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=typo_nodes, edges=base.edges),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert typo_plan.blocked is True
+    assert any(diag.code == "PROFILE_RESOLUTION_ERROR" and "brain-1" in diag.node_ids for diag in typo_plan.diagnostics)
+
+    # 3. Pi-hole DNS record -> app_service + app_service --depends_on--> pihole-1 does NOT create a false cycle
+    dns_comfy = TopologyEdge(
+        id="dns-comfy",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="comfyui-app",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="comfy.home.arpa", record_type="A", target_ip="192.168.2.50"),
+    )
+    dep_comfy_dns = TopologyEdge(
+        id="dep-comfy-pihole",
+        source_node="comfyui-app",
+        source_socket="depends",
+        target_node="pihole-1",
+        target_socket="dep-in",
+        data=DependsOnEdgeData(hard=True),
+    )
+    dns_app_plan = build_plan(
+        base,
+        Draft(
+            draft_id="dns-comfy-dep",
+            title="ComfyUI DNS + depends_on pihole",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=[*base.edges, dns_comfy, dep_comfy_dns]),
+        ),
+    )
+    assert dns_app_plan.blocked is False
+    assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in dns_app_plan.diagnostics)

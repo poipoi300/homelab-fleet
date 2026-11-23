@@ -8,6 +8,36 @@ import type {
 } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
+function lookupResolvedValue(values: Record<string, unknown>, path: string): unknown {
+  const segments = path.split(".");
+  let current: unknown = values;
+  for (const segment of segments) {
+    if (current === null || current === undefined) return undefined;
+    const keyed = /^([^[]+)\[([^\]]+)\]$/.exec(segment);
+    if (keyed?.[1] && keyed[2]) {
+      const container = (current as Record<string, unknown>)[keyed[1]];
+      if (!Array.isArray(container)) return undefined;
+      current = container.find(
+        (item) =>
+          item !== null &&
+          typeof item === "object" &&
+          String((item as Record<string, unknown>).id) === keyed[2],
+      );
+    } else if (typeof current === "object" && !Array.isArray(current)) {
+      current = (current as Record<string, unknown>)[segment];
+    } else {
+      return undefined;
+    }
+  }
+  return current;
+}
+
+function formatResolvedValue(value: unknown): string {
+  if (value === undefined) return "—";
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
+}
+
 export function ProfilesView({
   profiles,
   mixins,
@@ -23,6 +53,7 @@ export function ProfilesView({
 }) {
   const [resolved, setResolved] = useState<ResolvedProfile | null>(null);
   const [bundle, setBundle] = useState<ProvisioningBundle | null>(null);
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [sshKey, setSshKey] = useState(
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPreviewPlaceholderKeyOnlyForDryRun operator@homelab",
@@ -31,14 +62,21 @@ export function ProfilesView({
   const [selectedNodeId, setSelectedNodeId] = useState<string>(profileNodes[0]?.id ?? "");
 
   const selectedNode = profileNodes.find((node) => node.id === selectedNodeId) ?? profileNodes[0];
+  const bundleFiles = bundle ? Object.keys(bundle.files) : [];
+  const activeBundleFile =
+    selectedFile && bundle?.files[selectedFile] !== undefined
+      ? selectedFile
+      : (bundleFiles.find((name) => name === "user-data" || name === "truenas-seed.json") ??
+        bundleFiles[0] ??
+        null);
 
   return (
     <section className="mx-auto flex w-full max-w-5xl flex-col gap-6">
       <div>
-        <h1 className="text-xl font-semibold text-slate-900 dark:text-zinc-50">
+        <h1 className="text-xl font-semibold text-[var(--fleet-text)]">
           Profiles, Mixins &amp; USB Provisioning
         </h1>
-        <p className="text-sm text-slate-600 dark:text-zinc-400">
+        <p className="text-sm text-[var(--fleet-muted)]">
           Layered inheritance and hardware overlays compile cleanly into zero-secret USB bootstrap
           bundles with field-level provenance.
         </p>
@@ -54,30 +92,26 @@ export function ProfilesView({
       ) : null}
 
       <div className="grid gap-4 md:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
-          <h2 className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
+        <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+          <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
             Base Profiles ({profiles.length})
           </h2>
           <ul className="mt-3 flex flex-col gap-2">
             {profiles.map((profile) => (
               <li
                 key={profile.id}
-                className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-900 dark:text-zinc-100">
-                    {profile.title}
-                  </span>
-                  <code className="font-mono text-slate-500 dark:text-zinc-400">
-                    {profile.node_kind}
-                  </code>
+                  <span className="font-semibold text-[var(--fleet-text)]">{profile.title}</span>
+                  <code className="font-mono text-[var(--fleet-muted)]">{profile.node_kind}</code>
                 </div>
                 {profile.extends ? (
-                  <p className="mt-0.5 font-mono text-sky-700 dark:text-sky-400">
+                  <p className="mt-0.5 font-mono text-[var(--fleet-accent)]">
                     extends {profile.extends}
                   </p>
                 ) : null}
-                <p className="mt-1 text-slate-600 dark:text-zinc-400">{profile.description}</p>
+                <p className="mt-1 text-[var(--fleet-muted)]">{profile.description}</p>
                 {onResolveProfile ? (
                   <button
                     type="button"
@@ -89,7 +123,7 @@ export function ProfilesView({
                         .then(setResolved)
                         .catch((err: unknown) => setActionError(String(err)));
                     }}
-                    className="mt-2 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-800 hover:border-slate-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-500"
+                    className="mt-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-[11px] font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
                   >
                     Inspect provenance
                   </button>
@@ -99,25 +133,23 @@ export function ProfilesView({
           </ul>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
-          <h2 className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
+        <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+          <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
             Hardware Mixins ({mixins.length})
           </h2>
           <ul className="mt-3 flex flex-col gap-2">
             {mixins.map((mixin) => (
               <li
                 key={mixin.id}
-                className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs"
               >
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-900 dark:text-zinc-100">
-                    {mixin.title}
-                  </span>
-                  <code className="font-mono text-slate-500 dark:text-zinc-400">
+                  <span className="font-semibold text-[var(--fleet-text)]">{mixin.title}</span>
+                  <code className="font-mono text-[var(--fleet-muted)]">
                     {mixin.applies_to.join(", ")}
                   </code>
                 </div>
-                <p className="mt-1 text-slate-600 dark:text-zinc-400">{mixin.description}</p>
+                <p className="mt-1 text-[var(--fleet-muted)]">{mixin.description}</p>
               </li>
             ))}
           </ul>
@@ -125,45 +157,55 @@ export function ProfilesView({
       </div>
 
       {resolved ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+        <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
               Field Provenance: <code className="font-mono">{resolved.profile_id}</code>
             </h2>
-            <span className="font-mono text-xs text-slate-500 dark:text-zinc-400">
+            <span className="font-mono text-xs text-[var(--fleet-muted)]">
               chain: {resolved.chain.join(" -> ")}
             </span>
           </div>
           <ul className="mt-3 grid gap-1.5 sm:grid-cols-2">
-            {resolved.provenance.map((entry) => (
-              <li
-                key={entry.path}
-                className="flex items-center justify-between rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-950"
-              >
-                <code className="font-mono text-slate-800 dark:text-zinc-200">{entry.path}</code>
-                <StatusBadge
-                  label={`${entry.layer_kind}:${entry.source_id}`}
-                  tone={entry.layer_kind === "override" ? "warn" : "info"}
-                />
-              </li>
-            ))}
+            {resolved.provenance.map((entry) => {
+              const resolvedValue = formatResolvedValue(
+                lookupResolvedValue(resolved.values as Record<string, unknown>, entry.path),
+              );
+              return (
+                <li
+                  key={entry.path}
+                  className="flex items-center justify-between gap-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <code className="font-mono text-[var(--fleet-text)]">{entry.path}</code>
+                    <div className="truncate font-mono text-[11px] text-[var(--fleet-muted)]">
+                      {resolvedValue}
+                    </div>
+                  </div>
+                  <StatusBadge
+                    label={`${entry.layer_kind}:${entry.source_id}`}
+                    tone={entry.layer_kind === "override" ? "warn" : "info"}
+                  />
+                </li>
+              );
+            })}
           </ul>
         </div>
       ) : null}
 
       {onPreviewUsb && profileNodes.length > 0 ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/50">
-          <h2 className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
+        <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+          <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
             USB Provisioning Bundle Preview
           </h2>
           <div className="mt-3 flex flex-wrap items-end gap-3">
-            <label className="flex flex-col gap-1 text-xs text-slate-600 dark:text-zinc-400">
+            <label className="flex flex-col gap-1 text-xs text-[var(--fleet-muted)]">
               <span>Target node</span>
               <select
                 aria-label="USB target node"
                 value={selectedNode?.id ?? ""}
                 onChange={(event) => setSelectedNodeId(event.target.value)}
-                className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-text)]"
               >
                 {profileNodes.map((node) => (
                   <option key={node.id} value={node.id}>
@@ -172,14 +214,14 @@ export function ProfilesView({
                 ))}
               </select>
             </label>
-            <label className="flex flex-1 flex-col gap-1 text-xs text-slate-600 dark:text-zinc-400">
+            <label className="flex flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
               <span>SSH public key</span>
               <input
                 type="text"
                 aria-label="USB SSH public key"
                 value={sshKey}
                 onChange={(event) => setSshKey(event.target.value)}
-                className="min-w-64 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                className="min-w-64 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)]"
               />
             </label>
             <button
@@ -188,29 +230,52 @@ export function ProfilesView({
                 if (!selectedNode) return;
                 setActionError(null);
                 void onPreviewUsb(selectedNode.id, sshKey)
-                  .then(setBundle)
+                  .then((nextBundle) => {
+                    setBundle(nextBundle);
+                    setSelectedFile(null);
+                  })
                   .catch((err: unknown) => setActionError(String(err)));
               }}
-              className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+              className="rounded-md bg-sky-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-600"
             >
               Preview USB Bundle
             </button>
           </div>
           {bundle ? (
-            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950">
+            <div className="mt-3 flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">
               <div className="font-mono text-emerald-700 dark:text-emerald-300">
                 {bundle.node_id} ({bundle.target_os}) · token: {bundle.enrollment_token_id}
               </div>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {Object.keys(bundle.files).map((file) => (
-                  <code
-                    key={file}
-                    className="rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                  >
-                    {file}
-                  </code>
-                ))}
-              </div>
+              <fieldset
+                className="m-0 flex flex-wrap gap-2 border-0 p-0"
+                aria-label="USB bundle files"
+              >
+                {bundleFiles.map((file) => {
+                  const selected = file === activeBundleFile;
+                  return (
+                    <button
+                      key={file}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setSelectedFile(file)}
+                      className={
+                        selected
+                          ? "rounded border border-sky-600 bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-900 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-200"
+                          : "rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-600"
+                      }
+                    >
+                      {file}
+                    </button>
+                  );
+                })}
+              </fieldset>
+              {activeBundleFile ? (
+                <section aria-label={`Preview of ${activeBundleFile}`}>
+                  <pre className="max-h-72 overflow-auto rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-3 font-mono text-[11px] leading-relaxed text-[var(--fleet-text)]">
+                    {bundle.files[activeBundleFile]}
+                  </pre>
+                </section>
+              ) : null}
             </div>
           ) : null}
         </div>

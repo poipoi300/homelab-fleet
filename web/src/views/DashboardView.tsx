@@ -42,10 +42,10 @@ export function DashboardView({
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-zinc-50">
+          <h1 className="text-xl font-semibold tracking-tight text-[var(--fleet-text)]">
             Services
           </h1>
-          <p className="text-sm text-slate-600 dark:text-zinc-400">
+          <p className="text-sm text-[var(--fleet-muted)]">
             Click any card to open the service directly. Expand the sidebar for rack, canvas, and
             plan tools.
           </p>
@@ -53,7 +53,7 @@ export function DashboardView({
         <label className="relative flex items-center">
           <Search
             aria-hidden
-            className="pointer-events-none absolute left-2.5 h-4 w-4 text-slate-400 dark:text-zinc-400"
+            className="pointer-events-none absolute left-2.5 h-4 w-4 text-[var(--fleet-muted)]"
           />
           <input
             type="search"
@@ -61,35 +61,34 @@ export function DashboardView({
             placeholder="Filter services..."
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            className="w-64 rounded-md border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-sm text-slate-900 placeholder:text-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+            className="w-64 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] py-1.5 pr-3 pl-8 text-sm text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
           />
         </label>
       </div>
 
-      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Service categories">
+      <fieldset className="m-0 flex flex-wrap gap-2 border-0 p-0" aria-label="Service categories">
         {["all", ...categories].map((category) => {
           const active = selectedCategory === category;
           return (
             <button
               key={category}
               type="button"
-              role="tab"
-              aria-selected={active}
+              aria-pressed={active}
               onClick={() => setSelectedCategory(category)}
               className={
                 active
-                  ? "rounded-full border border-slate-400 bg-slate-900 px-3 py-1 text-xs font-medium text-white dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-50"
-                  : "rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-200"
+                  ? "rounded-full border border-slate-500 bg-slate-900 px-3 py-1 text-xs font-medium text-white dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-50"
+                  : "rounded-full border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-3 py-1 text-xs font-medium text-[var(--fleet-muted)] hover:text-[var(--fleet-text)]"
               }
             >
               {category === "all" ? `All (${cards.length})` : category}
             </button>
           );
         })}
-      </div>
+      </fieldset>
 
       {filtered.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500 dark:border-zinc-800 dark:text-zinc-400">
+        <div className="rounded-lg border border-dashed border-[var(--fleet-border)] p-8 text-center text-sm text-[var(--fleet-muted)]">
           No services match the current filter.
         </div>
       ) : (

@@ -63,8 +63,8 @@ def origin_host(origin: str) -> str | None:
     return None if parsed is None else parsed[0]
 
 
-def origin_host_and_port(origin: str) -> tuple[str, int] | None:
-    """Extract `(normalized_host, effective_port)` from an http(s) Origin header."""
+def origin_scheme_host_port(origin: str) -> tuple[str, str, int] | None:
+    """Extract `(scheme, normalized_host, effective_port)` from an http(s) Origin header."""
     try:
         parts = urlsplit(origin)
         host = parts.hostname
@@ -76,25 +76,61 @@ def origin_host_and_port(origin: str) -> tuple[str, int] | None:
         return None
     normalized = normalize_peer_ip(host) or host.lower()
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
-    return normalized, effective_port
+    return scheme, normalized, effective_port
 
 
-def _request_effective_port(scope: Scope, headers: Headers) -> int | None:
-    scheme = str(scope.get("scheme", "http")).lower()
-    default_port = 443 if scheme in ("https", "wss") else 80
-    host_header = headers.get("host", "").strip()
+def origin_host_and_port(origin: str) -> tuple[str, int] | None:
+    """Extract `(normalized_host, effective_port)` from an http(s) Origin header."""
+    parsed = origin_scheme_host_port(origin)
+    return None if parsed is None else (parsed[1], parsed[2])
+
+
+def _scope_peer_ip(scope: Scope) -> str | None:
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client and isinstance(client[0], str):
+        return normalize_peer_ip(client[0])
+    return None
+
+
+def _request_effective_scheme_and_port(
+    scope: Scope,
+    headers: Headers,
+    trusted_proxies: frozenset[str],
+) -> tuple[str, int | None]:
+    peer = _scope_peer_ip(scope)
+    is_proxied = _is_trusted_proxy_peer(peer, trusted_proxies)
+
+    raw_scheme = str(scope.get("scheme", "http")).lower()
+    if is_proxied:
+        x_proto = headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if x_proto in ("https", "wss", "http", "ws"):
+            raw_scheme = x_proto
+    expected_scheme = "https" if raw_scheme in ("https", "wss") else "http"
+    default_port = 443 if expected_scheme == "https" else 80
+
+    host_header = ""
+    if is_proxied:
+        host_header = headers.get("x-forwarded-host", "").split(",")[0].strip()
+    if not host_header:
+        host_header = headers.get("host", "").strip()
     if host_header:
         try:
             parts = urlsplit(f"http://{host_header}")
             if parts.port is not None:
-                return parts.port
+                return expected_scheme, parts.port
         except ValueError:
-            return None
-        return default_port
+            return expected_scheme, None
+        if is_proxied:
+            x_port = headers.get("x-forwarded-port", "").split(",")[0].strip()
+            if x_port.isdigit():
+                port_num = int(x_port)
+                if 1 <= port_num <= 65535:
+                    return expected_scheme, port_num
+        return expected_scheme, default_port
     server = scope.get("server")
     if isinstance(server, (tuple, list)) and len(server) >= 2 and isinstance(server[1], int):
-        return server[1]
-    return default_port
+        return expected_scheme, server[1]
+    return expected_scheme, default_port
 
 
 def is_loopback_peer(client_host: str | None) -> bool:
@@ -193,32 +229,46 @@ def resolve_actor(headers: Headers, client_host: str | None, trusted_proxies: fr
 
 
 class OriginGuard:
-    """Reject browser HTTP requests and WebSockets whose Origin host or port mismatches the allowlist/server."""
+    """Reject browser HTTP requests and WebSockets whose Origin scheme, host, or port mismatches the server."""
 
-    def __init__(self, app: ASGIApp, allowed_hosts: frozenset[str]) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        allowed_hosts: frozenset[str],
+        trusted_proxies: frozenset[str] = frozenset(),
+    ) -> None:
         self.app = app
         self.allowed_hosts = allowed_hosts
+        self.trusted_proxies = trusted_proxies
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
             headers = Headers(scope=scope)
             origin = headers.get("origin")
             if origin is not None:
-                parsed = origin_host_and_port(origin)
-                expected_port = _request_effective_port(scope, headers)
+                parsed = origin_scheme_host_port(origin)
+                expected_scheme, expected_port = _request_effective_scheme_and_port(
+                    scope, headers, self.trusted_proxies
+                )
                 if (
                     parsed is None
-                    or parsed[0] not in self.allowed_hosts
-                    or (expected_port is not None and parsed[1] != expected_port)
+                    or parsed[0] != expected_scheme
+                    or parsed[1] not in self.allowed_hosts
+                    or (expected_port is not None and parsed[2] != expected_port)
                 ):
                     await PlainTextResponse("Forbidden origin", status_code=403)(scope, receive, send)
                     return
         await self.app(scope, receive, send)
 
 
-def restrict_access(app: FastAPI, allowed_hosts: Iterable[str]) -> None:
+def restrict_access(
+    app: FastAPI,
+    allowed_hosts: Iterable[str],
+    trusted_proxies: Iterable[str] = (),
+) -> None:
     """Restrict HTTP and WebSocket traffic to explicit host names and origins."""
     hosts = frozenset(parse_host_name(name) for name in allowed_hosts)
-    app.add_middleware(OriginGuard, allowed_hosts=hosts)
+    proxies = frozenset(parse_host_name(ip) for ip in trusted_proxies)
+    app.add_middleware(OriginGuard, allowed_hosts=hosts, trusted_proxies=proxies)
     patterns = [f"[{host}]" if ":" in host else host for host in sorted(hosts)]
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=patterns, www_redirect=False)

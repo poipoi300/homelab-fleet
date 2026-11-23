@@ -977,11 +977,12 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         )
         assert applied["new_revision"] == 2
 
-        # 6. MCP stdio handles malformed JSON (-32700), non-object arguments (-32602), id-less notifications (silent)
+        # 6. MCP stdio handles ping, malformed JSON (-32700), non-object arguments (-32602), id-less notifications
         rpc_lines = [
             "{not valid json",
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json.dumps({"jsonrpc": "2.0", "method": "custom/notification"}),
+            json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}),
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
             json.dumps(
                 {
@@ -1013,11 +1014,12 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         await mcp_plan.serve_stdio(stdin=io.StringIO("\n".join(rpc_lines) + "\n"), stdout=stdout)
         responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
         assert responses[0]["error"]["code"] == -32700
-        assert responses[1]["id"] == 1 and responses[1]["result"]["serverInfo"]["name"] == "homelab-fleet"
-        assert responses[2]["id"] == 2 and responses[2]["result"]["isError"] is False
-        assert responses[3]["id"] == 3 and responses[3]["result"]["isError"] is False
-        assert responses[4]["id"] == 4 and responses[4]["error"]["code"] == -32601
-        assert responses[5]["id"] == 5 and responses[5]["error"]["code"] == -32602
+        assert responses[1]["id"] == 0 and responses[1]["result"] == {}
+        assert responses[2]["id"] == 1 and responses[2]["result"]["serverInfo"]["name"] == "homelab-fleet"
+        assert responses[3]["id"] == 2 and responses[3]["result"]["isError"] is False
+        assert responses[4]["id"] == 3 and responses[4]["result"]["isError"] is False
+        assert responses[5]["id"] == 4 and responses[5]["error"]["code"] == -32601
+        assert responses[6]["id"] == 5 and responses[6]["error"]["code"] == -32602
 
         audit_rows = await runtime.db.list_audit(80)
         actions = {(row.channel, row.action, row.outcome) for row in audit_rows}
@@ -1064,15 +1066,40 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
             await rt.stop()
 
     asyncio.run(stage_critical_draft())
+    # Missing draft returns clean error (1), not an unhandled traceback
+    assert cli_main(["--data-dir", str(cli_data), "plan", "--draft-id", "does-not-exist"]) == 1
+    assert "error (404)" in capsys.readouterr().out
+
     assert cli_main(["--data-dir", str(cli_data), "plan", "--draft-id", "cli-brain", "--format", "text"]) == 0
     plan_text = capsys.readouterr().out
     assert "Plan: plan-cli-brain" in plan_text
     assert "control_plane_critical" in plan_text
+    assert cli_main(["--data-dir", str(cli_data), "plan", "--draft-id", "cli-brain", "--format", "json"]) == 0
+    reviewed_hash = str(json.loads(capsys.readouterr().out)["topology_hash"])
 
-    assert cli_main(["--data-dir", str(cli_data), "apply", "--draft-id", "cli-brain"]) == 1
+    # CLI approve and apply MUST require --topology-hash (never silently approving/applying unreviewed edits)
+    with pytest.raises(SystemExit) as missing_approve_hash:
+        cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain"])
+    assert missing_approve_hash.value.code == 2
+    with pytest.raises(SystemExit) as missing_apply_hash:
+        cli_main(["--data-dir", str(cli_data), "apply", "--draft-id", "cli-brain"])
+    assert missing_apply_hash.value.code == 2
+
+    # Wrong reviewed hash is rejected with 409; missing approval token is rejected with 403
+    assert (
+        cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain", "--topology-hash", "0" * 64]) == 1
+    )
+    assert "error (409)" in capsys.readouterr().out
+    assert (
+        cli_main(["--data-dir", str(cli_data), "apply", "--draft-id", "cli-brain", "--topology-hash", reviewed_hash])
+        == 1
+    )
     capsys.readouterr()
 
-    assert cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain"]) == 0
+    assert (
+        cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain", "--topology-hash", reviewed_hash])
+        == 0
+    )
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["issued_by"] != ""
     assert (
@@ -1083,6 +1110,8 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
                 "apply",
                 "--draft-id",
                 "cli-brain",
+                "--topology-hash",
+                reviewed_hash,
                 "--approval-token",
                 receipt["approval_token"],
             ]
@@ -1091,3 +1120,184 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
     )
     applied = json.loads(capsys.readouterr().out)
     assert applied["new_revision"] == 2
+
+
+def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path) -> None:
+    import sqlite3
+
+    import uvicorn
+
+    from homelab_fleet.core.db import Database
+    from homelab_fleet.drivers.catalog import discover_forge_projects
+
+    # 1. Caddy HTTPS + Authelia SSO works for BOTH same-host loopback proxy and Docker bridge proxy
+    same_host_app = build_app(
+        paths=DataPaths(tmp_path / "sso-loopback"),
+        allowed_hosts=("127.0.0.1", "localhost", "fleet.home.arpa"),
+        trusted_proxies=("127.0.0.1",),
+    )
+    # Verify uvicorn Config with proxy_headers=False leaves ASGI app unwrapped so peer IP is never overwritten
+    cfg = uvicorn.Config(same_host_app, host="127.0.0.1", port=8780, proxy_headers=False)
+    cfg.load()
+    assert cfg.loaded_app is same_host_app
+
+    sso_headers = {
+        "Host": "fleet.home.arpa",
+        "Origin": "https://fleet.home.arpa",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "192.168.2.50",
+        "Remote-User": "operator",
+        "Remote-Groups": "admins",
+    }
+    with TestClient(same_host_app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 51000)) as client:
+        assert client.get("/api/services", headers=sso_headers).status_code == 200
+        created = client.post(
+            "/api/services/topology/actions/create-draft",
+            headers=sso_headers,
+            json={"draft_id": "caddy-sso-draft", "title": "Via Caddy HTTPS", "source": "ui"},
+        )
+        assert created.status_code == 200
+        # Scheme/port downgrade Origin (http port 80 vs https port 443) is still rejected!
+        bad_origin = client.post(
+            "/api/services/topology/actions/create-draft",
+            headers={**sso_headers, "Origin": "http://fleet.home.arpa"},
+            json={"draft_id": "bad-origin", "title": "Downgraded", "source": "ui"},
+        )
+        assert bad_origin.status_code == 403
+        with client.websocket_connect("/api/events", headers=sso_headers) as ws:
+            assert ws.receive_json()["kind"] == "hello"
+
+    docker_caddy_app = build_app(
+        paths=DataPaths(tmp_path / "sso-docker"),
+        allowed_hosts=("127.0.0.1", "localhost", "fleet.home.arpa"),
+        trusted_proxies=("172.18.0.5",),
+    )
+    with TestClient(docker_caddy_app, base_url="http://172.18.0.1:8780", client=("172.18.0.5", 52000)) as dclient:
+        assert dclient.get("/api/services", headers=sso_headers).status_code == 200
+        # Custom external HTTPS port via X-Forwarded-Port is honored only from trusted proxy
+        assert (
+            dclient.get(
+                "/api/services",
+                headers={
+                    **sso_headers,
+                    "Origin": "https://fleet.home.arpa:8443",
+                    "X-Forwarded-Port": "8443",
+                },
+            ).status_code
+            == 200
+        )
+        # Untrusted peer spoofing X-Forwarded-Proto: https cannot bypass OriginGuard scheme/port check
+    with TestClient(docker_caddy_app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 52001)) as spoof_client:
+        spoofed = spoof_client.get(
+            "/api/services",
+            headers={
+                "Host": "fleet.home.arpa",
+                "Origin": "https://fleet.home.arpa",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert spoofed.status_code == 403
+
+    # 2. IPv6 forge.project.toml discovery, long-slug uniqueness, and ValidationError -> 422 in import_to_draft
+    repos = tmp_path / "v6-repos"
+    for idx, host in enumerate(("::1", "127.0.0.1")):
+        proj_id = f"very-long-forge-project-identifier-prefix-{'x' * 30}-{idx}"
+        repo_dir = repos / f"repo-{idx}"
+        repo_dir.mkdir(parents=True)
+        (repo_dir / "forge.project.toml").write_text(
+            "schema = 1\n"
+            f'[project]\nname = "Repo {idx}"\nid = "{proj_id}"\n'
+            f'[[services]]\nid = "api"\nlabel = "API"\nhost = "{host}"\n'
+            f'port = {{ policy = "pinned", port = {9443 + idx} }}\nopen = "/health"\n',
+            encoding="utf-8",
+        )
+    found = discover_forge_projects([repos], host_node_id="workstation-1")
+    assert len(found) == 2
+    assert len({item.suggested_id for item in found}) == 2
+    assert any(item.launch_url == "http://[::1]:9443/health" for item in found)
+
+    async def verify_ops_fixes() -> None:
+        rt1 = build_runtime(DataPaths(tmp_path / "ops-data"))
+        rt2 = build_runtime(DataPaths(tmp_path / "ops-data"))
+        await rt1.start()
+        await rt2.start()
+        try:
+            inv = rt1.services["inventory"]
+            topo1 = rt1.services["topology"]
+            topo2 = rt2.services["topology"]
+            dash1 = rt1.services["dashboard"]
+            rack1 = rt1.services["rack"]
+            assert isinstance(inv, InventoryService)
+            assert isinstance(topo1, TopologyService)
+            assert isinstance(topo2, TopologyService)
+            assert isinstance(dash1, DashboardService)
+            assert isinstance(rack1, RackService)
+
+            # IPv6 + long-slug discovery imports cleanly into a draft
+            await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(repos)]))
+            await inv.scan(NoInput())
+            imported = await inv.import_to_draft(ImportDiscoveredInput(draft_id="ipv6-import"))
+            assert len(imported.graph.nodes) == len(topo1.committed.nodes) + 2
+
+            # Missing local_host_node_id raises ActionError(422), never unhandled ValidationError(500)
+            await inv.update_config(InventoryConfig(local_host_node_id="missing-host", forge_scan_roots=[str(repos)]))
+            await inv.scan(NoInput())
+            with pytest.raises(ActionError) as bad_host_err:
+                await inv.import_to_draft(ImportDiscoveredInput(draft_id="bad-host-import"))
+            assert bad_host_err.value.status == 422
+
+            # Toggle on planned app fails 409 BEFORE committing (revision unchanged, no ghost drafts!)
+            await topo1.create_draft(CreateDraftInput(draft_id="add-planned-app", title="Planned app"))
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="add-planned-app",
+                    node=FleetNode(
+                        id="planned-app",
+                        label="Planned App",
+                        lifecycle="planned",
+                        config=AppServiceConfig(
+                            host_node_id="workstation-1",
+                            port=9555,
+                            launch_url="http://192.168.2.50:9555",
+                            controllable=True,
+                            enabled=True,
+                        ),
+                    ),
+                )
+            )
+            await topo1.commit_draft("add-planned-app")
+            await dash1.update_config(dash1.config.model_copy(update={"show_planned_cards": False}))
+            rev_before = topo1.committed.revision
+            with pytest.raises(ActionError) as planned_toggle_err:
+                await dash1.toggle_service(ToggleServiceInput(node_id="planned-app", enabled=False))
+            assert planned_toggle_err.value.status == 409
+            assert topo1.committed.revision == rev_before
+            # Live toggle commits directly without leaving any temporary toggle-* drafts; stale commit_direct 409s
+            await dash1.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=False))
+            assert not any(d.draft_id.startswith("toggle-") for d in topo1.state.drafts)
+            with pytest.raises(ActionError) as direct_conflict:
+                await topo1.commit_direct(expected_revision=0, next_graph=topo1.committed, label="stale-direct")
+            assert direct_conflict.value.status == 409
+
+            # RackService.refresh reloads external cross-process commits immediately
+            await topo2.create_draft(CreateDraftInput(draft_id="rename-gw", title="Rename GW"))
+            gw = topo2.committed.node_map()["gateway-1"]
+            await topo2.upsert_node(
+                UpsertNodeInput(draft_id="rename-gw", node=gw.model_copy(update={"label": "Gateway Renamed"}))
+            )
+            await topo2.commit_draft("rename-gw")
+            refreshed_rack = await rack1.refresh(NoInput())
+            assert any(u.label == "Gateway Renamed" for u in refreshed_rack.racks[0].u_units)
+        finally:
+            await rt2.stop()
+            await rt1.stop()
+
+        # Future SQLite user_version > len(MIGRATIONS) raises RuntimeError instead of opening empty DB
+        future_db = tmp_path / "future.db"
+        conn = sqlite3.connect(future_db)
+        conn.execute("PRAGMA user_version = 99")
+        conn.close()
+        with pytest.raises(RuntimeError, match="user_version 99"):
+            await Database.open(future_db)
+
+    asyncio.run(verify_ops_fixes())

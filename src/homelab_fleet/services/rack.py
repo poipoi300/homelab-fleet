@@ -41,6 +41,7 @@ class RackService(Service[RackConfig, FleetRackSnapshot]):
     @action(title="Refresh rack layout", query=True, min_tier="read_only")
     async def refresh(self, _request: NoInput) -> FleetRackSnapshot:
         """Re-project physical rack slots from the committed topology."""
+        await self._topology.reload_from_db()
         snapshot = project_racks(self._topology.committed)
         self.set_state(snapshot)
         return snapshot

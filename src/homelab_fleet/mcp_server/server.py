@@ -157,6 +157,8 @@ class FleetMcpServer:
         # JSON-RPC 2.0 notifications omit `id` and must never receive a response.
         if not has_id:
             return None
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "initialize":
             return {
                 "jsonrpc": "2.0",
