@@ -23,15 +23,15 @@ export function SettingsView({
   return (
     <section className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <div>
-        <h1 className="text-xl font-semibold text-zinc-50">Settings</h1>
-        <p className="text-sm text-zinc-400">
+        <h1 className="text-xl font-semibold text-slate-900 dark:text-zinc-50">Settings</h1>
+        <p className="text-sm text-slate-600 dark:text-zinc-400">
           Every form below is generated directly from each backend service&apos;s JSON Schema.
         </p>
       </div>
       {status ? (
         <div
           role="status"
-          className="rounded-md border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200"
+          className="rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/50 dark:text-emerald-200"
         >
           {status}
         </div>
@@ -39,7 +39,7 @@ export function SettingsView({
       {error ? (
         <div
           role="alert"
-          className="rounded-md border border-rose-700/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200"
+          className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-700/60 dark:bg-rose-950/50 dark:text-rose-200"
         >
           {error}
         </div>
@@ -59,11 +59,13 @@ export function SettingsView({
                   setError(`Failed to save ${desc.title}: ${String(err)}`);
                 });
             }}
-            className="flex flex-col gap-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5"
+            className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/50"
           >
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">{desc.title}</h2>
-              <p className="text-xs text-zinc-400">{desc.description}</p>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                {desc.title}
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-zinc-400">{desc.description}</p>
             </div>
             <SchemaForm
               schema={desc.config_schema as JsonSchema}
@@ -72,7 +74,7 @@ export function SettingsView({
             />
             <button
               type="submit"
-              className="self-start rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-zinc-200"
+              className="self-start rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
             >
               Save {desc.title}
             </button>

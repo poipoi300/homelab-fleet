@@ -1,10 +1,12 @@
-"""FastAPI app factory mounting every self-describing service, `/api/events`, and SPA assets."""
+"""FastAPI app factory mounting every self-describing service, `/api/enroll`, `/api/events`, and SPA assets."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import inspect
+import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,6 +25,7 @@ from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, Service
+from homelab_fleet.services.profiles import EnrollmentRedeemResult, ProfilesService, RedeemEnrollmentInput
 
 
 class Health(BaseModel):
@@ -47,6 +50,26 @@ class EventMessage(BaseModel):
 
 STREAM_MODELS: tuple[type[BaseModel], ...] = (HelloMessage, StateMessage, EventMessage)
 _SCHEMA_REF = "#/components/schemas/"
+
+
+class _SlidingWindowRateLimiter:
+    """Simple per-key sliding-window rate limiter for unauthenticated token-bootstrap endpoints."""
+
+    def __init__(self, *, max_requests: int = 10, window_s: float = 60.0) -> None:
+        self._max_requests = max_requests
+        self._window_s = window_s
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, key: str, *, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        bucket = self._hits.setdefault(key, deque())
+        cutoff = ts - self._window_s
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= self._max_requests:
+            return False
+        bucket.append(ts)
+        return True
 
 
 def _refs(node: object) -> Iterator[str]:
@@ -270,10 +293,12 @@ def create_app(
     static_dir: Path | None = None,
     allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
     trusted_proxies: Iterable[str] = (),
+    enroll_rate_limit: int = 10,
 ) -> FastAPI:
     """Create the FastAPI application from a registered Runtime."""
     ready = asyncio.Event()
     proxy_set = frozenset(parse_host_name(ip) for ip in trusted_proxies)
+    enroll_limiter = _SlidingWindowRateLimiter(max_requests=enroll_rate_limit, window_s=60.0)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -297,6 +322,45 @@ def create_app(
         if not ready.is_set():
             raise HTTPException(status_code=503, detail="starting")
         return Health(services=len(runtime.services))
+
+    @app.post("/api/enroll", response_model=EnrollmentRedeemResult, operation_id="enroll_node", tags=["profiles"])
+    async def enroll_node(http_request: Request, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:
+        """Token-authenticated bootstrap endpoint for booting nodes redeeming USB enrollment tickets."""
+        peer = http_request.client.host if http_request.client else "unknown"
+        if not enroll_limiter.allow(peer):
+            await runtime.record_audit(
+                actor=f"node:{request.node_id}",
+                channel="enroll",
+                tier="enroll",
+                action="profiles.enroll",
+                summary=f"Rate-limited enrollment attempt from {peer}",
+                outcome="denied:429",
+            )
+            raise ActionError("too many enrollment attempts; retry later", status=429)
+        profiles_service = runtime.services.get("profiles")
+        if not isinstance(profiles_service, ProfilesService):
+            raise ActionError("profiles service unavailable", status=503)
+        try:
+            result = await profiles_service.redeem_enrollment_token(request)
+        except ActionError as error:
+            await runtime.record_audit(
+                actor=f"node:{request.node_id}",
+                channel="enroll",
+                tier="enroll",
+                action="profiles.enroll",
+                summary=f"Enrollment failed for {request.node_id} from {peer}",
+                outcome=f"denied:{error.status}" if error.status == 403 else f"error:{error.status}",
+            )
+            raise
+        await runtime.record_audit(
+            actor=f"node:{request.node_id}",
+            channel="enroll",
+            tier="enroll",
+            action="profiles.enroll",
+            summary=f"Redeemed enrollment token {result.token_id} for {request.node_id}",
+            outcome="ok",
+        )
+        return result
 
     @app.get("/api/services", operation_id="list_services")
     async def list_services(http_request: Request) -> list[ServiceDescriptor]:

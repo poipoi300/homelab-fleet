@@ -42,8 +42,10 @@ export function DashboardView({
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-zinc-50">Services</h1>
-          <p className="text-sm text-zinc-400">
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-zinc-50">
+            Services
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-zinc-400">
             Click any card to open the service directly. Expand the sidebar for rack, canvas, and
             plan tools.
           </p>
@@ -51,7 +53,7 @@ export function DashboardView({
         <label className="relative flex items-center">
           <Search
             aria-hidden
-            className="pointer-events-none absolute left-2.5 h-4 w-4 text-zinc-400"
+            className="pointer-events-none absolute left-2.5 h-4 w-4 text-slate-400 dark:text-zinc-400"
           />
           <input
             type="search"
@@ -59,7 +61,7 @@ export function DashboardView({
             placeholder="Filter services..."
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            className="w-64 rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-3 pl-8 text-sm text-zinc-100 placeholder:text-zinc-500"
+            className="w-64 rounded-md border border-slate-300 bg-white py-1.5 pr-3 pl-8 text-sm text-slate-900 placeholder:text-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
         </label>
       </div>
@@ -76,8 +78,8 @@ export function DashboardView({
               onClick={() => setSelectedCategory(category)}
               className={
                 active
-                  ? "rounded-full border border-zinc-600 bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-50"
-                  : "rounded-full border border-zinc-800 bg-zinc-950 px-3 py-1 text-xs font-medium text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  ? "rounded-full border border-slate-400 bg-slate-900 px-3 py-1 text-xs font-medium text-white dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-50"
+                  : "rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-200"
               }
             >
               {category === "all" ? `All (${cards.length})` : category}
@@ -87,7 +89,7 @@ export function DashboardView({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-zinc-800 p-8 text-center text-sm text-zinc-400">
+        <div className="rounded-lg border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500 dark:border-zinc-800 dark:text-zinc-400">
           No services match the current filter.
         </div>
       ) : (
@@ -95,7 +97,7 @@ export function DashboardView({
           {filtered.map((card) => (
             <article
               key={card.node_id}
-              className="group flex flex-col justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 transition-colors hover:border-zinc-700 hover:bg-zinc-900"
+              className="group flex flex-col justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-900/60 dark:hover:border-zinc-700 dark:hover:bg-zinc-900"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
@@ -103,30 +105,32 @@ export function DashboardView({
                     href={card.launch_url}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 text-base font-medium text-zinc-100 hover:text-sky-300"
+                    className="inline-flex items-center gap-1.5 text-base font-medium text-slate-900 hover:text-sky-600 dark:text-zinc-100 dark:hover:text-sky-300"
                   >
                     <span className="truncate">{card.title}</span>
                     <ExternalLink aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-60" />
                   </a>
-                  <p className="mt-0.5 text-xs text-zinc-400">
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
                     {card.host_label}
                     {card.port ? <span className="figures"> · :{card.port}</span> : null}
                   </p>
                 </div>
                 <div className="flex flex-col items-end gap-1">
                   <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
-                  <span className="text-[10px] text-zinc-500">{card.status_source}</span>
+                  <span className="text-[10px] text-slate-500 dark:text-zinc-500">
+                    {card.status_source}
+                  </span>
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
-                <span className="text-xs text-zinc-400">{card.category}</span>
+              <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-zinc-800/80">
+                <span className="text-xs text-slate-500 dark:text-zinc-400">{card.category}</span>
                 <div className="flex items-center gap-2">
                   {card.controllable ? (
                     <button
                       type="button"
                       onClick={() => onToggle(card.node_id, !card.enabled)}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:border-zinc-500"
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 hover:border-slate-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:border-zinc-500"
                     >
                       <Power aria-hidden className="h-3 w-3" />
                       {card.enabled ? "Stop" : "Start"}
@@ -136,7 +140,7 @@ export function DashboardView({
                     href={card.launch_url}
                     target="_blank"
                     rel="noreferrer"
-                    className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                    className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
                   >
                     Open
                   </a>

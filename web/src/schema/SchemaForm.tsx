@@ -8,6 +8,9 @@ export interface SchemaFormProps {
   omit?: string[];
 }
 
+const INPUT_CLASS =
+  "w-full rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-sm text-slate-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100";
+
 function ArrayFieldControl({
   id,
   field,
@@ -61,7 +64,7 @@ function ArrayFieldControl({
           commit(draft);
         }
       }}
-      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+      className={INPUT_CLASS}
     />
   );
 }
@@ -81,7 +84,7 @@ function renderControl(
         id={id}
         value={String(value ?? field.schema.enum[0] ?? "")}
         onChange={(event) => onChange(event.target.value)}
-        className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+        className={INPUT_CLASS}
       >
         {field.schema.enum.map((option) => {
           const text = String(option);
@@ -102,7 +105,7 @@ function renderControl(
         type="checkbox"
         checked={Boolean(value)}
         onChange={(event) => onChange(event.target.checked)}
-        className="h-4 w-4 accent-emerald-500"
+        className="h-4 w-4 accent-emerald-600 dark:accent-emerald-500"
       />
     );
   }
@@ -124,7 +127,7 @@ function renderControl(
                 : Number(event.target.value),
           )
         }
-        className="figures w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+        className={`figures ${INPUT_CLASS}`}
       />
     );
   }
@@ -140,7 +143,7 @@ function renderControl(
       value={value === null || value === undefined ? "" : String(value)}
       placeholder={field.ui.placeholder}
       onChange={(event) => onChange(event.target.value)}
-      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+      className={INPUT_CLASS}
     />
   );
 }
@@ -164,16 +167,18 @@ function FieldRow({
       data-field={field.name}
       className={
         isBool
-          ? "flex items-center justify-between gap-4 rounded-md border border-zinc-800/80 bg-zinc-900/50 px-3 py-2"
+          ? "flex items-center justify-between gap-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 dark:border-zinc-800/80 dark:bg-zinc-900/50"
           : "flex flex-col gap-1"
       }
     >
       <div className="flex flex-col gap-0.5">
-        <label htmlFor={id} className="text-xs font-medium text-zinc-200">
+        <label htmlFor={id} className="text-xs font-medium text-slate-800 dark:text-zinc-200">
           {label}
-          {field.ui.unit ? <span className="ml-1 text-zinc-400">({field.ui.unit})</span> : null}
+          {field.ui.unit ? (
+            <span className="ml-1 text-slate-500 dark:text-zinc-400">({field.ui.unit})</span>
+          ) : null}
         </label>
-        {help ? <p className="text-xs text-zinc-400">{help}</p> : null}
+        {help ? <p className="text-xs text-slate-500 dark:text-zinc-400">{help}</p> : null}
       </div>
       {renderControl(field, id, value, onChange)}
     </div>
@@ -211,7 +216,7 @@ export function SchemaForm({ schema, value, onChange, omit = [] }: SchemaFormPro
             type="button"
             aria-expanded={showAdvanced}
             onClick={() => setShowAdvanced((open) => !open)}
-            className="self-start text-xs font-medium text-zinc-400 hover:text-zinc-200"
+            className="self-start text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200"
           >
             {showAdvanced ? "Hide advanced" : `Show advanced (${advanced.length})`}
           </button>

@@ -4,6 +4,26 @@
  */
 
 export interface paths {
+    "/api/enroll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enroll Node
+         * @description Token-authenticated bootstrap endpoint for booting nodes redeeming USB enrollment tickets.
+         */
+        post: operations["enroll_node"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/health": {
         parameters: {
             query?: never;
@@ -309,7 +329,7 @@ export interface paths {
         put?: never;
         /**
          * Apply staged draft
-         * @description Validate preflight invariants, verify risk/approval gates, and commit the staged draft.
+         * @description Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft.
          */
         post: operations["planner_apply"];
         delete?: never;
@@ -427,26 +447,6 @@ export interface paths {
          * @description Render a dry-run USB provisioning bundle with a synthetic preview ticket (mints no token).
          */
         post: operations["profiles_preview_usb_bundle"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/services/profiles/actions/redeem-enrollment": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Redeem USB enrollment token
-         * @description Verify and atomically burn a single-use enrollment token during first-boot registration.
-         */
-        post: operations["profiles_redeem_enrollment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -931,7 +931,7 @@ export interface components {
         };
         /**
          * AuditEntry
-         * @description One recorded UI, API, CLI, or MCP invocation.
+         * @description One recorded UI, API, CLI, enroll, or MCP invocation.
          */
         AuditEntry: {
             /** Action */
@@ -1364,6 +1364,11 @@ export interface components {
             resolved: components["schemas"]["ResolvedProfile"];
             /** Token Id */
             token_id: string;
+            /**
+             * Wireguard Public Key Stored
+             * @default false
+             */
+            wireguard_public_key_stored: boolean;
         };
         /** EthernetEdgeData */
         EthernetEdgeData: {
@@ -1717,6 +1722,8 @@ export interface components {
         LinuxHostConfig: {
             /** Arcus Profile */
             arcus_profile?: string | null;
+            /** Host Node Id */
+            host_node_id?: string | null;
             /** Hostname */
             hostname: string;
             /**
@@ -1773,11 +1780,6 @@ export interface components {
         MintApprovalInput: {
             /** Draft Id */
             draft_id: string;
-            /**
-             * Issued By
-             * @default operator
-             */
-            issued_by: string;
         };
         /**
          * NoInput
@@ -1869,11 +1871,8 @@ export interface components {
             driver: string;
             /** Node Id */
             node_id: string;
-            /**
-             * Node Kind
-             * @enum {string}
-             */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment";
+            /** Node Kind */
+            node_kind: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment") | "rack";
             /**
              * Operation
              * @enum {string}
@@ -2581,6 +2580,39 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    enroll_node: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedeemEnrollmentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentRedeemResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     health: {
         parameters: {
             query?: never;
@@ -3336,39 +3368,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProvisioningBundle"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    profiles_redeem_enrollment: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RedeemEnrollmentInput"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EnrollmentRedeemResult"];
                 };
             };
             /** @description Validation Error */

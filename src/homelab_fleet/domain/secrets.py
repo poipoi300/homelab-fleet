@@ -17,23 +17,49 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("op-service-token", re.compile(r"\bop_service_account_[A-Za-z0-9_-]{12,}")),
+    ("bearer-header", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")),
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,])[\"']?(?:[a-z0-9_]*?(?:password|passwd|private_key|api_key|client_secret|"
-            r"jwt_secret|master_key|auth_token|access_token|secret_key))[\"']?\s*[:=]\s*[\"']?([^\s\"',}]+)",
+            r"(?im)(?:^|[\s{,])[\"']?([a-z0-9_-]*?(?:password|passwd|private[_-]?key|api[_-]?key|"
+            r"api[_-]?token|client[_-]?secret|jwt[_-]?secret|master[_-]?key|auth[_-]?token|"
+            r"access[_-]?token|secret[_-]?key|webpassword|credential|bearer))[\"']?\s*[:=]\s*[\"']?([^\s\"',}]+)",
         ),
     ),
 )
 
 _LOCKED_ACCOUNT_LITERALS: frozenset[str] = frozenset({"!", "*", "!!", "[REDACTED]"})
 
-
-_SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:password|passwd|secret|private_key|api_key|access_token|auth_token|client_secret|master_key|jwt_secret)(?:$|_)"
+_SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "privatekey",
+    "apikey",
+    "apitoken",
+    "authtoken",
+    "accesstoken",
+    "credential",
+    "bearer",
 )
 
+_SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid", "onetimetoken", "approvaltokenid"})
+
 _SECRET_REF_PROVIDERS: frozenset[str] = frozenset({"bitwarden", "onepassword", "keyring", "env"})
+
+
+def _normalize_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Return True when a field/dict key name denotes a credential or secret (case/camelCase/hyphen-insensitive)."""
+    norm = _normalize_key(key)
+    if not norm or norm in _SAFE_TOKEN_META_KEYS:
+        return False
+    if norm == "token" or (norm.endswith("token") and not norm.endswith("tokenid")):
+        return True
+    return any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS)
 
 
 def is_secret_ref_dict(value: object) -> bool:
@@ -50,13 +76,16 @@ def find_secret_violation(text: str) -> str | None:
     """Return the first matching secret rule name if `text` looks like raw secret material."""
     for label, pattern in _SECRET_VALUE_PATTERNS:
         for match in pattern.finditer(text):
-            if label == "inline-secret-assignment" and match.group(1) in _LOCKED_ACCOUNT_LITERALS:
-                continue
+            if label == "inline-secret-assignment":
+                key_name = match.group(1)
+                val = match.group(2)
+                if _normalize_key(key_name) in _SAFE_TOKEN_META_KEYS or val in _LOCKED_ACCOUNT_LITERALS:
+                    continue
             return label
     return None
 
 
-def assert_no_inline_secrets(value: Any, path: str = "value") -> None:
+def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: frozenset[str] = frozenset()) -> None:
     """Recursively reject raw secret values and sensitive plaintext keys in structured data."""
     if is_secret_ref_dict(value):
         hit = find_secret_violation(value["ref"])
@@ -72,17 +101,19 @@ def assert_no_inline_secrets(value: Any, path: str = "value") -> None:
         for key, item in value.items():
             key_str = str(key)
             child_path = f"{path}.{key_str}" if path else key_str
-            if _SENSITIVE_KEY_RE.search(key_str) and not is_secret_ref_dict(item):
+            if key_str in allow_keys:
+                continue
+            if is_sensitive_key(key_str) and not is_secret_ref_dict(item):
                 if item is not None:
                     raise ValueError(
                         f"{child_path} cannot store an inline secret; model credentials with SecretRef instead"
                     )
                 continue
-            assert_no_inline_secrets(item, child_path)
+            assert_no_inline_secrets(item, child_path, allow_keys=allow_keys)
         return
     if isinstance(value, list):
         for idx, item in enumerate(value):
-            assert_no_inline_secrets(item, f"{path}[{idx}]")
+            assert_no_inline_secrets(item, f"{path}[{idx}]", allow_keys=allow_keys)
 
 
 def redact_sensitive(value: JsonValue) -> JsonValue:
@@ -95,7 +126,7 @@ def redact_sensitive(value: JsonValue) -> JsonValue:
     if isinstance(value, dict):
         redacted: dict[str, JsonValue] = {}
         for key, item in value.items():
-            if _SENSITIVE_KEY_RE.search(key) and not is_secret_ref_dict(item):
+            if is_sensitive_key(key) and not is_secret_ref_dict(item):
                 redacted[key] = "[REDACTED]" if item is not None else None
             else:
                 redacted[key] = redact_sensitive(item)

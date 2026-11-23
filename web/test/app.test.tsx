@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "@/App";
 import {
   ApiError,
@@ -28,10 +28,12 @@ import { PlanView } from "@/views/PlanView";
 import { SettingsView } from "@/views/SettingsView";
 
 const ORIGINAL_FETCH = globalThis.fetch;
+const ORIGINAL_WS = globalThis.WebSocket;
 
 afterEach(() => {
   cleanup();
   globalThis.fetch = ORIGINAL_FETCH;
+  globalThis.WebSocket = ORIGINAL_WS;
 });
 
 const SAMPLE_SCHEMA: JsonSchema = {
@@ -636,8 +638,14 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       if (url.includes("/actions/upsert-node")) {
         return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
       }
+      if (url.includes("/actions/upsert-edge")) {
+        return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
+      }
       if (url.includes("/actions/simulate")) {
-        return new Response(JSON.stringify({ plan_id: "plan-demo" }), { status: 200 });
+        return new Response(
+          JSON.stringify(SAMPLE_STATES.planner?.state.last_plan ?? { plan_id: "plan-demo" }),
+          { status: 200 },
+        );
       }
       if (url.includes("/actions/mint-approval")) {
         return new Response(
@@ -707,12 +715,16 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       />,
     );
 
-    // Default view is Dashboard cards, sidebar is collapsed, theme toggle works
+    // Default view is Dashboard cards, sidebar is collapsed, theme toggle switches dark <-> light
     expect(screen.getByText("SillyTavern")).toBeTruthy();
     expect(screen.getByText("observed")).toBeTruthy();
     expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+    const initialTheme = document.documentElement.dataset.theme;
+    const toggledTheme = initialTheme === "dark" ? "light" : "dark";
     fireEvent.click(screen.getByLabelText("Toggle color theme"));
-    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.theme).toBe(toggledTheme);
+    fireEvent.click(screen.getByLabelText("Toggle color theme"));
+    expect(document.documentElement.dataset.theme).toBe(initialTheme);
 
     // Category filter & empty search state
     fireEvent.click(screen.getByRole("tab", { name: "Core" }));
@@ -740,7 +752,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.getByRole("list", { name: /Blade chassis/ })).toBeTruthy();
     expect(screen.getByRole("list", { name: "UniFi switch faceplate ports" })).toBeTruthy();
 
-    // Node Canvas: sockets rendered, switch to Draft graph and save node edit
+    // Node Canvas: sockets rendered, switch to Draft graph, save node edit AND add typed edge
     fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
     expect(screen.getByRole("heading", { name: "Node Canvas" })).toBeTruthy();
     expect(screen.getByText(/workloads ●/)).toBeTruthy();
@@ -752,8 +764,34 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Updated brain-1"),
     );
+    fireEvent.change(screen.getByLabelText("New edge ID"), {
+      target: { value: "dep-brain-silly" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge dep-brain-silly"),
+    );
+    // Exercise ethernet + hosts_workload + blank edge validation branches
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
+    fireEvent.change(screen.getByLabelText("Ethernet switch port"), { target: { value: "14" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge eth-extra"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "hosts_workload" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "host-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge host-extra"),
+    );
+    // Submitting with blank edge ID surfaces validation alert
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("Edge ID and two distinct nodes"),
+    );
 
-    // Plan & Apply: create draft, simulate, mint human approval token, then apply!
+    // Plan & Apply: create draft, simulate, mint human approval token, then apply (showing execution_mode)!
     fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
     fireEvent.change(screen.getByPlaceholderText("add-caddy-route"), {
       target: { value: "new-draft" },
@@ -769,7 +807,11 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
     await waitFor(() => expect(applyBtn.disabled).toBe(false));
     fireEvent.click(applyBtn);
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("revision 2"));
+    await waitFor(() => {
+      const statusText = screen.getByRole("status").textContent ?? "";
+      expect(statusText).toContain("revision 2");
+      expect(statusText).toContain("desired_state_commit_only");
+    });
 
     // Profiles & USB: inspect provenance and preview USB bundle
     fireEvent.click(screen.getByRole("button", { name: "Profiles & USB" }));
@@ -795,7 +837,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     render(
       <div>
         <NodeCanvasView nodes={[]} edges={[]} drafts={[]} drivers={[]} />
-        <PlanView drafts={[]} lastPlan={null} onSimulate={() => {}} />
+        <PlanView drafts={[]} lastPlan={null} onSimulate={async () => null} />
         <SettingsView
           descriptors={SAMPLE_DESCRIPTORS}
           configs={{ dashboard: { show_planned_cards: true } }}
@@ -809,5 +851,106 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.getByText(/No staged drafts yet/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Save Dashboard" }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("403 forbidden"));
+  });
+
+  test("handles live WebSocket hello, sequential patch, rev-gap resync, reconnect badge, and PlanView errors", async () => {
+    const sentFrames: string[] = [];
+    let latestSocket: FakeWebSocket | null = null;
+    class FakeWebSocket {
+      static readonly OPEN = 1;
+      readyState = FakeWebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        latestSocket = this;
+      }
+      send(data: string) {
+        sentFrames.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      return new Response(JSON.stringify({ show_planned_cards: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<App />);
+    await waitFor(() => expect(latestSocket).not.toBeNull());
+    const ws = latestSocket as unknown as FakeWebSocket;
+    act(() => {
+      ws.onopen?.();
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            {
+              service: "dashboard",
+              rev: 1,
+              state: SAMPLE_STATES.dashboard?.state ?? {},
+            },
+          ],
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText("SillyTavern")).toBeTruthy());
+
+    // Sequential patch (rev 2) applies cleanly without resync
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "dashboard",
+            rev: 2,
+            ops: [{ op: "replace", path: "/cards/0/title", value: "SillyTavern Live" }],
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText("SillyTavern Live")).toBeTruthy());
+    expect(sentFrames).toEqual([]);
+
+    // Revision gap (rev 9) IMMEDIATELY sends {"kind":"resync"} synchronously
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: { service: "dashboard", rev: 9, ops: [] },
+        }),
+      });
+    });
+    expect(sentFrames).toEqual([JSON.stringify({ kind: "resync" })]);
+
+    // Disconnect displays reconnecting badge
+    act(() => {
+      ws.onclose?.();
+    });
+    await waitFor(() => expect(screen.getByText("reconnecting")).toBeTruthy());
+    unmount();
+
+    // PlanView surfaces rejected mint/apply promises via inline role="alert" (no unhandled rejection)
+    const demoPlan = SAMPLE_STATES.planner?.state.last_plan;
+    const demoDrafts = SAMPLE_STATES.topology?.state.drafts;
+    render(
+      <PlanView
+        drafts={demoDrafts as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => null}
+        onMintApproval={async () => {
+          throw new Error("403 approval denied");
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("403 approval denied"),
+    );
   });
 });

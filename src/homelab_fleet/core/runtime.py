@@ -268,7 +268,7 @@ class Runtime:
                     tier=tier,
                     action=f"{service_id}.{action_id}",
                     summary=bound.meta.title,
-                    outcome=f"error:{error.status}",
+                    outcome=f"denied:{error.status}" if error.status == 403 else f"error:{error.status}",
                 )
             raise
         finally:

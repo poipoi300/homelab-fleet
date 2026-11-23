@@ -1,4 +1,4 @@
-"""Integration tests for Runtime, services, FastAPI HTTP/WS, access guards, MCP tiers, and CLI."""
+"""Integration tests for Runtime, services, atomic DB commits, FastAPI HTTP/WS, /api/enroll, MCP tiers, and CLI."""
 
 from __future__ import annotations
 
@@ -11,8 +11,15 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
 
-from homelab_fleet.api.access import origin_host, parse_host_name, resolve_actor, resolve_http_identity
+from homelab_fleet.api.access import (
+    is_loopback_peer,
+    origin_host,
+    parse_host_name,
+    resolve_actor,
+    resolve_http_identity,
+)
 from homelab_fleet.cli import main as cli_main
+from homelab_fleet.core.db import ApprovalConsumedError, EnrollmentError, TopologyConflictError
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import ActionError, NoInput
 from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile
@@ -30,7 +37,7 @@ from homelab_fleet.services.audit import AuditService, ListAuditInput
 from homelab_fleet.services.dashboard import DashboardService, ToggleServiceInput
 from homelab_fleet.services.drivers import DriversService
 from homelab_fleet.services.inventory import ImportDiscoveredInput, InventoryConfig, InventoryService
-from homelab_fleet.services.planner import MintApprovalInput, PlannerService
+from homelab_fleet.services.planner import PlannerService
 from homelab_fleet.services.profiles import (
     BuildUsbBundleInput,
     ProfilesService,
@@ -53,51 +60,72 @@ from homelab_fleet.services.topology import (
 
 DUMMY_SHA = "b" * 64
 DUMMY_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForIntegrationTests operator@test"
+DUMMY_WG_PUBKEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 
-def test_access_helpers_enforce_trusted_proxies_tiers_and_origins() -> None:
+def test_access_helpers_enforce_fail_closed_trusted_proxies_and_no_testclient_bypass() -> None:
     assert parse_host_name("[::1]") == "::1"
     assert parse_host_name("Fleet.Home.Arpa") == "fleet.home.arpa"
     with pytest.raises(ValueError):
         parse_host_name("*.home.arpa")
     assert origin_host("http://127.0.0.1:5180") == "127.0.0.1"
     assert origin_host("null") is None
+    assert is_loopback_peer("127.0.0.1") is True
+    assert is_loopback_peer("testclient") is False
 
     headers = Headers({"remote-user": "operator"})
     assert resolve_actor(headers, "192.168.2.2", frozenset({"192.168.2.2"})) == "operator"
     assert resolve_actor(headers, "192.168.2.99", frozenset({"192.168.2.2"})) == "local"
 
-    # Strict HTTP identity & tier resolution
+    # Fail-closed Remote-Groups mapping: missing or unknown group -> read_only!
     assert resolve_http_identity(Headers({}), "127.0.0.1", frozenset()) == ("local", "full_operator")
     assert resolve_http_identity(
         Headers({"remote-user": "operator", "remote-groups": "admins"}), "192.168.2.2", frozenset({"192.168.2.2"})
     ) == ("operator", "full_operator")
     assert resolve_http_identity(
-        Headers({"remote-user": "viewer", "remote-groups": "fleet-readonly"}),
+        Headers({"remote-user": "ops", "remote-groups": "fleet-operator"}), "192.168.2.2", frozenset({"192.168.2.2"})
+    ) == ("ops", "full_operator")
+    assert resolve_http_identity(
+        Headers({"remote-user": "toggler", "remote-groups": "fleet-apply-safe"}),
         "192.168.2.2",
         frozenset({"192.168.2.2"}),
-    ) == ("viewer", "read_only")
+    ) == ("toggler", "apply_safe")
     assert resolve_http_identity(
         Headers({"remote-user": "planner", "remote-groups": "fleet-planner"}),
         "192.168.2.2",
         frozenset({"192.168.2.2"}),
     ) == ("planner", "plan_only")
-    with pytest.raises(ActionError) as missing_user:
-        resolve_http_identity(Headers({}), "192.168.2.2", frozenset({"192.168.2.2"}))
-    assert missing_user.value.status == 401
+    assert resolve_http_identity(
+        Headers({"remote-user": "family", "remote-groups": "users"}),
+        "192.168.2.2",
+        frozenset({"192.168.2.2"}),
+    ) == ("family", "read_only")
+    assert resolve_http_identity(
+        Headers({"remote-user": "nogroups"}),
+        "192.168.2.2",
+        frozenset({"192.168.2.2"}),
+    ) == ("nogroups", "read_only")
+    # Same-host proxy on 127.0.0.1 requires Remote-User when 127.0.0.1 is in trusted_proxies
+    with pytest.raises(ActionError) as same_host_no_user:
+        resolve_http_identity(Headers({}), "127.0.0.1", frozenset({"127.0.0.1"}))
+    assert same_host_no_user.value.status == 401
     with pytest.raises(ActionError) as untrusted_peer:
         resolve_http_identity(Headers({"remote-user": "spoof"}), "192.168.2.99", frozenset({"192.168.2.2"}))
     assert untrusted_peer.value.status == 403
 
 
-def test_fastapi_http_websocket_spa_audit_and_origin_guard(tmp_path: Path) -> None:
+def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> None:
     static_dir = tmp_path / "dist"
     (static_dir / "assets").mkdir(parents=True)
     (static_dir / "index.html").write_text("<!doctype html><html><body>fleet</body></html>", encoding="utf-8")
     (static_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
 
-    app = build_app(paths=DataPaths(tmp_path / "data"), static_dir=static_dir)
-    with TestClient(app, base_url="http://127.0.0.1:8780") as client:
+    app = build_app(
+        paths=DataPaths(tmp_path / "data"),
+        static_dir=static_dir,
+        allowed_hosts=("127.0.0.1", "localhost", "192.168.2.2"),
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
         assert client.get("/api/health").json() == {"status": "ok", "services": 8}
 
         assert "fleet" in client.get("/").text
@@ -111,7 +139,7 @@ def test_fastapi_http_websocket_spa_audit_and_origin_guard(tmp_path: Path) -> No
         service_ids = {desc["id"] for desc in descriptors}
         assert {"dashboard", "topology", "rack", "profiles", "planner", "inventory", "drivers", "audit"} == service_ids
 
-        # Config GET/PUT round-trip + audit trail recorded automatically
+        # Config GET/PUT round-trip + audit trail
         cfg = client.get("/api/services/dashboard/config").json()
         assert cfg["show_planned_cards"] is True
         updated_cfg = client.put("/api/services/dashboard/config", json={**cfg, "show_planned_cards": False})
@@ -119,7 +147,7 @@ def test_fastapi_http_websocket_spa_audit_and_origin_guard(tmp_path: Path) -> No
         audit_state = client.get("/api/services/audit/state").json()["state"]
         assert any(entry["action"] == "dashboard.update-config" for entry in audit_state["recent"])
 
-        # Dashboard cards seeded & controllable service toggles via API
+        # Dashboard cards & controllable toggle
         dash_state = client.get("/api/services/dashboard/state").json()["state"]
         assert dash_state["total_count"] >= 5
         toggled = client.post(
@@ -130,12 +158,36 @@ def test_fastapi_http_websocket_spa_audit_and_origin_guard(tmp_path: Path) -> No
         assert toggled.json()["enabled"] is False
         assert toggled.json()["status"] == "stopped"
 
-        # Non-controllable service rejected with 403
         denied = client.post(
             "/api/services/dashboard/actions/toggle-service",
             json={"node_id": "bitwarden-app", "enabled": False},
         )
         assert denied.status_code == 403
+
+        # Deleting a referenced host returns HTTP 422 + audit row (never HTTP 500!)
+        assert (
+            client.post(
+                "/api/services/topology/actions/create-draft",
+                json={"draft_id": "del-ref", "title": "Delete referenced host", "source": "ui"},
+            ).status_code
+            == 200
+        )
+        del_host = client.post(
+            "/api/services/topology/actions/delete-node",
+            json={"draft_id": "del-ref", "node_id": "brain-1"},
+        )
+        assert del_host.status_code == 422
+
+        # Mint a real USB bundle, then redeem it from a non-loopback booting node via POST /api/enroll!
+        bundle_resp = client.post(
+            "/api/services/profiles/actions/build-usb-bundle",
+            json={
+                "node_id": "truenas-r1-c2",
+                "bundle": {"ssh_authorized_keys": [DUMMY_PUBKEY], "arcus_sha256": DUMMY_SHA},
+            },
+        )
+        assert bundle_resp.status_code == 200
+        ticket_data = json.loads(bundle_resp.json()["files"]["enrollment.json"])
 
         with client.websocket_connect("/api/events", headers={"host": "127.0.0.1:8780"}) as ws:
             hello = ws.receive_json()
@@ -153,6 +205,157 @@ def test_fastapi_http_websocket_spa_audit_and_origin_guard(tmp_path: Path) -> No
                 if "hello" in seen_kinds and ("state" in seen_kinds or "event" in seen_kinds):
                     break
             assert "hello" in seen_kinds
+
+    # Non-loopback booting node (192.168.2.6) cannot read /api/services (403) but CAN enroll via POST /api/enroll!
+    with TestClient(app, base_url="http://192.168.2.2:8780", client=("192.168.2.6", 55000)) as boot_client:
+        assert boot_client.get("/api/services").status_code == 403
+        enroll_ok = boot_client.post(
+            "/api/enroll",
+            json={
+                "node_id": "truenas-r1-c2",
+                "one_time_token": ticket_data["one_time_token"],
+                "wireguard_public_key": DUMMY_WG_PUBKEY,
+            },
+        )
+        assert enroll_ok.status_code == 200
+        body = enroll_ok.json()
+        assert body["token_id"] == ticket_data["token_id"]
+        assert body["wireguard_public_key_stored"] is True
+        # Replay is immediately blocked (403)
+        replay = boot_client.post(
+            "/api/enroll",
+            json={
+                "node_id": "truenas-r1-c2",
+                "one_time_token": ticket_data["one_time_token"],
+            },
+        )
+        assert replay.status_code == 403
+        # Rate limiter triggers HTTP 429 on excessive probes
+        statuses = [
+            boot_client.post(
+                "/api/enroll",
+                json={"node_id": "truenas-r1-c2", "one_time_token": "x" * 24},
+            ).status_code
+            for _ in range(12)
+        ]
+        assert 429 in statuses
+
+
+async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> None:
+    """Two independent Runtime instances sharing one SQLite DB must never lose updates or double-spend approvals."""
+    paths = DataPaths(tmp_path / "shared-data")
+    rt_server = build_runtime(paths)
+    rt_cli = build_runtime(paths)
+    await rt_server.start()
+    await rt_cli.start()
+    try:
+        topo_server = rt_server.services["topology"]
+        topo_cli = rt_cli.services["topology"]
+        planner_server = rt_server.services["planner"]
+        planner_cli = rt_cli.services["planner"]
+        assert isinstance(topo_server, TopologyService)
+        assert isinstance(topo_cli, TopologyService)
+        assert isinstance(planner_server, PlannerService)
+        assert isinstance(planner_cli, PlannerService)
+
+        # Both processes stage drafts against revision 1
+        await topo_server.create_draft(CreateDraftInput(draft_id="server-draft", title="Server change"))
+        await topo_cli.create_draft(CreateDraftInput(draft_id="cli-draft", title="CLI change"))
+
+        # CLI commits revision 1 -> 2 first
+        await topo_cli.commit_draft("cli-draft")
+        assert topo_cli.committed.revision == 2
+
+        # Server tries to commit stale base_revision=1 draft -> MUST fail with 409 (never overwrite CLI!)
+        with pytest.raises(ActionError) as conflict:
+            await topo_server.commit_draft("server-draft")
+        assert conflict.value.status == 409
+        assert topo_server.committed.revision == 2
+
+        # Atomic approval token burn: critical draft mints token, applies once, token consumed in same transaction
+        await topo_server.create_draft(CreateDraftInput(draft_id="crit-draft", title="Critical edit"))
+        brain = topo_server.committed.node_map()["brain-1"]
+        assert isinstance(brain.config, LinuxHostConfig)
+        await topo_server.upsert_node(
+            UpsertNodeInput(
+                draft_id="crit-draft",
+                node=brain.model_copy(update={"config": brain.config.model_copy(update={"ssh_port": 2222})}),
+            )
+        )
+        receipt = await rt_server.invoke(
+            "planner", "mint-approval", {"draft_id": "crit-draft"}, actor="operator", channel="cli", tier="full_operator"
+        )
+        applied = await rt_cli.invoke(
+            "planner",
+            "apply",
+            {"draft_id": "crit-draft", "approval_token": receipt.model_dump()["approval_token"]},
+            actor="cli-user",
+            channel="cli",
+            tier="full_operator",
+        )
+        assert applied.model_dump()["new_revision"] == 3
+        row = await rt_cli.db.fetch_one("SELECT token_hash, consumed_at FROM approval_tokens")
+        assert row is not None and row["consumed_at"] is not None
+
+        # Direct atomic DB conflict & double-burn guards + execute_many + cross-process profile reload
+        with pytest.raises(TopologyConflictError):
+            await rt_cli.db.commit_topology_atomic(
+                expected_revision=1,
+                next_graph_json="{}",
+                draft_id=None,
+                approval_token_hash=None,
+                now=1.0,
+            )
+        with pytest.raises(ApprovalConsumedError):
+            await rt_cli.db.commit_topology_atomic(
+                expected_revision=3,
+                next_graph_json="{}",
+                draft_id=None,
+                approval_token_hash=str(row["token_hash"]),
+                now=1.0,
+            )
+        await rt_cli.db.execute_many(
+            "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)",
+            [("test_ns", "k1", '"v1"', 1.0), ("test_ns", "k2", '"v2"', 1.0)],
+        )
+        assert await rt_cli.db.kv_get("test_ns", "k1") == "v1"
+
+        # Cross-process profile reload
+        prof_server = rt_server.services["profiles"]
+        prof_cli = rt_cli.services["profiles"]
+        assert isinstance(prof_server, ProfilesService)
+        assert isinstance(prof_cli, ProfilesService)
+        await prof_cli.upsert_profile(
+            UpsertProfileInput(
+                profile=NodeProfile(
+                    id="cli-shared-prof", title="Shared Profile", node_kind="linux_host", values={"ssh_port": 2200}
+                )
+            )
+        )
+        reloaded_res = await prof_server.resolve(ResolveProfileInput(profile_id="cli-shared-prof"))
+        assert reloaded_res.values["ssh_port"] == 2200
+
+        # Direct enrollment atomic error paths (unknown token, wrong node, expired token)
+        with pytest.raises(EnrollmentError):
+            await rt_cli.db.consume_enrollment_atomic(
+                token_hash="0" * 64, node_id="truenas-r1-c2", now=10.0, wireguard_public_key=None
+            )
+        await rt_cli.db.execute(
+            "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
+            "VALUES ('enr-expired1', 'truenas-r1-c2', ?, 1.0, 2.0)",
+            ("1" * 64,),
+        )
+        with pytest.raises(EnrollmentError, match="different node"):
+            await rt_cli.db.consume_enrollment_atomic(
+                token_hash="1" * 64, node_id="other-node", now=1.5, wireguard_public_key=None
+            )
+        with pytest.raises(EnrollmentError, match="expired"):
+            await rt_cli.db.consume_enrollment_atomic(
+                token_hash="1" * 64, node_id="truenas-r1-c2", now=10.0, wireguard_public_key=None
+            )
+    finally:
+        await rt_cli.stop()
+        await rt_server.stop()
 
 
 async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(tmp_path: Path) -> None:
@@ -174,6 +377,7 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         assert isinstance(audit, AuditService)
 
         assert len((await rack.refresh(NoInput())).racks) == 1
+        assert (await dashboard.refresh(NoInput())).total_count >= 5
         assert any(item.node_kind == "truenas_blade" for item in (await drivers.catalog(NoInput())).drivers)
 
         # Dashboard toggle_service runs build_plan and blocks HOST_PORT_CONFLICT (409)
@@ -196,7 +400,7 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         assert conflict_toggle.value.status == 409
         assert "HOST_PORT_CONFLICT" in conflict_toggle.value.message
 
-        # Topology draft CRUD + monotonic reset_seed (revision MUST increase, never go backwards!)
+        # Topology draft CRUD + monotonic reset_seed
         with pytest.raises(ActionError) as bad_slug:
             await topology.create_draft(CreateDraftInput(draft_id="BAD SLUG", title="Invalid"))
         assert bad_slug.value.status == 422
@@ -221,14 +425,6 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         await topology.delete_edge(DeleteEdgeInput(draft_id="crud-draft", edge_id=dep_edge.id))
         await topology.delete_node(DeleteNodeInput(draft_id="crud-draft", node_id="sillytavern-app"))
         await topology.delete_draft(DraftRef(draft_id="crud-draft"))
-
-        # Stale draft commit rejection
-        await topology.create_draft(CreateDraftInput(draft_id="draft-a", title="A"))
-        await topology.create_draft(CreateDraftInput(draft_id="draft-b", title="B"))
-        await topology.commit_draft("draft-a")
-        with pytest.raises(ActionError) as stale:
-            await topology.commit_draft("draft-b")
-        assert stale.value.status == 409
 
         rev_before_reset = topology.committed.revision
         reset_graph = await topology.reset_seed(NoInput())
@@ -270,19 +466,27 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         )
         await profiles.upsert_mixin(UpsertMixinInput(mixin=custom_mixin))
 
-        # USB bundle minting -> redeem burns atomically -> replay blocked; revoke blocks redemption
+        # Enrollment token redeem stores wireguard_public_key and burns atomically; revoke blocks redemption
         bundle_req = BuildUsbBundleInput(
             node_id="truenas-r1-c2",
             bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
         )
         built = await profiles.build_usb_bundle(bundle_req)
         ticket_data = json.loads(built.files["enrollment.json"])
-        redeemed = await profiles.redeem_enrollment(
-            RedeemEnrollmentInput(node_id="truenas-r1-c2", one_time_token=ticket_data["one_time_token"])
+        redeemed = await profiles.redeem_enrollment_token(
+            RedeemEnrollmentInput(
+                node_id="truenas-r1-c2",
+                one_time_token=ticket_data["one_time_token"],
+                wireguard_public_key=DUMMY_WG_PUBKEY,
+            )
         )
         assert redeemed.token_id == built.enrollment_token_id
+        assert redeemed.wireguard_public_key_stored is True
+        stored_enrolled = await runtime.db.kv_get("enrolled_nodes", "truenas-r1-c2")
+        assert isinstance(stored_enrolled, dict) and stored_enrolled["wireguard_public_key"] == DUMMY_WG_PUBKEY
+
         with pytest.raises(ActionError) as replay_enr:
-            await profiles.redeem_enrollment(
+            await profiles.redeem_enrollment_token(
                 RedeemEnrollmentInput(node_id="truenas-r1-c2", one_time_token=ticket_data["one_time_token"])
             )
         assert replay_enr.value.status == 403
@@ -291,11 +495,18 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         ticket2 = json.loads(built2.files["enrollment.json"])
         await profiles.revoke_enrollment(RevokeEnrollmentInput(token_id=built2.enrollment_token_id))
         with pytest.raises(ActionError) as revoked_enr:
-            await profiles.redeem_enrollment(
+            await profiles.redeem_enrollment_token(
                 RedeemEnrollmentInput(node_id="truenas-r1-c2", one_time_token=ticket2["one_time_token"])
             )
         assert revoked_enr.value.status == 403
 
+        # Invalid WireGuard public key rejected with 422
+        with pytest.raises(ValueError, match="44-character"):
+            RedeemEnrollmentInput(
+                node_id="truenas-r1-c2",
+                one_time_token="x" * 24,
+                wireguard_public_key="bad-key",
+            )
         assert isinstance((await audit.list_recent(ListAuditInput(limit=20))).recent, list)
     finally:
         await runtime.stop()
@@ -331,7 +542,31 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         assert len(scanned.discovered_services) == 1
         await inventory.import_to_draft(ImportDiscoveredInput(draft_id="import-sample"))
 
-        # 1. Even `full_operator` MCP CANNOT list or call interactive-only actions (self-approval blocked!)
+        # 1. `plan_only` MCP CANNOT mutate shared profiles or mixins (requires full_operator)
+        mcp_plan = FleetMcpServer(runtime, tier="plan_only", actor="reader-agent")
+        plan_tools = {tool.name for tool in mcp_plan.list_tools()}
+        assert "profiles__upsert_profile" not in plan_tools
+        assert "profiles__upsert_mixin" not in plan_tools
+        with pytest.raises(ActionError) as denied_profile:
+            await mcp_plan.call_tool(
+                "profiles__upsert_profile",
+                {
+                    "profile": {
+                        "id": "rogue-prof",
+                        "title": "Rogue",
+                        "node_kind": "linux_host",
+                        "values": {},
+                    }
+                },
+            )
+        assert denied_profile.value.status == 403
+
+        # 2. Unknown `svc__action` MCP tool writes an error:404 audit row
+        with pytest.raises(ActionError) as unknown_action:
+            await mcp_plan.call_tool("planner__nonexistent_action", {})
+        assert unknown_action.value.status == 404
+
+        # 3. Even `full_operator` MCP CANNOT list or call interactive-only actions
         mcp_full = FleetMcpServer(runtime, tier="full_operator", actor="ops-agent")
         full_tools = {tool.name for tool in mcp_full.list_tools()}
         assert "planner__mint_approval" not in full_tools
@@ -339,7 +574,7 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         assert "profiles__revoke_enrollment" not in full_tools
 
         for forbidden_tool, args in (
-            ("planner__mint_approval", {"draft_id": "import-sample", "issued_by": "ops-agent"}),
+            ("planner__mint_approval", {"draft_id": "import-sample"}),
             ("topology__reset_seed", {}),
             ("profiles__revoke_enrollment", {"token_id": "enr-12345678"}),
         ):
@@ -347,7 +582,10 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
                 await mcp_full.call_tool(forbidden_tool, args)
             assert denied_interactive.value.status == 403
 
-        # 2. `apply_safe` MCP CANNOT stop non-controllable `bitwarden-app` via draft + planner__apply
+        # 4. `apply_safe` enforces exact positive predicate across BOTH MCP and direct API/Runtime:
+        #    - non-controllable bitwarden stop -> 403
+        #    - empty/no-op draft -> 403
+        #    - deleting manages_bmc edge -> 403
         mcp_safe = FleetMcpServer(runtime, tier="apply_safe", actor="safe-agent")
         await topology.create_draft(CreateDraftInput(draft_id="stop-bw", title="Stop BW"))
         bw = topology.committed.node_map()["bitwarden-app"]
@@ -362,7 +600,20 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
             await mcp_safe.call_tool("planner__apply", {"draft_id": "stop-bw"})
         assert denied_bw.value.status == 403
 
-        # 3. Critical draft: human mints approval via CLI/UI -> MCP full_operator can apply once, replay fails
+        await topology.create_draft(CreateDraftInput(draft_id="drop-bmc", title="Drop BMC edge"))
+        await topology.delete_edge(DeleteEdgeInput(draft_id="drop-bmc", edge_id="bmc-r1c1"))
+        with pytest.raises(ActionError) as denied_bmc:
+            await runtime.invoke(
+                "planner", "apply", {"draft_id": "drop-bmc"}, actor="safe-http", channel="api", tier="apply_safe"
+            )
+        assert denied_bmc.value.status == 403
+
+        await topology.create_draft(CreateDraftInput(draft_id="noop-empty", title="Empty draft"))
+        with pytest.raises(ActionError) as denied_empty:
+            await mcp_safe.call_tool("planner__apply", {"draft_id": "noop-empty"})
+        assert denied_empty.value.status == 403
+
+        # 5. Critical draft: human mints approval via CLI -> MCP full_operator applies once; same-actor blocked
         await topology.create_draft(CreateDraftInput(draft_id="edit-brain", title="Edit Brain"))
         brain = topology.committed.node_map()["brain-1"]
         assert isinstance(brain.config, LinuxHostConfig)
@@ -372,24 +623,31 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
                 node=brain.model_copy(update={"config": brain.config.model_copy(update={"ssh_port": 2222})}),
             )
         )
-        # Same-actor separation of duties: token issued by "ops-agent" cannot be spent by MCP "ops-agent"
-        same_actor_receipt = await planner.mint_approval(
-            MintApprovalInput(draft_id="edit-brain", issued_by="ops-agent")
+        same_actor_receipt = await runtime.invoke(
+            "planner",
+            "mint-approval",
+            {"draft_id": "edit-brain"},
+            actor="ops-agent",
+            channel="cli",
+            tier="full_operator",
         )
         with pytest.raises(ActionError) as same_actor_err:
             await mcp_full.call_tool(
-                "planner__apply", {"draft_id": "edit-brain", "approval_token": same_actor_receipt.approval_token}
+                "planner__apply",
+                {"draft_id": "edit-brain", "approval_token": same_actor_receipt.model_dump()["approval_token"]},
             )
         assert same_actor_err.value.status == 403
 
-        human_receipt = await planner.mint_approval(MintApprovalInput(draft_id="edit-brain", issued_by="operator"))
+        human_receipt = await runtime.invoke(
+            "planner", "mint-approval", {"draft_id": "edit-brain"}, actor="operator", channel="cli", tier="full_operator"
+        )
         applied = await mcp_full.call_tool(
-            "planner__apply", {"draft_id": "edit-brain", "approval_token": human_receipt.approval_token}
+            "planner__apply",
+            {"draft_id": "edit-brain", "approval_token": human_receipt.model_dump()["approval_token"]},
         )
         assert applied["new_revision"] == 2
 
-        # 4. MCP stdio handles malformed JSON (-32700), id-less notifications (silent), and keeps serving!
-        mcp_plan = FleetMcpServer(runtime, tier="plan_only", actor="reader-agent")
+        # 6. MCP stdio handles malformed JSON (-32700), id-less notifications (silent), and keeps serving
         rpc_lines = [
             "{not valid json",
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -422,12 +680,12 @@ async def test_mcp_security_boundaries_resilience_and_full_approval_workflow(tmp
         assert responses[3]["id"] == 3 and responses[3]["result"]["isError"] is False
         assert responses[4]["id"] == 4 and responses[4]["error"]["code"] == -32601
 
-        # Audit log recorded BOTH read/query MCP calls AND denied interactive attempts
-        audit_rows = await runtime.db.list_audit(50)
+        audit_rows = await runtime.db.list_audit(80)
         actions = {(row.channel, row.action, row.outcome) for row in audit_rows}
         assert ("mcp", "fleet.state", "ok") in actions
         assert ("mcp", "planner.simulate", "ok") in actions
         assert ("mcp", "planner.mint-approval", "denied:403") in actions
+        assert ("mcp", "planner.nonexistent-action", "error:404") in actions
     finally:
         await runtime.stop()
 
@@ -468,12 +726,12 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
     assert "Plan: plan-cli-brain" in plan_text
     assert "control_plane_critical" in plan_text
 
-    # Applying critical draft without token fails (exit 1); approving then applying succeeds (exit 0)
     assert cli_main(["--data-dir", str(cli_data), "apply", "--draft-id", "cli-brain"]) == 1
     capsys.readouterr()
 
     assert cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain", "--issued-by", "operator"]) == 0
     receipt = json.loads(capsys.readouterr().out)
+    assert receipt["issued_by"] == "operator"
     assert (
         cli_main(
             [

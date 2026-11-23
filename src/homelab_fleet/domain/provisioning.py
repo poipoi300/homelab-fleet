@@ -12,7 +12,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homelab_fleet.domain.profiles import ResolvedProfile
-from homelab_fleet.domain.secrets import find_secret_violation
+from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation
 from homelab_fleet.domain.topology import (
     FleetNode,
     LinuxHostConfig,
@@ -29,7 +29,9 @@ _SSH_PUBKEY_RE = re.compile(
     r"[A-Za-z0-9+/=]{16,}(?: [^\r\n\x00-\x1f\x7f]+)?$"
 )
 _SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$")
-_URL_SAFE_RE = re.compile(r"^https://[^\s\x00-\x1f\x7f]+$")
+# Strict RFC 3986 allowlist with zero shell metacharacters ($, `, ;, |, &, quotes, spaces).
+_HTTPS_REPO_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/[A-Za-z0-9._/@~+-]+$")
+_HUB_URL_RE = re.compile(r"^(https?)://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(?:/[A-Za-z0-9._/-]*)?$")
 
 
 class BundleSecurityError(ValueError):
@@ -52,9 +54,14 @@ class EnrollmentTicket(BaseModel):
     @classmethod
     def _check_hub_url(cls, value: str) -> str:
         validate_no_control_chars(value, "hub_url")
-        if not value.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        trimmed = value.rstrip("/")
+        match = _HUB_URL_RE.fullmatch(trimmed)
+        if not match:
+            raise ValueError(f"invalid hub_url {value!r}")
+        scheme, host = match.group(1), match.group(2)
+        if scheme == "http" and host not in {"127.0.0.1", "localhost"}:
             raise ValueError("hub_url must use https:// (or loopback http:// for local testing)")
-        return value.rstrip("/")
+        return trimmed
 
 
 class ProvisioningBundle(BaseModel):
@@ -102,8 +109,8 @@ class BundleRequest(BaseModel):
     @field_validator("dotfiles_repo_url")
     @classmethod
     def _check_repo_url(cls, value: str) -> str:
-        if not _URL_SAFE_RE.fullmatch(value):
-            raise ValueError("dotfiles_repo_url must be a single-line https:// URL")
+        if not _HTTPS_REPO_URL_RE.fullmatch(value):
+            raise ValueError("dotfiles_repo_url must be an RFC 3986 https:// repository URL without shell characters")
         return value
 
     @field_validator("ssh_authorized_keys")
@@ -123,11 +130,21 @@ class BundleRequest(BaseModel):
 
 
 def scan_bundle_for_secrets(files: dict[str, str]) -> None:
-    """Abort if any generated file contains a private key or long-lived secret pattern."""
+    """Abort if any generated file contains private keys, passwords, or long-lived secret material."""
     for path, content in sorted(files.items()):
         hit = find_secret_violation(content)
         if hit is not None:
             raise BundleSecurityError(f"refusing to emit USB bundle: {path!r} matched secret rule {hit!r}")
+        if path.endswith(".json"):
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                continue
+            allowed = frozenset({"one_time_token"}) if path == "enrollment.json" else frozenset()
+            try:
+                assert_no_inline_secrets(parsed, path, allow_keys=allowed)
+            except ValueError as error:
+                raise BundleSecurityError(f"refusing to emit USB bundle: {error}") from error
 
 
 def _sha256_manifest(files: dict[str, str]) -> dict[str, str]:
@@ -150,6 +167,32 @@ def _dump_yaml(document: object) -> str:
     return yaml.safe_dump(document, sort_keys=True, default_flow_style=False, allow_unicode=False)
 
 
+def _parse_tls_target(hub_url: str) -> tuple[bool, str, str]:
+    match = _HUB_URL_RE.fullmatch(hub_url)
+    assert match is not None
+    is_https = match.group(1) == "https"
+    host = match.group(2)
+    port = match.group(3) or ("443" if is_https else "80")
+    return is_https, host, f"{host}:{port}"
+
+
+def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
+    is_https, host, connect_target = _parse_tls_target(hub_url)
+    if not is_https:
+        return "# Loopback HTTP test hub URL; TLS certificate pinning skipped.\n"
+    return (
+        f"HUB_TLS_HOST={shlex.quote(host)}\n"
+        f"HUB_TLS_CONNECT={shlex.quote(connect_target)}\n"
+        f"HUB_CERT_SHA256={shlex.quote(cert_sha256)}\n"
+        'PEER_CERT_SHA=$(openssl s_client -connect "$HUB_TLS_CONNECT" -servername "$HUB_TLS_HOST" '
+        "</dev/null 2>/dev/null | openssl x509 -outform DER | sha256sum | awk '{print $1}')\n"
+        'if [[ "$PEER_CERT_SHA" != "$HUB_CERT_SHA256" ]]; then\n'
+        '  echo "Hub TLS certificate fingerprint mismatch" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+    )
+
+
 def build_usb_bundle(
     node: FleetNode,
     resolved: ResolvedProfile,
@@ -169,7 +212,7 @@ def build_usb_bundle(
                 "hub_cert_sha256": ticket.hub_cert_sha256,
                 "expires_at": ticket.expires_at,
                 "one_time_token": ticket.one_time_token,
-                "redeem_path": "/api/services/profiles/actions/redeem-enrollment",
+                "enroll_path": "/api/enroll",
                 "note": "Single-use enrollment ticket; burned immediately on first-boot registration.",
             },
             indent=2,
@@ -178,14 +221,18 @@ def build_usb_bundle(
         + "\n"
     )
     resolved_doc = json.dumps(resolved.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    tls_pin_check = _tls_pin_snippet(ticket.hub_url, ticket.hub_cert_sha256)
 
     files: dict[str, str]
     target_os: Literal["ubuntu", "debian", "truenas_scale"]
 
     if isinstance(node.config, LinuxHostConfig):
         os_family = _resolved_str(resolved, "os_family", node.config.os_family)
-        if os_family not in {"ubuntu", "debian", "raspbian"}:
-            raise ValueError(f"USB provisioning bundle requires ubuntu/debian host, got {os_family!r}")
+        if os_family not in {"ubuntu", "debian"}:
+            raise ValueError(
+                f"USB autoinstall provisioning bundles support ubuntu/debian hosts, got {os_family!r}; "
+                "use Raspberry Pi Imager or SSH onboarding for raspbian/arch hosts"
+            )
         target_os = "ubuntu" if os_family == "ubuntu" else "debian"
         hostname = validate_hostname(_resolved_str(resolved, "hostname", node.config.hostname))
         management_ip = validate_ip(_resolved_str(resolved, "management_ip", node.config.management_ip))
@@ -206,7 +253,6 @@ def build_usb_bundle(
             f"SSH_USER={shlex.quote(ssh_user)}\n"
             f"NODE_ID={shlex.quote(node.id)}\n"
             f"HUB_URL={shlex.quote(ticket.hub_url)}\n"
-            f"HUB_CERT_SHA256={shlex.quote(ticket.hub_cert_sha256)}\n"
             'ENROLLMENT_FILE="/etc/homelab-fleet/enrollment.json"\n'
             'test -f "$ENROLLMENT_FILE"\n'
             "tmp=$(mktemp)\n"
@@ -220,9 +266,10 @@ def build_usb_bundle(
             "  wg genkey | tee /etc/wireguard/private.key | wg pubkey > /etc/wireguard/public.key\n"
             "fi\n"
             "WG_PUBKEY=$(cat /etc/wireguard/public.key)\n"
-            'su - "$SSH_USER" -c "mkdir -p ~/.local/share/arcus ~/.config/systemd/user"\n'
-            'su - "$SSH_USER" -c "test -d ~/.dotfiles || git clone --depth=1 ${DOTFILES_URL} ~/.dotfiles"\n'
-            'su - "$SSH_USER" -c "arcus profile select ${ARCUS_PROFILE} || true"\n'
+            "su - \"$SSH_USER\" -s /bin/bash -c 'mkdir -p ~/.local/share/arcus ~/.config/systemd/user'\n"
+            'su - "$SSH_USER" -s /bin/bash -c '
+            '\'test -d ~/.dotfiles || git clone --depth=1 -- "$1" ~/.dotfiles\' _ "$DOTFILES_URL"\n'
+            'su - "$SSH_USER" -s /bin/bash -c \'arcus profile select -- "$1" || true\' _ "$ARCUS_PROFILE"\n'
             "cat <<'UNIT' > \"/home/${SSH_USER}/.config/systemd/user/agents-sync.service\"\n"
             "[Unit]\n"
             "Description=Sync ~/.agents configuration from dotfiles repo\n"
@@ -240,21 +287,28 @@ def build_usb_bundle(
             "WantedBy=timers.target\n"
             "TIMER\n"
             'chown -R "${SSH_USER}:${SSH_USER}" "/home/${SSH_USER}/.config/systemd"\n'
-            'PEER_CERT_SHA=$(openssl s_client -connect "${HUB_URL#https://}:443" -servername "${HUB_URL#https://}" '
-            "</dev/null 2>/dev/null | openssl x509 -outform DER | sha256sum | awk '{print $1}')\n"
-            'if [[ "$HUB_URL" == https://* && "$PEER_CERT_SHA" != "$HUB_CERT_SHA256" ]]; then\n'
-            '  echo "Hub TLS certificate fingerprint mismatch" >&2\n'
-            "  exit 1\n"
-            "fi\n"
-            "ONE_TIME_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"one_time_token\"])' "
-            '"$ENROLLMENT_FILE")\n'
-            'curl -fsSL -X POST "${HUB_URL}/api/services/profiles/actions/redeem-enrollment" \\\n'
+            f"{tls_pin_check}"
+            "ENROLL_PAYLOAD=$(python3 -c "
+            "'import json,sys; d=json.load(open(sys.argv[1])); "
+            'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"], '
+            '"wireguard_public_key": sys.argv[3]}))\' "$ENROLLMENT_FILE" "$NODE_ID" "$WG_PUBKEY")\n'
+            'curl -fsSL -X POST "${HUB_URL}/api/enroll" \\\n'
             '  -H "content-type: application/json" \\\n'
-            '  -d "{\\"node_id\\":\\"${NODE_ID}\\",\\"one_time_token\\":\\"${ONE_TIME_TOKEN}\\",'
-            '\\"wireguard_public_key\\":\\"${WG_PUBKEY}\\"}"\n'
+            '  -d "$ENROLL_PAYLOAD"\n'
             'shred -u "$ENROLLMENT_FILE" 2>/dev/null || rm -f "$ENROLLMENT_FILE"\n'
         )
 
+        # Copy directly from the mounted CIDATA root (or /cdrom/nocloud fallback).
+        late_copy = (
+            'for d in /cdrom /cdrom/nocloud; do if [ -f "$d/enrollment.json" ]; then '
+            "mkdir -p /target/etc/homelab-fleet && "
+            'cp "$d/enrollment.json" /target/etc/homelab-fleet/enrollment.json && '
+            "chmod 0600 /target/etc/homelab-fleet/enrollment.json && "
+            'cp "$d/bootstrap/install.sh" /target/usr/local/sbin/homelab-fleet-bootstrap.sh && '
+            "chmod 0755 /target/usr/local/sbin/homelab-fleet-bootstrap.sh && "
+            'cp "$d/bootstrap/homelab-fleet-bootstrap.service" '
+            "/target/etc/systemd/system/homelab-fleet-bootstrap.service && break; fi; done"
+        )
         autoinstall_doc = {
             "autoinstall": {
                 "version": 1,
@@ -271,15 +325,7 @@ def build_usb_bundle(
                 "packages": packages,
                 "storage": {"layout": {"name": "lvm"}},
                 "late-commands": [
-                    "mkdir -p /target/etc/homelab-fleet",
-                    "cp /cdrom/nocloud/enrollment.json /target/etc/homelab-fleet/enrollment.json",
-                    "chmod 0600 /target/etc/homelab-fleet/enrollment.json",
-                    "cp /cdrom/nocloud/bootstrap/install.sh /target/usr/local/sbin/homelab-fleet-bootstrap.sh",
-                    "chmod 0755 /target/usr/local/sbin/homelab-fleet-bootstrap.sh",
-                    (
-                        "cp /cdrom/nocloud/bootstrap/homelab-fleet-bootstrap.service "
-                        "/target/etc/systemd/system/homelab-fleet-bootstrap.service"
-                    ),
+                    late_copy,
                     "curtin in-target --target=/target -- systemctl enable homelab-fleet-bootstrap.service",
                 ],
             }
@@ -355,22 +401,19 @@ def build_usb_bundle(
             f"BLADE_HOSTNAME={shlex.quote(hostname)}\n"
             f"MGMT_IP={shlex.quote(management_ip)}\n"
             f"HUB_URL={shlex.quote(ticket.hub_url)}\n"
-            f"HUB_CERT_SHA256={shlex.quote(ticket.hub_cert_sha256)}\n"
             'BUNDLE_DIR="$(cd "$(dirname "$0")/.." && pwd)"\n'
             'ENROLLMENT_FILE="${BUNDLE_DIR}/enrollment.json"\n'
             'test -f "$ENROLLMENT_FILE"\n'
-            'midclt call system.general.update "{\\"hostname\\": \\"${BLADE_HOSTNAME}\\"}" >/dev/null\n'
-            'PEER_CERT_SHA=$(openssl s_client -connect "${HUB_URL#https://}:443" -servername "${HUB_URL#https://}" '
-            "</dev/null 2>/dev/null | openssl x509 -outform DER | sha256sum | awk '{print $1}')\n"
-            'if [[ "$HUB_URL" == https://* && "$PEER_CERT_SHA" != "$HUB_CERT_SHA256" ]]; then\n'
-            '  echo "Hub TLS certificate fingerprint mismatch" >&2\n'
-            "  exit 1\n"
-            "fi\n"
-            "ONE_TIME_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"one_time_token\"])' "
-            '"$ENROLLMENT_FILE")\n'
-            'curl -fsSL -X POST "${HUB_URL}/api/services/profiles/actions/redeem-enrollment" \\\n'
+            "midclt call system.general.update \"$(python3 -c 'import json,sys; "
+            'print(json.dumps({"hostname": sys.argv[1]}))\' "$BLADE_HOSTNAME")" >/dev/null\n'
+            f"{tls_pin_check}"
+            "ENROLL_PAYLOAD=$(python3 -c "
+            "'import json,sys; d=json.load(open(sys.argv[1])); "
+            'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"]}))\' '
+            '"$ENROLLMENT_FILE" "$NODE_ID")\n'
+            'curl -fsSL -X POST "${HUB_URL}/api/enroll" \\\n'
             '  -H "content-type: application/json" \\\n'
-            '  -d "{\\"node_id\\":\\"${NODE_ID}\\",\\"one_time_token\\":\\"${ONE_TIME_TOKEN}\\"}"\n'
+            '  -d "$ENROLL_PAYLOAD"\n'
             'rm -f "$ENROLLMENT_FILE"\n'
             'echo "Enrolled TrueNAS SCALE blade ${BLADE_HOSTNAME} (${MGMT_IP})."\n'
         )

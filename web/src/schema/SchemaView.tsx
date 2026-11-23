@@ -2,11 +2,12 @@ import { AlertTriangle, CheckCircle2, Circle, Info, XCircle } from "lucide-react
 import { fieldsOf, type JsonSchema, labelOf, type Tone, toneFor } from "./schema";
 
 const TONE_STYLES: Record<Tone, string> = {
-  good: "border-emerald-700/60 bg-emerald-950/60 text-emerald-300",
-  warn: "border-amber-700/60 bg-amber-950/60 text-amber-300",
-  bad: "border-rose-700/70 bg-rose-950/70 text-rose-300",
-  info: "border-sky-700/60 bg-sky-950/60 text-sky-300",
-  neutral: "border-zinc-700 bg-zinc-900 text-zinc-300",
+  good: "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/60 dark:text-emerald-300",
+  warn: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/60 dark:text-amber-300",
+  bad: "border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-700/70 dark:bg-rose-950/70 dark:text-rose-300",
+  info: "border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-700/60 dark:bg-sky-950/60 dark:text-sky-300",
+  neutral:
+    "border-slate-300 bg-slate-100 text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300",
 };
 
 export function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
@@ -47,8 +48,10 @@ export function SchemaView({
         const formatted = formatScalar(field.schema, raw);
         return (
           <div key={field.name} className="contents">
-            <dt className="text-zinc-400">{labelOf(field.name, field.schema)}</dt>
-            <dd className="min-w-0 break-all text-zinc-100">{formatted}</dd>
+            <dt className="text-slate-500 dark:text-zinc-400">
+              {labelOf(field.name, field.schema)}
+            </dt>
+            <dd className="min-w-0 break-all text-slate-900 dark:text-zinc-100">{formatted}</dd>
           </div>
         );
       })}
@@ -57,13 +60,17 @@ export function SchemaView({
 }
 
 function formatScalar(schema: JsonSchema, value: unknown) {
-  if (value === null || value === undefined) return <span className="text-zinc-500">—</span>;
+  if (value === null || value === undefined) {
+    return <span className="text-slate-400 dark:text-zinc-500">—</span>;
+  }
   const format = schema["x-ui"]?.format;
   if (format === "badge") {
     return <StatusBadge label={String(value)} tone={toneFor(schema, value)} />;
   }
   if (format === "code" || format === "path") {
-    return <code className="figures font-mono text-zinc-200">{String(value)}</code>;
+    return (
+      <code className="figures font-mono text-slate-800 dark:text-zinc-200">{String(value)}</code>
+    );
   }
   if (format === "url") {
     const href = String(value);
@@ -72,7 +79,7 @@ function formatScalar(schema: JsonSchema, value: unknown) {
         href={href}
         target="_blank"
         rel="noreferrer"
-        className="text-sky-400 underline-offset-2 hover:underline"
+        className="text-sky-600 underline-offset-2 hover:underline dark:text-sky-400"
       >
         {href}
       </a>
@@ -81,7 +88,9 @@ function formatScalar(schema: JsonSchema, value: unknown) {
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (Array.isArray(value)) return value.length ? value.join(", ") : "—";
   if (typeof value === "object") {
-    return <code className="font-mono text-zinc-300">{JSON.stringify(value)}</code>;
+    return (
+      <code className="font-mono text-slate-700 dark:text-zinc-300">{JSON.stringify(value)}</code>
+    );
   }
   return <span className="figures">{String(value)}</span>;
 }

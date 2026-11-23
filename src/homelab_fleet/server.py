@@ -29,7 +29,7 @@ def build_runtime(paths: DataPaths | None = None) -> Runtime:
     inventory = InventoryService(runtime, topology)
     dashboard = DashboardService(runtime, topology, inventory)
     profiles = ProfilesService(runtime, topology)
-    planner = PlannerService(runtime, topology)
+    planner = PlannerService(runtime, topology, profiles)
     drivers = DriversService(runtime)
     audit = AuditService(runtime)
     runtime.register([topology, rack, dashboard, profiles, planner, inventory, drivers, audit])

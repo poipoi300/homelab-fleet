@@ -262,12 +262,14 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
     @action(title="Refresh service cards", query=True, min_tier="read_only")
     async def refresh(self, _request: NoInput) -> DashboardState:
         """Recompute dashboard service cards from current topology and live observations."""
+        await self._topology.reload_from_db()
         self._rebuild(self._topology.committed)
         return self.state
 
     @action(title="Toggle app service", confirm=True, min_tier="apply_safe")
     async def toggle_service(self, request: ToggleServiceInput) -> ServiceCard:
         """Start or stop a controllable non-critical app service via full `build_plan` preflight."""
+        await self._topology.reload_from_db()
         graph = self._topology.committed
         node = graph.node_map().get(request.node_id)
         if node is None:

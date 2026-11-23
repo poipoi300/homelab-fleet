@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from homelab_fleet.core.db import ApprovalConsumedError, TopologyConflictError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.seed import default_topology
@@ -128,6 +129,19 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         for callback in self._listeners:
             callback(self._committed)
 
+    async def reload_from_db(self) -> TopologyGraph:
+        """Reload committed topology and drafts from SQLite to stay synchronized across processes."""
+        stored = await self.runtime.db.kv_get("topology", "committed")
+        next_committed = TopologyGraph.model_validate(stored) if stored is not None else self._committed
+        raw_drafts = await self.runtime.db.kv_all("drafts")
+        next_drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
+        changed = next_committed != self._committed or next_drafts != self._drafts
+        self._committed = next_committed
+        self._drafts = next_drafts
+        if changed:
+            self._publish()
+        return self._committed
+
     @override
     async def start(self) -> None:
         stored = await self.runtime.db.kv_get("topology", "committed")
@@ -149,7 +163,8 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         self._publish()
         return draft
 
-    async def commit_draft(self, draft_id: str) -> TopologyGraph:
+    async def commit_draft(self, draft_id: str, *, approval_token_hash: str | None = None) -> TopologyGraph:
+        await self.reload_from_db()
         draft = self.get_draft(draft_id)
         if draft.base_revision != self._committed.revision:
             raise ActionError(
@@ -158,10 +173,21 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                 status=409,
             )
         next_graph = draft.graph.model_copy(update={"revision": self._committed.revision + 1})
+        try:
+            await self.runtime.db.commit_topology_atomic(
+                expected_revision=draft.base_revision,
+                next_graph_json=next_graph.model_dump_json(),
+                draft_id=draft_id,
+                approval_token_hash=approval_token_hash,
+                now=time.time(),
+            )
+        except TopologyConflictError as error:
+            await self.reload_from_db()
+            raise ActionError(str(error), status=409) from error
+        except ApprovalConsumedError as error:
+            raise ActionError(str(error), status=403) from error
         self._committed = next_graph
         self._drafts.pop(draft_id, None)
-        await self.runtime.db.kv_put("topology", "committed", next_graph.model_dump(mode="json"))
-        await self.runtime.db.kv_delete("drafts", draft_id)
         self.publish(TopologyChanged(revision=next_graph.revision, draft_id=draft_id))
         self._publish()
         return next_graph
@@ -169,6 +195,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     @action(title="Create draft", min_tier="plan_only")
     async def create_draft(self, request: CreateDraftInput) -> Draft:
         """Create a staged draft cloned from the current committed topology."""
+        await self.reload_from_db()
         try:
             draft_id = validate_slug(request.draft_id, "draft_id")
         except ValueError as error:
@@ -188,6 +215,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     @action(title="Upsert node in draft", min_tier="plan_only")
     async def upsert_node(self, request: UpsertNodeInput) -> Draft:
         """Add or update one typed node in a staged draft."""
+        await self.reload_from_db()
         draft = self.get_draft(request.draft_id)
         nodes = [node for node in draft.graph.nodes if node.id != request.node.id]
         nodes.append(request.node)
@@ -206,6 +234,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     @action(title="Delete node from draft", min_tier="plan_only")
     async def delete_node(self, request: DeleteNodeInput) -> Draft:
         """Remove a node and its incident edges from a staged draft."""
+        await self.reload_from_db()
         draft = self.get_draft(request.draft_id)
         if request.node_id not in draft.graph.node_map():
             raise ActionError(f"node {request.node_id!r} not in draft {request.draft_id!r}", status=404)
@@ -215,18 +244,22 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             for edge in draft.graph.edges
             if edge.source_node != request.node_id and edge.target_node != request.node_id
         ]
-        updated_graph = TopologyGraph(
-            schema_version=draft.graph.schema_version,
-            revision=draft.graph.revision,
-            racks=draft.graph.racks,
-            nodes=nodes,
-            edges=edges,
-        )
+        try:
+            updated_graph = TopologyGraph(
+                schema_version=draft.graph.schema_version,
+                revision=draft.graph.revision,
+                racks=draft.graph.racks,
+                nodes=nodes,
+                edges=edges,
+            )
+        except ValidationError as error:
+            raise ActionError(f"cannot delete node {request.node_id!r}: {error}", status=422) from error
         return await self.save_draft(draft.model_copy(update={"graph": updated_graph}))
 
     @action(title="Upsert edge in draft", min_tier="plan_only")
     async def upsert_edge(self, request: UpsertEdgeInput) -> Draft:
         """Add or update one typed edge in a staged draft."""
+        await self.reload_from_db()
         draft = self.get_draft(request.draft_id)
         edges = [edge for edge in draft.graph.edges if edge.id != request.edge.id]
         edges.append(request.edge)
@@ -245,22 +278,27 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     @action(title="Delete edge from draft", min_tier="plan_only")
     async def delete_edge(self, request: DeleteEdgeInput) -> Draft:
         """Remove an edge from a staged draft."""
+        await self.reload_from_db()
         draft = self.get_draft(request.draft_id)
         edges = [edge for edge in draft.graph.edges if edge.id != request.edge_id]
         if len(edges) == len(draft.graph.edges):
             raise ActionError(f"edge {request.edge_id!r} not in draft {request.draft_id!r}", status=404)
-        updated_graph = TopologyGraph(
-            schema_version=draft.graph.schema_version,
-            revision=draft.graph.revision,
-            racks=draft.graph.racks,
-            nodes=draft.graph.nodes,
-            edges=edges,
-        )
+        try:
+            updated_graph = TopologyGraph(
+                schema_version=draft.graph.schema_version,
+                revision=draft.graph.revision,
+                racks=draft.graph.racks,
+                nodes=draft.graph.nodes,
+                edges=edges,
+            )
+        except ValidationError as error:
+            raise ActionError(f"cannot delete edge {request.edge_id!r}: {error}", status=422) from error
         return await self.save_draft(draft.model_copy(update={"graph": updated_graph}))
 
     @action(title="Delete draft", min_tier="plan_only")
     async def delete_draft(self, request: DraftRef) -> TopologyState:
         """Discard a staged draft without affecting committed state."""
+        await self.reload_from_db()
         if request.draft_id not in self._drafts:
             raise ActionError(f"unknown draft {request.draft_id!r}", status=404)
         self._drafts.pop(request.draft_id)
@@ -277,12 +315,12 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     )
     async def reset_seed(self, _request: NoInput) -> TopologyGraph:
         """Replace committed topology with the default seed network at the next monotonic revision."""
-        next_revision = self._committed.revision + 1
+        next_revision = await self.runtime.db.reset_topology_atomic(
+            build_graph_json=lambda rev: default_topology().model_copy(update={"revision": rev}).model_dump_json(),
+            now=time.time(),
+        )
         self._committed = default_topology().model_copy(update={"revision": next_revision})
-        for draft_id in list(self._drafts):
-            await self.runtime.db.kv_delete("drafts", draft_id)
         self._drafts.clear()
-        await self.runtime.db.kv_put("topology", "committed", self._committed.model_dump(mode="json"))
         self.publish(TopologyChanged(revision=next_revision, draft_id="reset-seed"))
         self._publish()
         return self._committed

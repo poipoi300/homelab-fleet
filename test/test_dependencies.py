@@ -1,4 +1,4 @@
-"""Enforce inward-pointing module dependency boundaries via Python AST analysis."""
+"""Enforce inward-pointing module dependency boundaries and domain purity via Python AST analysis."""
 
 from __future__ import annotations
 
@@ -36,6 +36,9 @@ FORBIDDEN_EXTERNAL: dict[str, set[str]] = {
         "requests",
         "shutil",
         "tempfile",
+        "os",
+        "pathlib",
+        "io",
     },
     "core": {"fastapi", "starlette", "uvicorn"},
     "drivers": {"fastapi", "starlette", "uvicorn"},
@@ -54,7 +57,6 @@ def _module_parts_of(path: Path) -> list[str]:
 
 
 def _resolve_relative(current_parts: list[str], level: int, module: str | None, is_package: bool) -> str:
-    # For a normal module `a.b.c`, level=1 refers to `a.b`; for `__init__.py` (`a.b`), level=1 is `a.b`.
     pkg_parts = current_parts if is_package else current_parts[:-1]
     up = level - 1
     base = pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
@@ -63,8 +65,7 @@ def _resolve_relative(current_parts: list[str], level: int, module: str | None, 
     return ".".join(base)
 
 
-def _imported_roots_from_source(source: str, *, filename: str, current_parts: list[str], is_package: bool) -> set[str]:
-    tree = ast.parse(source, filename=filename)
+def _imported_roots_from_tree(tree: ast.AST, *, current_parts: list[str], is_package: bool) -> set[str]:
     imports: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -84,10 +85,9 @@ def _imported_roots_from_source(source: str, *, filename: str, current_parts: li
 
 
 def _check_source(source: str, *, layer: str, rel_label: str, current_parts: list[str], is_package: bool) -> list[str]:
+    tree = ast.parse(source, filename=rel_label)
     violations: list[str] = []
-    for module_name in sorted(
-        _imported_roots_from_source(source, filename=rel_label, current_parts=current_parts, is_package=is_package)
-    ):
+    for module_name in sorted(_imported_roots_from_tree(tree, current_parts=current_parts, is_package=is_package)):
         top = module_name.split(".", 1)[0]
         if top == "homelab_fleet":
             parts = module_name.split(".")
@@ -95,6 +95,12 @@ def _check_source(source: str, *, layer: str, rel_label: str, current_parts: lis
                 violations.append(f"{rel_label} imports forbidden internal layer {module_name}")
         elif top in FORBIDDEN_EXTERNAL.get(layer, set()):
             violations.append(f"{rel_label} imports forbidden external/IO module {module_name}")
+    if layer == "domain":
+        violations.extend(
+            f"{rel_label}:{node.lineno} calls forbidden builtin open() inside pure domain"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open"
+        )
     return violations
 
 
@@ -127,7 +133,11 @@ def test_dependency_gate_catches_relative_imports_and_domain_io() -> None:
         "from ..api.app import create_app\n"
         "import socket\n"
         "import sqlite3\n"
+        "import pathlib\n"
+        "import os\n"
+        "import io\n"
         "from urllib.request import urlopen\n"
+        "data = open('/etc/passwd').read()\n"
     )
     hits = _check_source(
         bad_source,
@@ -141,4 +151,8 @@ def test_dependency_gate_catches_relative_imports_and_domain_io() -> None:
     assert "homelab_fleet.api.app" in joined
     assert "socket" in joined
     assert "sqlite3" in joined
+    assert "pathlib" in joined
+    assert "os" in joined
+    assert "io" in joined
     assert "urllib.request" in joined
+    assert "builtin open()" in joined

@@ -12,8 +12,6 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from homelab_fleet.core.descriptors import describe
 from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.core.service import TIER_ORDER, ActionError, CapabilityTier
-from homelab_fleet.domain.planner import build_plan
-from homelab_fleet.services.topology import TopologyService
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -100,7 +98,18 @@ class FleetMcpServer:
             raise ActionError(f"unknown MCP tool {name!r}", status=404)
         service_id, raw_action = name.split("__", 1)
         action_id = raw_action.replace("_", "-")
-        bound = self.runtime.action(service_id, action_id)
+        try:
+            bound = self.runtime.action(service_id, action_id)
+        except ActionError:
+            await self.runtime.record_audit(
+                actor=self.actor,
+                channel="mcp",
+                tier=self.tier,
+                action=f"{service_id}.{action_id}",
+                summary=f"Unknown MCP action {name!r}",
+                outcome="error:404",
+            )
+            raise
 
         if bound.meta.interactive_only:
             await self.runtime.record_audit(
@@ -129,27 +138,6 @@ class FleetMcpServer:
                 f"tool {name!r} requires capability tier {bound.meta.min_tier!r}, session has {self.tier!r}",
                 status=403,
             )
-
-        # Defense in depth: in `apply_safe`, `planner.apply` may only execute `low`-risk plans.
-        if service_id == "planner" and action_id == "apply" and self.tier == "apply_safe":
-            draft_id = arguments.get("draft_id")
-            topology = self.runtime.services.get("topology")
-            if isinstance(draft_id, str) and isinstance(topology, TopologyService):
-                draft = topology.get_draft(draft_id)
-                plan = build_plan(topology.committed, draft)
-                if plan.highest_risk != "low":
-                    await self.runtime.record_audit(
-                        actor=self.actor,
-                        channel="mcp",
-                        tier=self.tier,
-                        action="planner.apply",
-                        summary=f"Denied apply_safe on {plan.highest_risk} risk plan {plan.plan_id}",
-                        outcome="denied:403",
-                    )
-                    raise ActionError(
-                        f"apply_safe tier permits only low-risk plans; {plan.plan_id!r} is {plan.highest_risk!r}",
-                        status=403,
-                    )
 
         result = await self.runtime.invoke(
             service_id,

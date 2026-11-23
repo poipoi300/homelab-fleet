@@ -4,15 +4,15 @@
 
 ## Module boundaries
 
-`test/test_dependencies.py` parses every Python module under `src/homelab_fleet/`, resolves both absolute and relative imports, and enforces inward-only dependencies. Pure domain models carry zero I/O, network, database, or web framework imports.
+`test/test_dependencies.py` parses every Python module under `src/homelab_fleet/`, resolves both absolute and relative imports, bans builtin `open(...)` calls inside `domain`, and enforces inward-only dependencies. Pure domain models carry zero I/O, filesystem, network, database, or web framework imports.
 
 | Package | Owns | Allowed internal imports | Forbidden third-party / I/O imports |
 | --- | --- | --- | --- |
-| `homelab_fleet.domain` | Secret hygiene, typed nodes/sockets/edges, rack geometry, layered profile resolver with provenance, `fleet plan` preflight & reachability planner, USB provisioning bundle compiler, default homelab seed | *(none)* | `fastapi`, `starlette`, `uvicorn`, `aiosqlite`, `httpx`, `psutil`, `websockets`, `subprocess`, `socket`, `sqlite3`, `urllib`, `http`, `requests`, `shutil`, `tempfile` |
-| `homelab_fleet.core` | Self-describing `Service` base, `ServiceDescriptor`, `EventBus`, `StateHub` (RFC 6902 patches), `Runtime` with invocation context and audit hooks, SQLite WAL `Database`, `DataPaths` | `domain` | `fastapi`, `starlette`, `uvicorn` |
+| `homelab_fleet.domain` | Secret hygiene, typed nodes/sockets/edges, rack geometry, layered profile resolver with provenance, `fleet plan` preflight & reachability planner, USB provisioning bundle compiler, default homelab seed | *(none)* | `fastapi`, `starlette`, `uvicorn`, `aiosqlite`, `httpx`, `psutil`, `websockets`, `subprocess`, `socket`, `sqlite3`, `urllib`, `http`, `requests`, `shutil`, `tempfile`, `os`, `pathlib`, `io` (plus builtin `open()`) |
+| `homelab_fleet.core` | Self-describing `Service` base, `ServiceDescriptor`, `EventBus`, `StateHub` (RFC 6902 patches), `Runtime` with invocation context and audit hooks, SQLite WAL `Database` with `BEGIN IMMEDIATE` atomic transactions, `DataPaths` | `domain` | `fastapi`, `starlette`, `uvicorn` |
 | `homelab_fleet.drivers` | `NodeDriver` descriptors, live local `psutil` observer (CPU, RAM, listening ports), read-only `forge.project.toml` discovery | `domain`, `core` | `fastapi`, `starlette`, `uvicorn` |
 | `homelab_fleet.services` | Concrete self-describing services (`dashboard`, `topology`, `rack`, `profiles`, `planner`, `inventory`, `drivers`, `audit`) | `domain`, `core`, `drivers` | `fastapi`, `starlette`, `uvicorn` |
-| `homelab_fleet.api` | FastAPI app factory, `OriginGuard`, `TrustedHostMiddleware`, `resolve_http_identity`, `/api/events` WebSocket stream, OpenAPI post-processing, static SPA hosting | `domain`, `core`, `drivers`, `services` | *(none)* |
+| `homelab_fleet.api` | FastAPI app factory, `OriginGuard`, `TrustedHostMiddleware`, fail-closed `resolve_http_identity`, rate-limited `/api/enroll`, `/api/events` WebSocket stream, OpenAPI post-processing, static SPA hosting | `domain`, `core`, `drivers`, `services` | *(none)* |
 | `homelab_fleet.mcp_server` | MCP tool projection excluding `interactive_only` actions, capability-tier policy enforcement, resilient JSON-RPC 2.0 stdio transport | `domain`, `core`, `services` | `uvicorn` |
 | `homelab_fleet.cli` / `homelab_fleet.server` | Thin CLI (`serve`, `openapi`, `descriptors`, `plan`, `approve`, `apply`, `mcp`) and uvicorn assembly | all | *(none)* |
 
@@ -26,21 +26,21 @@ Every backend service and node driver emits JSON Schema annotated with `x-ui` di
 
 ### 2. Splitting TrueNAS SCALE blades into appliance and VM layers
 
-TrueNAS SCALE boots an immutable appliance root filesystem where host `apt` is unsupported and upgrades wipe local packages. `homelab-fleet` therefore models `truenas-r{r}-c{c}` as a `truenas_blade` node managed over TrueNAS WebSocket JSON-RPC alongside its `ipmi_bmc` node (`.5`). Ubuntu or Debian compute guests running `arcus` and headless T3 workers appear as `linux_host` nodes linked to the blade through `hosts_workload` edges.
+TrueNAS SCALE boots an immutable appliance root filesystem where host `apt` is unsupported and upgrades wipe local packages. `homelab-fleet` therefore models `truenas-r{r}-c{c}` as a `truenas_blade` node managed over TrueNAS WebSocket JSON-RPC alongside its `ipmi_bmc` node (`.5`, `.7`, `.9`, `.11`). Ubuntu or Debian compute guests running `arcus` and headless T3 workers appear as `linux_host` nodes carrying `host_node_id` and a `hosted-on` input socket wired to the blade through `hosts_workload` edges.
 
 ### 3. Layered profiles with provenance instead of text patches
 
-Raw text patches break during schema updates and hide value origins. `domain/profiles.py` merges Layer 0 schema defaults (`node_kind_defaults`), profile `extends` chains, ordered hardware mixins, and per-node overrides with template parameters. Named-item lists merge by `id`, and `{"id": "...", "$remove": true}` drops inherited entries while pruning stale child provenance entries.
+Raw text patches break during schema updates and hide value origins. `domain/profiles.py` merges Layer 0 schema defaults (`node_kind_defaults`), profile `extends` chains, ordered hardware mixins, and per-node overrides with template parameters, checking both raw parameters and resolved outputs against `assert_no_inline_secrets`. Named-item lists merge by `id`, and `{"id": "...", "$remove": true}` drops inherited entries while pruning stale child provenance entries without leaving tombstones.
 
-### 4. Control-plane safety, reachability, and human-only approvals
+### 4. Control-plane safety, atomic commits, and human-only approvals
 
-`domain/planner.py` builds the undirected live connectivity graph strictly from `lifecycle == "live"` nodes across `ethernet`, `wireguard_peer`, `hosts_workload`, and `manages_bmc` edges (excluding planned switches and logical `dns_record` edges). BFS from live hub roots emits `CONTROL_PLANE_STRANDED` (`error`) whenever a draft strands live nodes or removes the last hub. Articulation points cover the union of `current` and `draft.graph`, and risk classification inspects both `before` and `after` node snapshots so drafts cannot downgrade critical nodes.
+`domain/planner.py` builds the undirected live physical underlay strictly from `lifecycle == "live"` nodes across `ethernet` and `hosts_workload` edges (excluding planned switches, logical `dns_record`, overlay `wireguard_peer`, and sideband `manages_bmc` links). BFS from live hub roots emits `CONTROL_PLANE_STRANDED` (`error`) whenever a draft leaves any live node unreachable or removes the last hub. Articulation points cover the union of `current` and `draft.graph`, and risk classification inspects both `before` and `after` node snapshots so drafts cannot downgrade critical nodes.
 
-Kahn topological sort orders steps by real graph dependencies (`hosts_workload`, `ethernet`, `manages_bmc`, `depends_on`, `dns_record`) and enforces expand-before-contract ordering. Critical actions (`planner.mint-approval`, `topology.reset-seed`, `profiles.revoke-enrollment`) carry `interactive_only=True` so MCP agents can never self-approve plans, and approval tokens consume atomically via `UPDATE ... WHERE consumed_at IS NULL`.
+Kahn topological sort orders steps across all real dependency edges with transitive reachability checks on expand-before-contract rules and emits `DEPENDENCY_CYCLE` (`error`) if a cycle remains. Full-graph diffing covers nodes, every edge kind, and rack definitions. `Database.commit_topology_atomic` runs compare-and-swap revision verification, approval token consumption, topology write, and draft deletion inside one SQLite `BEGIN IMMEDIATE` transaction so cross-process CLI and HTTP writers cannot overwrite each other or leave unconsumed approvals. Critical actions (`planner.mint-approval`, `topology.reset-seed`, `profiles.revoke-enrollment`) carry `interactive_only=True`, and `PlannerService.apply` enforces the positive `apply_safe` single-step toggle predicate across all channels.
 
-### 5. Zero-secret, injection-hardened USB provisioning
+### 5. Zero-secret, injection-hardened USB provisioning and `/api/enroll`
 
-`domain/provisioning.py` compiles bundles from resolved profile values using `yaml.safe_dump` for `user-data`/`meta-data`/`network-config` and `shlex.quote` for every shell variable. `BundleRequest` pins a semver `arcus_version` tag matching `arcus_sha256` and rejects multiline SSH keys. `scan_bundle_for_secrets` checks every output file before persisting any enrollment token hash in SQLite, and `profiles.redeem-enrollment` burns tokens atomically on first boot.
+`domain/provisioning.py` compiles bundles from resolved profile values using `yaml.safe_dump` for `user-data`/`meta-data`/`network-config`, strict RFC 3986 URL validation, `shlex.quote` for every shell variable, and positional arguments for `su - ... -c` (never interpolating URLs into command strings). `BundleRequest` pins a semver `arcus_version` tag matching `arcus_sha256`, rejects multiline SSH keys, and rejects `raspbian` for Ubuntu autoinstall. `scan_bundle_for_secrets` checks every text and JSON output file before persisting any enrollment token hash in SQLite. Booting machines call the dedicated rate-limited `POST /api/enroll` endpoint, which atomically validates and burns the token and stores any submitted WireGuard public key in SQLite.
 
 ### 6. Forge-linked CI and the `poipoi300/forge#15` TypeScript bridge
 

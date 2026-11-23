@@ -19,6 +19,7 @@ from homelab_fleet.core.service import ActionError, CapabilityTier
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
 from homelab_fleet.mcp_server.server import FleetMcpServer
 from homelab_fleet.server import build_app, build_runtime
+from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
 
 
@@ -63,13 +64,20 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
     await runtime.start()
     try:
         topology = runtime.services["topology"]
+        profiles = runtime.services["profiles"]
         assert isinstance(topology, TopologyService)
+        assert isinstance(profiles, ProfilesService)
         drafts = topology.state.drafts
         if not drafts:
             print("No open drafts.")
             return 0
         target = topology.get_draft(draft_id) if draft_id else drafts[0]
-        plan = build_plan(topology.committed, target)
+        plan = build_plan(
+            topology.committed,
+            target,
+            profiles=profiles.profiles_map(),
+            mixins=profiles.mixins_map(),
+        )
         if fmt == "text":
             print(_format_plan_text(plan), end="")
         else:
@@ -87,7 +95,7 @@ async def _run_approve(draft_id: str, issued_by: str, data_dir: Path | None) -> 
         receipt = await runtime.invoke(
             "planner",
             "mint-approval",
-            {"draft_id": draft_id, "issued_by": issued_by},
+            {"draft_id": draft_id},
             actor=issued_by,
             channel="cli",
             tier="full_operator",

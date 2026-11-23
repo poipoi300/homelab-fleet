@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import time
 from typing import TYPE_CHECKING, override
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
+from homelab_fleet.core.db import EnrollmentError
 from homelab_fleet.core.service import ActionError, Done, Service, action
 from homelab_fleet.domain.profiles import (
     HardwareMixin,
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
 _PREVIEW_CERT_PIN = "0" * 64
+_WG_PUBKEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 
 
 class ProfilesConfig(BaseModel):
@@ -96,6 +99,16 @@ class RedeemEnrollmentInput(BaseModel):
     one_time_token: str = Field(min_length=16)
     wireguard_public_key: str | None = None
 
+    @field_validator("wireguard_public_key")
+    @classmethod
+    def _validate_wg_pubkey(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not _WG_PUBKEY_RE.fullmatch(cleaned):
+            raise ValueError("wireguard_public_key must be a 44-character standard base64 WireGuard public key")
+        return cleaned
+
 
 class EnrollmentRedeemResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -103,6 +116,7 @@ class EnrollmentRedeemResult(BaseModel):
     token_id: str
     node_id: str
     consumed_at: float
+    wireguard_public_key_stored: bool = False
     resolved: ResolvedProfile
 
 
@@ -125,6 +139,12 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         self._profiles: dict[str, NodeProfile] = {}
         self._mixins: dict[str, HardwareMixin] = {}
 
+    def profiles_map(self) -> dict[str, NodeProfile]:
+        return dict(self._profiles)
+
+    def mixins_map(self) -> dict[str, HardwareMixin]:
+        return dict(self._mixins)
+
     def _publish(self) -> None:
         self.set_state(
             ProfilesState(
@@ -132,6 +152,26 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 mixins=sorted(self._mixins.values(), key=lambda m: m.id),
             )
         )
+
+    async def reload_from_db(self) -> None:
+        """Reload profiles and mixins from SQLite to stay synchronized across processes."""
+        stored_profiles = await self.runtime.db.kv_all("profiles")
+        stored_mixins = await self.runtime.db.kv_all("mixins")
+        next_profiles = (
+            {key: NodeProfile.model_validate(val) for key, val in stored_profiles.items()}
+            if stored_profiles
+            else self._profiles
+        )
+        next_mixins = (
+            {key: HardwareMixin.model_validate(val) for key, val in stored_mixins.items()}
+            if stored_mixins
+            else self._mixins
+        )
+        changed = next_profiles != self._profiles or next_mixins != self._mixins
+        self._profiles = next_profiles
+        self._mixins = next_mixins
+        if changed:
+            self._publish()
 
     @override
     async def start(self) -> None:
@@ -155,6 +195,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @action(title="Resolve profile with provenance", query=True, min_tier="read_only")
     async def resolve(self, request: ResolveProfileInput) -> ResolvedProfile:
         """Compute concrete config and per-field provenance for a profile + mixins + overrides."""
+        await self.reload_from_db()
         base_profile = self._profiles.get(request.profile_id)
         if base_profile is None:
             raise ActionError(f"unknown profile {request.profile_id!r}", status=400)
@@ -172,11 +213,11 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         except (ProfileError, ValueError) as error:
             raise ActionError(str(error), status=400) from error
 
-    @action(title="Save node profile", min_tier="plan_only")
+    @action(title="Save node profile", min_tier="full_operator")
     async def upsert_profile(self, request: UpsertProfileInput) -> NodeProfile:
         """Create or update a base or derived node profile, validating acyclic inheritance and children."""
+        await self.reload_from_db()
         candidate = {**self._profiles, request.profile.id: request.profile}
-        # Validate upward parent chain
         seen: set[str] = set()
         cursor: str | None = request.profile.id
         while cursor is not None:
@@ -193,7 +234,6 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     status=422,
                 )
             cursor = current.extends
-        # Validate existing child profiles that extend this profile
         for child in candidate.values():
             if child.extends == request.profile.id and child.node_kind != request.profile.node_kind:
                 raise ActionError(
@@ -206,15 +246,18 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         self._publish()
         return request.profile
 
-    @action(title="Save hardware mixin", min_tier="plan_only")
+    @action(title="Save hardware mixin", min_tier="full_operator")
     async def upsert_mixin(self, request: UpsertMixinInput) -> HardwareMixin:
         """Create or update a reusable hardware or role mixin."""
+        await self.reload_from_db()
         self._mixins[request.mixin.id] = request.mixin
         await self.runtime.db.kv_put("mixins", request.mixin.id, request.mixin.model_dump(mode="json"))
         self._publish()
         return request.mixin
 
-    def _resolve_for_node(self, node_id: str) -> tuple[ResolvedProfile, str]:
+    async def _resolve_for_node(self, node_id: str) -> tuple[ResolvedProfile, str]:
+        await self._topology.reload_from_db()
+        await self.reload_from_db()
         node = self._topology.committed.node_map().get(node_id)
         if node is None:
             raise ActionError(f"unknown node {node_id!r}", status=404)
@@ -239,7 +282,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @action(title="Preview USB provisioning bundle", query=True, min_tier="plan_only")
     async def preview_usb_bundle(self, request: BuildUsbBundleInput) -> ProvisioningBundle:
         """Render a dry-run USB provisioning bundle with a synthetic preview ticket (mints no token)."""
-        resolved, node_id = self._resolve_for_node(request.node_id)
+        resolved, node_id = await self._resolve_for_node(request.node_id)
         node = self._topology.committed.node_map()[node_id]
         ticket = EnrollmentTicket(
             token_id="preview-only-token",
@@ -257,7 +300,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @action(title="Build USB provisioning bundle", confirm=True, min_tier="full_operator")
     async def build_usb_bundle(self, request: BuildUsbBundleInput) -> ProvisioningBundle:
         """Compile and verify a zero-secret USB bundle, then persist its hashed single-use token."""
-        resolved, node_id = self._resolve_for_node(request.node_id)
+        resolved, node_id = await self._resolve_for_node(request.node_id)
         node = self._topology.committed.node_map()[node_id]
         now = time.time()
         token_id = f"enr-{secrets.token_hex(8)}"
@@ -283,37 +326,25 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         )
         return bundle
 
-    @action(title="Redeem USB enrollment token", min_tier="full_operator")
-    async def redeem_enrollment(self, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:
-        """Verify and atomically burn a single-use enrollment token during first-boot registration."""
+    async def redeem_enrollment_token(self, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:
+        """Atomically verify and burn a single-use enrollment token from `POST /api/enroll`."""
         token_hash = hashlib.sha256(request.one_time_token.encode("utf-8")).hexdigest()
-        row = await self.runtime.db.fetch_one(
-            "SELECT token_id, node_id, expires_at, consumed_at, revoked_at FROM enrollment_tokens WHERE token_hash = ?",
-            (token_hash,),
-        )
-        if row is None:
-            raise ActionError("invalid enrollment token", status=403)
-        if str(row["node_id"]) != request.node_id:
-            raise ActionError("enrollment token is bound to a different node", status=403)
-        if row["revoked_at"] is not None:
-            raise ActionError("enrollment token has been revoked", status=403)
-        if row["consumed_at"] is not None:
-            raise ActionError("enrollment token has already been used", status=403)
         now = time.time()
-        if float(row["expires_at"]) < now:
-            raise ActionError("enrollment token has expired", status=403)
-        updated = await self.runtime.db.execute_rowcount(
-            "UPDATE enrollment_tokens SET consumed_at = ? "
-            "WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-            (now, token_hash),
-        )
-        if updated != 1:
-            raise ActionError("enrollment token has already been consumed", status=403)
-        resolved, _node_id = self._resolve_for_node(request.node_id)
+        try:
+            token_id, stored_wg = await self.runtime.db.consume_enrollment_atomic(
+                token_hash=token_hash,
+                node_id=request.node_id,
+                now=now,
+                wireguard_public_key=request.wireguard_public_key,
+            )
+        except EnrollmentError as error:
+            raise ActionError(error.message, status=error.status) from error
+        resolved, _node_id = await self._resolve_for_node(request.node_id)
         return EnrollmentRedeemResult(
-            token_id=str(row["token_id"]),
+            token_id=token_id,
             node_id=request.node_id,
             consumed_at=now,
+            wireguard_public_key_stored=stored_wg,
             resolved=resolved,
         )
 

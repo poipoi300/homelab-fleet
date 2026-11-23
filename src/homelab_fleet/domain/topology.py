@@ -200,6 +200,15 @@ class LinuxHostConfig(BaseModel):
 
     kind: Literal["linux_host"] = "linux_host"
     hostname: str = Field(min_length=1, json_schema_extra=ui(format="code", group="Identity"))
+    host_node_id: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="code",
+            group="Placement",
+            advanced=True,
+            help="Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM.",
+        ),
+    )
     os_family: Literal["arch", "ubuntu", "debian", "raspbian"] = Field(
         default="ubuntu", json_schema_extra=ui(widget="select", group="Identity")
     )
@@ -700,6 +709,9 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
     "linux_host": (
         SocketSpec(id="nic", label="Ethernet NIC", kind="ethernet", direction="in", layer="physical"),
         SocketSpec(id="bmc", label="BMC", kind="manages_bmc", direction="in", layer="physical"),
+        SocketSpec(
+            id="hosted-on", label="Hosted on blade/hypervisor", kind="hosts_workload", direction="in", layer="apps"
+        ),
         SocketSpec(id="workloads", label="Hosted workloads", kind="hosts_workload", direction="out", layer="apps"),
         SocketSpec(id="wg-client", label="WireGuard peer", kind="wireguard_peer", direction="in", layer="network"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
@@ -864,10 +876,12 @@ class TopologyGraph(BaseModel):
                             f"must use hostname {expected!r} (or set custom_hostname=true)"
                         )
 
-        # Cross-node reference validation (`host_node_id`, `bmc_node_id`, `target_node_id`)
+        # Cross-node reference validation (`host_node_id`, `bmc_node_id`, `target_node_id`, and cycle check)
         for node in self.nodes:
             host_ref = getattr(node.config, "host_node_id", None)
             if isinstance(host_ref, str):
+                if host_ref == node.id:
+                    raise ValueError(f"node {node.id!r} cannot set host_node_id to itself")
                 host_node = nodes_by_id.get(host_ref)
                 if host_node is None:
                     raise ValueError(f"node {node.id!r} references missing host_node_id {host_ref!r}")
@@ -875,17 +889,40 @@ class TopologyGraph(BaseModel):
                     raise ValueError(
                         f"node {node.id!r} host_node_id {host_ref!r} must be a host kind, got {host_node.kind!r}"
                     )
+                # Reject host_node_id hosting cycles (e.g., VM A -> VM B -> VM A)
+                visited_hosts = {node.id}
+                cursor_host: FleetNode | None = host_node
+                while cursor_host is not None:
+                    if cursor_host.id in visited_hosts:
+                        raise ValueError(f"hosting cycle detected involving {node.id!r} and {cursor_host.id!r}")
+                    visited_hosts.add(cursor_host.id)
+                    parent_ref = getattr(cursor_host.config, "host_node_id", None)
+                    cursor_host = nodes_by_id.get(parent_ref) if isinstance(parent_ref, str) else None
             if isinstance(node.config, TrueNasBladeConfig) and node.config.bmc_node_id is not None:
                 bmc_node = nodes_by_id.get(node.config.bmc_node_id)
-                if bmc_node is None or bmc_node.kind != "ipmi_bmc":
+                if bmc_node is None or not isinstance(bmc_node.config, IpmiBmcConfig):
                     raise ValueError(
                         f"blade {node.id!r} references invalid or missing bmc_node_id {node.config.bmc_node_id!r}"
+                    )
+                if bmc_node.config.target_node_id != node.id:
+                    raise ValueError(
+                        f"blade {node.id!r} references BMC {bmc_node.id!r}, "
+                        f"but {bmc_node.id!r} targets {bmc_node.config.target_node_id!r}"
                     )
             if isinstance(node.config, IpmiBmcConfig):
                 target_node = nodes_by_id.get(node.config.target_node_id)
                 if target_node is None or target_node.kind not in HOST_NODE_KINDS:
                     raise ValueError(
                         f"BMC {node.id!r} references invalid or missing target_node_id {node.config.target_node_id!r}"
+                    )
+                if (
+                    isinstance(target_node.config, TrueNasBladeConfig)
+                    and target_node.config.bmc_node_id is not None
+                    and target_node.config.bmc_node_id != node.id
+                ):
+                    raise ValueError(
+                        f"BMC {node.id!r} targets blade {target_node.id!r}, "
+                        f"which points at different BMC {target_node.config.bmc_node_id!r}"
                     )
 
         edge_ids: set[str] = set()

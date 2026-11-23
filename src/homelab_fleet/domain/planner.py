@@ -14,12 +14,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, ProfileError, resolve_profile
 from homelab_fleet.domain.rack import management_ip_of
 from homelab_fleet.domain.secrets import redact_sensitive
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
     AuthPolicyEdgeData,
+    BladeBayPlacement,
     CaddyProxyConfig,
     DependsOnEdgeData,
     DnsRecordEdgeData,
@@ -38,13 +40,18 @@ from homelab_fleet.domain.topology import (
     TopologyGraph,
     TrueNasBladeConfig,
     UniFiSwitchConfig,
+    WireGuardPeerEdgeData,
     WireGuardVpnConfig,
+    node_kind_defaults,
+    validate_hostname,
+    validate_ip,
 )
 from homelab_fleet.domain.ui import ui
 
 DiagnosticSeverity = Literal["error", "warning", "info"]
 RiskLevel = Literal["low", "medium", "high", "control_plane_critical"]
 StepOperation = Literal["create", "update", "delete", "start", "stop", "restart"]
+StepKind = NodeKind | Literal["rack"]
 
 _RISK_RANK: dict[RiskLevel, int] = {
     "low": 0,
@@ -58,7 +65,8 @@ _SPINE_KINDS: frozenset[NodeKind] = frozenset(
 )
 
 # Hosts come before network services hosted on them; DNS records expand before Caddy ingress cutover.
-_CREATE_STAGE_ORDER: dict[NodeKind, tuple[int, str]] = {
+_CREATE_STAGE_ORDER: dict[StepKind, tuple[int, str]] = {
+    "rack": (0, "physical-rack"),
     "gateway": (1, "physical-l2"),
     "unifi_switch": (1, "physical-l2"),
     "ipmi_bmc": (1, "physical-l2"),
@@ -73,8 +81,8 @@ _CREATE_STAGE_ORDER: dict[NodeKind, tuple[int, str]] = {
     "caddy_proxy": (6, "ingress-auth"),
 }
 
-# Only physical/transport/hosting links form reachability paths (logical dns_record edges do not).
-_CONNECTIVITY_EDGE_KINDS: frozenset[str] = frozenset({"ethernet", "wireguard_peer", "hosts_workload", "manages_bmc"})
+# Physical underlay connectivity ONLY (excludes logical DNS, WireGuard overlay, and sideband BMC).
+_UNDERLAY_EDGE_KINDS: frozenset[str] = frozenset({"ethernet", "hosts_workload"})
 
 
 class PreflightDiagnostic(BaseModel):
@@ -121,7 +129,7 @@ class PlanStep(BaseModel):
 
     step_id: str = Field(json_schema_extra=ui(format="code"))
     node_id: str = Field(json_schema_extra=ui(format="code"))
-    node_kind: NodeKind
+    node_kind: StepKind
     driver: str = Field(json_schema_extra=ui(format="code"))
     operation: StepOperation = Field(json_schema_extra=ui(format="badge"))
     risk: RiskLevel = Field(
@@ -222,11 +230,11 @@ def _upstream_ports_of(node: FleetNode) -> set[int] | None:
 
 
 def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[str]], list[str]]:
-    """Build the undirected connectivity subgraph strictly over `lifecycle == 'live'` nodes."""
+    """Build the undirected physical underlay connectivity subgraph strictly over `lifecycle == 'live'` nodes."""
     live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
     adjacency: dict[str, set[str]] = {node_id: set() for node_id in live_ids}
     for edge in graph.edges:
-        if edge.data.kind not in _CONNECTIVITY_EDGE_KINDS:
+        if edge.data.kind not in _UNDERLAY_EDGE_KINDS:
             continue
         if edge.source_node in live_ids and edge.target_node in live_ids:
             adjacency[edge.source_node].add(edge.target_node)
@@ -247,7 +255,7 @@ def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[st
 
 
 def reachable_live_nodes(graph: TopologyGraph) -> set[str]:
-    """Return all live node IDs reachable from live hub/operator roots."""
+    """Return all live node IDs reachable from live hub/operator roots over the physical underlay."""
     _live_ids, adjacency, roots = _live_connectivity(graph)
     visited: set[str] = set()
     queue: deque[str] = deque(roots)
@@ -263,7 +271,7 @@ def reachable_live_nodes(graph: TopologyGraph) -> set[str]:
 
 
 def find_cut_vertices(graph: TopologyGraph) -> list[str]:
-    """Identify articulation points (single points of failure) in the live connectivity subgraph."""
+    """Identify articulation points (single points of failure) in the live underlay connectivity subgraph."""
     _live_ids, adjacency, roots = _live_connectivity(graph)
     start_nodes = roots or sorted(adjacency)
 
@@ -299,7 +307,45 @@ def find_cut_vertices(graph: TopologyGraph) -> list[str]:
     return sorted(articulation)
 
 
-def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic]:
+def _effective_profile_values(
+    node: FleetNode,
+    profiles: Mapping[str, NodeProfile] | None,
+    mixins: Mapping[str, HardwareMixin] | None,
+) -> tuple[dict[str, JsonValue], str | None]:
+    """Resolve effective profile + override + param values for preflight verification."""
+    if node.profile_id and profiles is not None and node.profile_id in profiles:
+        try:
+            resolved = resolve_profile(
+                node.profile_id,
+                profiles,
+                mixins or {},
+                mixin_ids=node.mixins,
+                overrides=node.overrides,
+                params=node.params,
+                node_id=node.id,
+                defaults=node_kind_defaults(node.kind),
+            )
+            return resolved.values, None
+        except (ProfileError, ValueError) as error:
+            return {}, str(error)
+
+    merged: dict[str, JsonValue] = dict(node.overrides)
+    if "mgmt_ip" in node.params and "management_ip" not in merged:
+        merged["management_ip"] = node.params["mgmt_ip"]
+    if "management_ip" in node.params and "management_ip" not in merged:
+        merged["management_ip"] = node.params["management_ip"]
+    if "hostname" in node.params and "hostname" not in merged:
+        merged["hostname"] = node.params["hostname"]
+    return merged, None
+
+
+def _preflight(
+    current: TopologyGraph,
+    draft: Draft,
+    *,
+    profiles: Mapping[str, NodeProfile] | None = None,
+    mixins: Mapping[str, HardwareMixin] | None = None,
+) -> list[PreflightDiagnostic]:
     graph = draft.graph
     nodes = graph.node_map()
     diagnostics: list[PreflightDiagnostic] = []
@@ -316,7 +362,7 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
             )
         )
 
-    # 1. IP collisions and gateway LAN CIDR checks (outside LAN CIDR is an error per SPEC)
+    # 1. IP collisions, gateway LAN CIDR checks, and resolved profile/override/param consistency
     lan_networks = [
         ipaddress.ip_network(node.config.lan_cidr, strict=False)
         for node in graph.nodes
@@ -326,25 +372,87 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
     for node in graph.nodes:
         if node.lifecycle == "decommissioned":
             continue
-        ip_text = management_ip_of(node)
-        if ip_text is None:
-            continue
-        ip_owners[ip_text].append(node.id)
-        if lan_networks:
-            addr = ipaddress.ip_address(ip_text)
-            if not any(addr in net for net in lan_networks):
+        effective_values, prof_error = _effective_profile_values(node, profiles, mixins)
+        if prof_error is not None:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="PROFILE_RESOLUTION_ERROR",
+                    severity="error",
+                    message=f"Node {node.id!r} profile resolution failed: {prof_error}",
+                    node_ids=[node.id],
+                )
+            )
+
+        ip_candidates: list[str] = []
+        cfg_ip = management_ip_of(node)
+        if cfg_ip is not None:
+            ip_candidates.append(cfg_ip)
+        prof_ip_raw = effective_values.get("management_ip")
+        if isinstance(prof_ip_raw, str) and prof_ip_raw.strip():
+            try:
+                prof_ip = validate_ip(prof_ip_raw)
+                if prof_ip not in ip_candidates:
+                    ip_candidates.append(prof_ip)
+            except ValueError:
                 diagnostics.append(
                     PreflightDiagnostic(
-                        code="IP_OUTSIDE_LAN_CIDR",
+                        code="INVALID_PROFILE_VALUE",
                         severity="error",
-                        message=f"Node {node.id!r} IP {ip_text} is outside declared gateway LAN CIDR(s).",
+                        message=f"Node {node.id!r} resolved profile management_ip {prof_ip_raw!r} is not a valid IP.",
                         node_ids=[node.id],
                     )
                 )
 
+        prof_host = effective_values.get("hostname")
+        if isinstance(prof_host, str) and prof_host.strip():
+            try:
+                clean_host = validate_hostname(prof_host)
+            except ValueError as error:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="INVALID_PROFILE_VALUE",
+                        severity="error",
+                        message=f"Node {node.id!r} resolved profile hostname invalid: {error}",
+                        node_ids=[node.id],
+                    )
+                )
+            else:
+                if (
+                    isinstance(node.config, TrueNasBladeConfig)
+                    and not node.config.custom_hostname
+                    and isinstance(node.rack_placement, BladeBayPlacement)
+                ):
+                    expected = f"truenas-r{node.rack_placement.row}-c{node.rack_placement.col}"
+                    if clean_host != expected:
+                        diagnostics.append(
+                            PreflightDiagnostic(
+                                code="BLADE_HOSTNAME_MISMATCH",
+                                severity="error",
+                                message=(
+                                    f"Node {node.id!r} resolved profile hostname {clean_host!r} "
+                                    f"does not match bay convention {expected!r}."
+                                ),
+                                node_ids=[node.id],
+                            )
+                        )
+
+        for ip_text in ip_candidates:
+            ip_owners[ip_text].append(node.id)
+            if lan_networks:
+                addr = ipaddress.ip_address(ip_text)
+                if not any(addr in net for net in lan_networks):
+                    diagnostics.append(
+                        PreflightDiagnostic(
+                            code="IP_OUTSIDE_LAN_CIDR",
+                            severity="error",
+                            message=f"Node {node.id!r} IP {ip_text} is outside declared gateway LAN CIDR(s).",
+                            node_ids=[node.id],
+                        )
+                    )
+
     for ip_text, owners in sorted(ip_owners.items()):
         independent: list[str] = []
-        for owner_id in owners:
+        for owner_id in sorted(set(owners)):
             host_ref = getattr(nodes[owner_id].config, "host_node_id", None)
             if host_ref is not None and host_ref in owners:
                 continue
@@ -354,8 +462,8 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
                 PreflightDiagnostic(
                     code="DUPLICATE_IP",
                     severity="error",
-                    message=f"IP address {ip_text} is claimed by multiple nodes: {', '.join(sorted(independent))}.",
-                    node_ids=sorted(independent),
+                    message=f"IP address {ip_text} is claimed by multiple nodes: {', '.join(independent)}.",
+                    node_ids=independent,
                 )
             )
 
@@ -497,25 +605,32 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
                 )
             )
         if edge.data.auth_required:
-            covered = any(
-                isinstance(auth.data, AuthPolicyEdgeData)
-                and _domain_matches(edge.data.hostname, auth.data.domain_pattern)
+            matching_policies = [
+                auth.data
                 for auth in auth_edges
+                if isinstance(auth.data, AuthPolicyEdgeData)
+                and _domain_matches(edge.data.hostname, auth.data.domain_pattern)
+            ]
+            # Exact-host bypass overrides wildcard rules; only non-bypass policies satisfy auth_required.
+            exact_bypass = any(
+                pol.domain_pattern.lower() == edge.data.hostname.lower() and pol.policy == "bypass"
+                for pol in matching_policies
             )
-            if not covered:
+            enforced = any(pol.policy != "bypass" for pol in matching_policies) and not exact_bypass
+            if not enforced:
                 diagnostics.append(
                     PreflightDiagnostic(
                         code="MISSING_AUTH_POLICY",
                         severity="error",
                         message=(
-                            f"Caddy route {edge.data.hostname!r} requires auth but has no matching Authelia policy."
+                            f"Caddy route {edge.data.hostname!r} requires auth but has no enforcing Authelia policy."
                         ),
                         node_ids=[edge.source_node, target.id],
                         edge_ids=[edge.id],
                     )
                 )
 
-    # 5. Control-plane reachability: refuse changes that delete the hub or strand live nodes
+    # 5. Physical underlay control-plane reachability: every live node must be reachable from a live hub
     current_hubs = {node.id for node in current.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
     draft_hubs = {node.id for node in graph.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
     if current_hubs and not draft_hubs:
@@ -528,16 +643,15 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
             )
         )
 
-    before_reachable = reachable_live_nodes(current)
     after_reachable = reachable_live_nodes(graph)
     draft_live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
-    stranded = sorted((before_reachable & draft_live_ids) - after_reachable)
+    stranded = sorted(draft_live_ids - after_reachable)
     if stranded:
         diagnostics.append(
             PreflightDiagnostic(
                 code="CONTROL_PLANE_STRANDED",
                 severity="error",
-                message=(f"Draft strands live node(s) unreachable from the control-plane hub: {', '.join(stranded)}."),
+                message=(f"Live node(s) have no underlay path from the control-plane hub: {', '.join(stranded)}."),
                 node_ids=stranded,
             )
         )
@@ -615,7 +729,6 @@ def _classify_risk(
 ) -> RiskLevel:
     candidates = [node for node in (before, after) if node is not None]
     assert candidates
-    # Never allow a draft to downgrade a critical/hub/cut-vertex node by editing its metadata.
     for node in candidates:
         if (
             node.kind in _SPINE_KINDS
@@ -668,12 +781,27 @@ def _step_for(
     )
 
 
+def _has_path(deps: Mapping[str, set[str]], start: str, target: str) -> bool:
+    """Return True if `target` is reachable from `start` following dependency edges `u -> dep`."""
+    visited: set[str] = set()
+    stack = [start]
+    while stack:
+        current = stack.pop()
+        if current == target:
+            return True
+        if current in visited:
+            continue
+        visited.add(current)
+        stack.extend(deps.get(current, ()))
+    return False
+
+
 def _step_dependencies(
     steps_by_node: Mapping[str, PlanStep],
     current: TopologyGraph,
     target: TopologyGraph,
 ) -> dict[str, set[str]]:
-    """Derive real step dependencies from graph edges and expand-before-contract rules."""
+    """Derive real step dependencies from graph edges and cycle-safe expand-before-contract rules."""
     deps: dict[str, set[str]] = {step.step_id: set() for step in steps_by_node.values()}
 
     def add_dep(before_node: str, after_node: str) -> None:
@@ -691,16 +819,22 @@ def _step_dependencies(
             continue
         if src_step.operation == "delete" or dst_step.operation == "delete":
             continue
-        if isinstance(edge.data, (HostsWorkloadEdgeData, EthernetEdgeData, ManagesBmcEdgeData)):
+        if isinstance(
+            edge.data,
+            (
+                HostsWorkloadEdgeData,
+                EthernetEdgeData,
+                ManagesBmcEdgeData,
+                DnsRecordEdgeData,
+                AuthPolicyEdgeData,
+                WireGuardPeerEdgeData,
+            ),
+        ):
             add_dep(edge.source_node, edge.target_node)
-        elif isinstance(edge.data, DependsOnEdgeData):
-            # source depends on target -> target must exist before source
+        elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
+            # source depends on target (or caddy proxies to target) -> target runs before source
             add_dep(edge.target_node, edge.source_node)
-        elif isinstance(edge.data, DnsRecordEdgeData):
-            # DNS record exists before ingress cutover
-            add_dep(edge.source_node, edge.target_node)
 
-    # Also honor explicit `host_node_id` on created/updated workloads
     for node in target.nodes:
         host_ref = getattr(node.config, "host_node_id", None)
         if isinstance(host_ref, str):
@@ -718,30 +852,32 @@ def _step_dependencies(
         if src_step.operation == "delete" and dst_step.operation == "delete":
             if isinstance(edge.data, (HostsWorkloadEdgeData, EthernetEdgeData, ManagesBmcEdgeData)):
                 add_dep(edge.target_node, edge.source_node)
-            elif isinstance(edge.data, DependsOnEdgeData):
+            elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
                 add_dep(edge.source_node, edge.target_node)
 
-    # 3. Expand-before-contract: creates complete before critical spine updates or any deletes
+    # 3. Expand-before-contract: creates finish before critical spine updates / deletes unless transitive dep exists
     create_steps = [step for step in steps_by_node.values() if step.operation == "create"]
     for step in steps_by_node.values():
         if step.operation == "delete":
             for created in create_steps:
-                deps[step.step_id].add(created.step_id)
+                if not _has_path(deps, created.step_id, step.step_id):
+                    deps[step.step_id].add(created.step_id)
         elif step.operation == "update" and step.risk == "control_plane_critical":
             for created in create_steps:
-                if created.node_id != step.node_id and created.step_id not in deps:
+                if created.step_id == step.step_id:
                     continue
-                # Avoid cycles if a newly created node depends on the updated node.
-                if step.step_id not in deps[created.step_id]:
+                if not _has_path(deps, created.step_id, step.step_id):
                     deps[step.step_id].add(created.step_id)
 
     return deps
 
 
-def _toposort_layers(steps: list[PlanStep], deps: Mapping[str, set[str]]) -> list[list[PlanStep]]:
-    """Group steps into topologically valid execution waves using Kahn's algorithm."""
+def _toposort_layers(
+    steps: list[PlanStep], deps: Mapping[str, set[str]]
+) -> tuple[list[list[PlanStep]], list[PlanStep]]:
+    """Group steps into topologically valid execution waves using Kahn's algorithm; return cyclic leftovers."""
     if not steps:
-        return []
+        return [], []
     by_id = {step.step_id: step for step in steps}
     remaining_deps: dict[str, set[str]] = {
         step.step_id: {dep for dep in deps.get(step.step_id, set()) if dep in by_id} for step in steps
@@ -767,7 +903,6 @@ def _toposort_layers(steps: list[PlanStep], deps: Mapping[str, set[str]]) -> lis
     ordered_waves: list[list[PlanStep]] = []
     placed: set[str] = set()
     while ready_heap:
-        # Drain all currently ready steps sharing the same (phase_group, stage_num) into one wave.
         first_key, first_id = heapq.heappop(ready_heap)
         wave_group = (first_key[0], first_key[1])
         wave_ids = [first_id]
@@ -790,22 +925,21 @@ def _toposort_layers(steps: list[PlanStep], deps: Mapping[str, set[str]]) -> lis
                 if not remaining_deps[child] and child not in placed:
                     heapq.heappush(ready_heap, (sort_key(by_id[child]), child))
 
-    # Defensive fallback if a dependency cycle exists in user-authored depends_on edges
     leftover = [by_id[sid] for sid in sorted(set(by_id) - placed)]
-    if leftover:
-        ordered_waves.append(leftover)
-    return ordered_waves
+    return ordered_waves, leftover
 
 
 def build_plan(
     current: TopologyGraph,
     draft: Draft,
     *,
+    profiles: Mapping[str, NodeProfile] | None = None,
+    mixins: Mapping[str, HardwareMixin] | None = None,
     observed_node_states: Mapping[str, str] | None = None,
     now: float | None = None,
 ) -> ExecutionPlan:
     """Compile a deterministic, reachability-aware execution plan from `current` to `draft`."""
-    diagnostics = _preflight(current, draft)
+    diagnostics = _preflight(current, draft, profiles=profiles, mixins=mixins)
     cuts_before = set(find_cut_vertices(current))
     cuts_after = set(find_cut_vertices(draft.graph))
     cut_set = cuts_before | cuts_after
@@ -816,7 +950,7 @@ def build_plan(
     before_edges = current.edge_map()
     after_edges = draft.graph.edge_map()
 
-    config_owning_edge_kinds = {"ethernet", "http_upstream", "auth_policy", "dns_record", "wireguard_peer"}
+    # Track ALL edge changes (never drop hosts_workload, manages_bmc, or depends_on mutations).
     edge_changes_by_node: dict[str, list[FieldChange]] = defaultdict(list)
     for edge_id in sorted(set(before_edges) | set(after_edges)):
         b_edge = before_edges.get(edge_id)
@@ -825,9 +959,10 @@ def build_plan(
             continue
         ref_edge = a_edge or b_edge
         assert ref_edge is not None
-        if ref_edge.data.kind not in config_owning_edge_kinds:
-            continue
-        edge_changes_by_node[ref_edge.source_node].append(
+        owner_node_id = ref_edge.source_node
+        if owner_node_id not in after_nodes and ref_edge.target_node in after_nodes:
+            owner_node_id = ref_edge.target_node
+        edge_changes_by_node[owner_node_id].append(
             FieldChange(
                 field=f"edge:{edge_id}",
                 before=_redact(b_edge.model_dump(mode="json")) if b_edge else None,
@@ -880,16 +1015,62 @@ def build_plan(
             cut_set,
         )
 
+    # Track rack metadata/geometry changes explicitly so rack edits are never silent 0-step plans
+    before_racks = {rack.id: rack for rack in current.racks}
+    after_racks = {rack.id: rack for rack in draft.graph.racks}
+    for rack_id in sorted(set(before_racks) | set(after_racks)):
+        b_rack = before_racks.get(rack_id)
+        a_rack = after_racks.get(rack_id)
+        if b_rack == a_rack:
+            continue
+        op: StepOperation = "create" if b_rack is None else ("delete" if a_rack is None else "update")
+        steps_by_node[f"rack:{rack_id}"] = PlanStep(
+            step_id=f"{op}-rack-{rack_id}",
+            node_id=rack_id,
+            node_kind="rack",
+            driver="rack",
+            operation=op,
+            risk="medium",
+            summary=f"{op.capitalize()} rack {rack_id}",
+            changes=[
+                FieldChange(
+                    field="rack",
+                    before=b_rack.model_dump(mode="json") if b_rack else None,
+                    after=a_rack.model_dump(mode="json") if a_rack else None,
+                )
+            ],
+            rollback=RollbackSpec(strategy="restore_previous_config", notes="Restore prior rack geometry."),
+            verification=VerificationSpec(check_kind="driver_observe", target=rack_id, timeout_s=15),
+        )
+
     step_list = list(steps_by_node.values())
     deps = _step_dependencies(steps_by_node, current, draft.graph)
-    waves = _toposort_layers(step_list, deps)
+    waves, cyclic_leftover = _toposort_layers(step_list, deps)
+    if cyclic_leftover:
+        cycle_nodes = [step.node_id for step in cyclic_leftover]
+        diagnostics.append(
+            PreflightDiagnostic(
+                code="DEPENDENCY_CYCLE",
+                severity="error",
+                message=(
+                    f"Execution plan contains a cyclic dependency among step(s): "
+                    f"{', '.join(step.step_id for step in cyclic_leftover)}."
+                ),
+                node_ids=cycle_nodes,
+            )
+        )
+        waves.append(cyclic_leftover)
 
     phases: list[ExecutionPhase] = []
+    cycle_step_ids = {step.step_id for step in cyclic_leftover}
     for phase_order, wave_steps in enumerate(waves, start=1):
         has_critical = any(step.risk == "control_plane_critical" for step in wave_steps)
+        is_cycle_wave = bool(cycle_step_ids) and all(step.step_id in cycle_step_ids for step in wave_steps)
         first = wave_steps[0]
         _stage_num, stage_name = _CREATE_STAGE_ORDER[first.node_kind]
-        if first.operation == "delete":
+        if is_cycle_wave:
+            phase_slug = "blocked-dependency-cycle"
+        elif first.operation == "delete":
             phase_slug = f"teardown-{stage_name}"
         elif first.operation == "update" and has_critical:
             phase_slug = f"contract-{stage_name}"
@@ -919,7 +1100,7 @@ def build_plan(
                 phase_id=f"phase-{phase_order}-{phase_slug}",
                 title=phase_slug.replace("-", " ").title(),
                 order=phase_order,
-                parallel_safe=not has_critical and len(wired) > 1,
+                parallel_safe=not has_critical and not is_cycle_wave and len(wired) > 1,
                 steps=wired,
             )
         )

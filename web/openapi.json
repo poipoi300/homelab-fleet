@@ -340,7 +340,7 @@
       },
       "AuditEntry": {
         "additionalProperties": false,
-        "description": "One recorded UI, API, CLI, or MCP invocation.",
+        "description": "One recorded UI, API, CLI, enroll, or MCP invocation.",
         "properties": {
           "action": {
             "title": "Action",
@@ -1421,12 +1421,18 @@
           "token_id": {
             "title": "Token Id",
             "type": "string"
+          },
+          "wireguard_public_key_stored": {
+            "default": false,
+            "title": "Wireguard Public Key Stored",
+            "type": "boolean"
           }
         },
         "required": [
           "token_id",
           "node_id",
           "consumed_at",
+          "wireguard_public_key_stored",
           "resolved"
         ],
         "title": "EnrollmentRedeemResult",
@@ -2429,6 +2435,23 @@
               "group": "Config Sync"
             }
           },
+          "host_node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Node Id",
+            "x-ui": {
+              "advanced": true,
+              "format": "code",
+              "group": "Placement",
+              "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+            }
+          },
           "hostname": {
             "minLength": 1,
             "title": "Hostname",
@@ -2547,12 +2570,6 @@
             "x-ui": {
               "bind": "draft"
             }
-          },
-          "issued_by": {
-            "default": "operator",
-            "minLength": 1,
-            "title": "Issued By",
-            "type": "string"
           }
         },
         "required": [
@@ -2797,22 +2814,30 @@
             }
           },
           "node_kind": {
-            "enum": [
-              "gateway",
-              "unifi_switch",
-              "linux_host",
-              "truenas_blade",
-              "ipmi_bmc",
-              "pihole_dns",
-              "caddy_proxy",
-              "authelia_auth",
-              "wireguard_vpn",
-              "docker_stack",
-              "app_service",
-              "t3_environment"
+            "anyOf": [
+              {
+                "enum": [
+                  "gateway",
+                  "unifi_switch",
+                  "linux_host",
+                  "truenas_blade",
+                  "ipmi_bmc",
+                  "pihole_dns",
+                  "caddy_proxy",
+                  "authelia_auth",
+                  "wireguard_vpn",
+                  "docker_stack",
+                  "app_service",
+                  "t3_environment"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "rack",
+                "type": "string"
+              }
             ],
-            "title": "Node Kind",
-            "type": "string"
+            "title": "Node Kind"
           },
           "operation": {
             "enum": [
@@ -4726,6 +4751,48 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/enroll": {
+      "post": {
+        "description": "Token-authenticated bootstrap endpoint for booting nodes redeeming USB enrollment tickets.",
+        "operationId": "enroll_node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemEnrollmentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentRedeemResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Enroll Node",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
     "/api/health": {
       "get": {
         "operationId": "health",
@@ -5344,7 +5411,7 @@
     },
     "/api/services/planner/actions/apply": {
       "post": {
-        "description": "Validate preflight invariants, verify risk/approval gates, and commit the staged draft.",
+        "description": "Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft.",
         "operationId": "planner_apply",
         "requestBody": {
           "content": {
@@ -5628,48 +5695,6 @@
           }
         },
         "summary": "Preview USB provisioning bundle",
-        "tags": [
-          "profiles"
-        ]
-      }
-    },
-    "/api/services/profiles/actions/redeem-enrollment": {
-      "post": {
-        "description": "Verify and atomically burn a single-use enrollment token during first-boot registration.",
-        "operationId": "profiles_redeem_enrollment",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RedeemEnrollmentInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EnrollmentRedeemResult"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Redeem USB enrollment token",
         "tags": [
           "profiles"
         ]

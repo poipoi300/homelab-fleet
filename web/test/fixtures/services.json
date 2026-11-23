@@ -1024,6 +1024,24 @@
                     "group": "Config Sync"
                   }
                 },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -2891,6 +2909,24 @@
                     "group": "Config Sync"
                   }
                 },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -4681,6 +4717,24 @@
                   "title": "Arcus Profile",
                   "x-ui": {
                     "group": "Config Sync"
+                  }
+                },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
                   }
                 },
                 "hostname": {
@@ -6510,6 +6564,24 @@
                     "group": "Config Sync"
                   }
                 },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -8316,6 +8388,24 @@
                   "title": "Arcus Profile",
                   "x-ui": {
                     "group": "Config Sync"
+                  }
+                },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
                   }
                 },
                 "hostname": {
@@ -10459,6 +10549,24 @@
                     "group": "Config Sync"
                   }
                 },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -12032,6 +12140,24 @@
                     "group": "Config Sync"
                   }
                 },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -13564,6 +13690,24 @@
                   "title": "Arcus Profile",
                   "x-ui": {
                     "group": "Config Sync"
+                  }
+                },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
                   }
                 },
                 "hostname": {
@@ -15461,6 +15605,24 @@
               "title": "Arcus Profile",
               "x-ui": {
                 "group": "Config Sync"
+              }
+            },
+            "host_node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Host Node Id",
+              "x-ui": {
+                "advanced": true,
+                "format": "code",
+                "group": "Placement",
+                "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
               }
             },
             "hostname": {
@@ -17766,177 +17928,6 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Verify and atomically burn a single-use enrollment token during first-boot registration.",
-        "id": "redeem-enrollment",
-        "input_schema": {
-          "additionalProperties": false,
-          "properties": {
-            "node_id": {
-              "minLength": 1,
-              "title": "Node Id",
-              "type": "string"
-            },
-            "one_time_token": {
-              "minLength": 16,
-              "title": "One Time Token",
-              "type": "string"
-            },
-            "wireguard_public_key": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Wireguard Public Key"
-            }
-          },
-          "required": [
-            "node_id",
-            "one_time_token"
-          ],
-          "title": "RedeemEnrollmentInput",
-          "type": "object"
-        },
-        "interactive_only": false,
-        "min_tier": "full_operator",
-        "output_schema": {
-          "$defs": {
-            "JsonValue": {},
-            "ProvenanceEntry": {
-              "additionalProperties": false,
-              "description": "Origin of one resolved field value.",
-              "properties": {
-                "layer_kind": {
-                  "enum": [
-                    "default",
-                    "profile",
-                    "mixin",
-                    "override"
-                  ],
-                  "title": "Layer Kind",
-                  "type": "string"
-                },
-                "path": {
-                  "title": "Path",
-                  "type": "string"
-                },
-                "source_id": {
-                  "title": "Source Id",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path",
-                "layer_kind",
-                "source_id"
-              ],
-              "title": "ProvenanceEntry",
-              "type": "object"
-            },
-            "ResolvedProfile": {
-              "additionalProperties": false,
-              "description": "Concrete merged configuration plus per-field provenance chain.",
-              "properties": {
-                "applied_mixins": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "title": "Applied Mixins",
-                  "type": "array"
-                },
-                "chain": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "title": "Chain",
-                  "type": "array"
-                },
-                "node_kind": {
-                  "enum": [
-                    "gateway",
-                    "unifi_switch",
-                    "linux_host",
-                    "truenas_blade",
-                    "ipmi_bmc",
-                    "pihole_dns",
-                    "caddy_proxy",
-                    "authelia_auth",
-                    "wireguard_vpn",
-                    "docker_stack",
-                    "app_service",
-                    "t3_environment"
-                  ],
-                  "title": "Node Kind",
-                  "type": "string"
-                },
-                "profile_id": {
-                  "title": "Profile Id",
-                  "type": "string"
-                },
-                "provenance": {
-                  "items": {
-                    "$ref": "#/$defs/ProvenanceEntry"
-                  },
-                  "title": "Provenance",
-                  "type": "array"
-                },
-                "values": {
-                  "additionalProperties": {
-                    "$ref": "#/$defs/JsonValue"
-                  },
-                  "title": "Values",
-                  "type": "object"
-                }
-              },
-              "required": [
-                "profile_id",
-                "node_kind",
-                "chain",
-                "applied_mixins",
-                "values",
-                "provenance"
-              ],
-              "title": "ResolvedProfile",
-              "type": "object"
-            }
-          },
-          "additionalProperties": false,
-          "properties": {
-            "consumed_at": {
-              "title": "Consumed At",
-              "type": "number"
-            },
-            "node_id": {
-              "title": "Node Id",
-              "type": "string"
-            },
-            "resolved": {
-              "$ref": "#/$defs/ResolvedProfile"
-            },
-            "token_id": {
-              "title": "Token Id",
-              "type": "string"
-            }
-          },
-          "required": [
-            "token_id",
-            "node_id",
-            "consumed_at",
-            "resolved"
-          ],
-          "title": "EnrollmentRedeemResult",
-          "type": "object"
-        },
-        "query": false,
-        "title": "Redeem USB enrollment token"
-      },
-      {
-        "confirm": false,
-        "danger": false,
         "description": "Compute concrete config and per-field provenance for a profile + mixins + overrides.",
         "id": "resolve",
         "input_schema": {
@@ -18225,7 +18216,7 @@
           "type": "object"
         },
         "interactive_only": false,
-        "min_tier": "plan_only",
+        "min_tier": "full_operator",
         "output_schema": {
           "$defs": {
             "JsonValue": {}
@@ -18376,7 +18367,7 @@
           "type": "object"
         },
         "interactive_only": false,
-        "min_tier": "plan_only",
+        "min_tier": "full_operator",
         "output_schema": {
           "$defs": {
             "JsonValue": {}
@@ -18641,7 +18632,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Validate preflight invariants, verify risk/approval gates, and commit the staged draft.",
+        "description": "Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft.",
         "id": "apply",
         "input_schema": {
           "additionalProperties": false,
@@ -18729,12 +18720,6 @@
               "x-ui": {
                 "bind": "draft"
               }
-            },
-            "issued_by": {
-              "default": "operator",
-              "minLength": 1,
-              "title": "Issued By",
-              "type": "string"
             }
           },
           "required": [
@@ -18900,22 +18885,30 @@
                   }
                 },
                 "node_kind": {
-                  "enum": [
-                    "gateway",
-                    "unifi_switch",
-                    "linux_host",
-                    "truenas_blade",
-                    "ipmi_bmc",
-                    "pihole_dns",
-                    "caddy_proxy",
-                    "authelia_auth",
-                    "wireguard_vpn",
-                    "docker_stack",
-                    "app_service",
-                    "t3_environment"
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "gateway",
+                        "unifi_switch",
+                        "linux_host",
+                        "truenas_blade",
+                        "ipmi_bmc",
+                        "pihole_dns",
+                        "caddy_proxy",
+                        "authelia_auth",
+                        "wireguard_vpn",
+                        "docker_stack",
+                        "app_service",
+                        "t3_environment"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "const": "rack",
+                      "type": "string"
+                    }
                   ],
-                  "title": "Node Kind",
-                  "type": "string"
+                  "title": "Node Kind"
                 },
                 "operation": {
                   "enum": [
@@ -19448,22 +19441,30 @@
               }
             },
             "node_kind": {
-              "enum": [
-                "gateway",
-                "unifi_switch",
-                "linux_host",
-                "truenas_blade",
-                "ipmi_bmc",
-                "pihole_dns",
-                "caddy_proxy",
-                "authelia_auth",
-                "wireguard_vpn",
-                "docker_stack",
-                "app_service",
-                "t3_environment"
+              "anyOf": [
+                {
+                  "enum": [
+                    "gateway",
+                    "unifi_switch",
+                    "linux_host",
+                    "truenas_blade",
+                    "ipmi_bmc",
+                    "pihole_dns",
+                    "caddy_proxy",
+                    "authelia_auth",
+                    "wireguard_vpn",
+                    "docker_stack",
+                    "app_service",
+                    "t3_environment"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "const": "rack",
+                  "type": "string"
+                }
               ],
-              "title": "Node Kind",
-              "type": "string"
+              "title": "Node Kind"
             },
             "operation": {
               "enum": [
@@ -20702,6 +20703,24 @@
                   "title": "Arcus Profile",
                   "x-ui": {
                     "group": "Config Sync"
+                  }
+                },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
                   }
                 },
                 "hostname": {
@@ -22315,7 +22334,7 @@
           "$defs": {
             "AuditEntry": {
               "additionalProperties": false,
-              "description": "One recorded UI, API, CLI, or MCP invocation.",
+              "description": "One recorded UI, API, CLI, enroll, or MCP invocation.",
               "properties": {
                 "action": {
                   "title": "Action",
@@ -22414,7 +22433,7 @@
       "$defs": {
         "AuditEntry": {
           "additionalProperties": false,
-          "description": "One recorded UI, API, CLI, or MCP invocation.",
+          "description": "One recorded UI, API, CLI, enroll, or MCP invocation.",
           "properties": {
             "action": {
               "title": "Action",

@@ -14,7 +14,9 @@ from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
+from homelab_fleet.domain.topology import Draft
 from homelab_fleet.domain.ui import ui
+from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
@@ -60,7 +62,6 @@ class MintApprovalInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     draft_id: str = Field(json_schema_extra=ui(bind="draft"))
-    issued_by: str = Field(default="operator", min_length=1)
 
 
 class ApprovalReceipt(BaseModel):
@@ -104,9 +105,15 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
     State = PlannerState
     events = (PlanApplied,)
 
-    def __init__(self, runtime: Runtime, topology: TopologyService) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        topology: TopologyService,
+        profiles: ProfilesService | None = None,
+    ) -> None:
         super().__init__(runtime)
         self._topology = topology
+        self._profiles = profiles
         self._applied_count = 0
         self._apply_lock = asyncio.Lock()
 
@@ -114,11 +121,23 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
     async def start(self) -> None:
         self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
 
+    async def _build_plan_fresh(self, draft_id: str) -> tuple[Draft, ExecutionPlan]:
+        await self._topology.reload_from_db()
+        if self._profiles is not None:
+            await self._profiles.reload_from_db()
+        draft = self._topology.get_draft(draft_id)
+        plan = build_plan(
+            self._topology.committed,
+            draft,
+            profiles=self._profiles.profiles_map() if self._profiles is not None else None,
+            mixins=self._profiles.mixins_map() if self._profiles is not None else None,
+        )
+        return draft, plan
+
     @action(title="Run preflight plan", query=True, min_tier="read_only")
     async def simulate(self, request: SimulateInput) -> ExecutionPlan:
         """Simulate `fleet plan` against a staged draft without mutating live infrastructure."""
-        draft = self._topology.get_draft(request.draft_id)
-        plan = build_plan(self._topology.committed, draft)
+        _draft, plan = await self._build_plan_fresh(request.draft_id)
         self.set_state(PlannerState(last_plan=plan, applied_count=self._applied_count))
         return plan
 
@@ -130,13 +149,10 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             raise ActionError(
                 "human approval tokens must be minted interactively from UI or CLI, never MCP", status=403
             )
-        draft = self._topology.get_draft(request.draft_id)
-        plan = build_plan(self._topology.committed, draft)
+        _draft, plan = await self._build_plan_fresh(request.draft_id)
         if plan.blocked:
             raise ActionError("cannot approve a blocked plan with preflight errors", status=409)
-        issued_by = ctx.actor if ctx is not None and ctx.actor not in {"", "local"} else request.issued_by.strip()
-        if not issued_by:
-            raise ActionError("issued_by must not be blank", status=422)
+        issued_by = ctx.actor.strip() if ctx is not None and ctx.actor.strip() else "operator"
         now = time.time()
         raw_token = f"apr_{secrets.token_urlsafe(24)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
@@ -174,24 +190,29 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             raise ActionError("MCP caller cannot approve its own plan", status=403)
         return token_hash
 
-    async def _consume_approval_atomic(self, token_hash: str) -> None:
-        updated = await self.runtime.db.execute_rowcount(
-            "UPDATE approval_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
-            (time.time(), token_hash),
-        )
-        if updated != 1:
-            raise ActionError("approval token has already been consumed", status=403)
-
     @action(title="Apply staged draft", confirm=True, min_tier="apply_safe")
     async def apply(self, request: ApplyPlanInput) -> ApplyResult:
-        """Validate preflight invariants, verify risk/approval gates, and commit the staged draft."""
+        """Validate preflight invariants, verify risk/approval gates, and atomically commit the staged draft."""
         async with self._apply_lock:
-            draft = self._topology.get_draft(request.draft_id)
-            plan = build_plan(self._topology.committed, draft)
+            draft, plan = await self._build_plan_fresh(request.draft_id)
+            all_steps = plan.all_steps()
+            ctx = current_invocation()
+            if ctx is not None and ctx.tier == "apply_safe":
+                is_safe_toggle = (
+                    len(all_steps) == 1
+                    and all_steps[0].risk == "low"
+                    and all_steps[0].operation in {"start", "stop"}
+                    and all_steps[0].node_kind == "app_service"
+                )
+                if not is_safe_toggle:
+                    raise ActionError(
+                        "apply_safe tier permits only single-step low-risk app_service start/stop plans",
+                        status=403,
+                    )
             if plan.blocked:
                 errors = [diag.code for diag in plan.diagnostics if diag.severity == "error"]
                 raise ActionError(f"plan is blocked by preflight error(s): {', '.join(errors)}", status=409)
-            if any(step.requires_break_glass for step in plan.all_steps()):
+            if any(step.requires_break_glass for step in all_steps):
                 raise ActionError(
                     "plan requires break-glass override because a critical step lacks rollback", status=403
                 )
@@ -205,11 +226,9 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     )
                 token_hash = await self._verify_approval(request.approval_token, plan)
 
-            committed = await self._topology.commit_draft(draft.draft_id)
-            if token_hash is not None:
-                await self._consume_approval_atomic(token_hash)
+            committed = await self._topology.commit_draft(draft.draft_id, approval_token_hash=token_hash)
 
-            steps = len(plan.all_steps())
+            steps = len(all_steps)
             self._applied_count += 1
             self.set_state(PlannerState(last_plan=plan, applied_count=self._applied_count))
             self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=steps))

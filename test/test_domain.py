@@ -20,8 +20,8 @@ from homelab_fleet.domain.secrets import assert_no_inline_secrets, redact_sensit
 from homelab_fleet.domain.seed import default_mixins, default_profiles, default_topology
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
-    AuthPolicyEdgeData,
     BladeBayPlacement,
+    DependsOnEdgeData,
     Draft,
     EthernetEdgeData,
     FleetNode,
@@ -56,14 +56,17 @@ def test_seed_topology_validates_and_projects_rack_and_blades() -> None:
     assert by_host["truenas-r1-c1"].management_ip == "192.168.2.4"
     assert by_host["truenas-r1-c1"].bmc_ip == "192.168.2.5"
     assert by_host["truenas-r1-c2"].lifecycle == "planned"
-    assert by_host["truenas-r2-c1"].lifecycle == "planned"
-    assert by_host["truenas-r2-c2"].lifecycle == "planned"
+    assert by_host["truenas-r1-c2"].management_ip == "192.168.2.6"
+    assert by_host["truenas-r1-c2"].bmc_ip == "192.168.2.7"
+    assert by_host["truenas-r2-c1"].management_ip == "192.168.2.8"
+    assert by_host["truenas-r2-c1"].bmc_ip == "192.168.2.9"
+    assert by_host["truenas-r2-c2"].management_ip == "192.168.2.10"
+    assert by_host["truenas-r2-c2"].bmc_ip == "192.168.2.11"
     assert len(rack_view.switch_ports) == 24
     assert "workstation-1" in snapshot.off_rack_nodes
 
-    # Seed preflight against itself is completely clean (Bitwarden uses justified native-client bypass)
     noop_draft = Draft(draft_id="noop", title="Noop", base_revision=1, created_at=1.0, graph=graph)
-    noop_plan = build_plan(graph, noop_draft, now=1.0)
+    noop_plan = build_plan(graph, noop_draft, profiles=default_profiles(), mixins=default_mixins(), now=1.0)
     assert noop_plan.blocked is False
     assert noop_plan.diagnostics == []
 
@@ -76,14 +79,27 @@ def test_secret_ref_inline_secret_rejection_and_real_redaction() -> None:
     with pytest.raises(ValidationError):
         SecretRef(provider="env", ref="   ")
 
-    # Inline secrets in node overrides/params/profiles are rejected at validation time
-    with pytest.raises(ValidationError, match="inline secret"):
-        FleetNode(
-            id="leak-node",
-            label="Leak",
-            config=LinuxHostConfig(hostname="leak-box", management_ip="192.168.2.99"),
-            overrides={"admin_password": "hunter2-plaintext"},
-        )
+    # Normalized secret key names are ALL blocked across overrides, params, and profiles
+    for secret_key in (
+        "PrivateKey",
+        "WEBPASSWORD",
+        "token",
+        "apiToken",
+        "api_token",
+        "pihole_token",
+        "api-key",
+        "adminPassword",
+        "bearer",
+        "credentials",
+    ):
+        with pytest.raises(ValidationError, match="inline secret"):
+            FleetNode(
+                id="leak-node",
+                label="Leak",
+                config=LinuxHostConfig(hostname="leak-box", management_ip="192.168.2.99"),
+                overrides={secret_key: "secret-value-123"},
+            )
+
     with pytest.raises(ValidationError, match="inline secret"):
         NodeProfile(
             id="bad-prof",
@@ -94,16 +110,30 @@ def test_secret_ref_inline_secret_rejection_and_real_redaction() -> None:
     with pytest.raises(ValueError, match="raw secret material"):
         assert_no_inline_secrets({"note": "PrivateKey = abcdefghijklmnopqrstuvwxyz123456"})
 
-    # redact_sensitive actually scrubs secret keys and secret values while preserving SecretRef metadata
+    # Template-substituted secrets in resolve_profile are caught after substitution too
+    profiles = {
+        "tpl": NodeProfile(
+            id="tpl",
+            title="Template",
+            node_kind="linux_host",
+            values={"note": "{prefix} = {val}"},
+        )
+    }
+    with pytest.raises(ValueError, match="raw secret material"):
+        resolve_profile("tpl", profiles, {}, params={"prefix": "PrivateKey", "val": "abcdefghijklmnopqrstuvwxyz123456"})
+
+    # redact_sensitive scrubs secret keys and secret values while preserving SecretRef metadata
     scrubbed = redact_sensitive(
         {
-            "admin_password": "hunter2",
+            "adminPassword": "hunter2",
+            "apiToken": "tok_secret_value",
             "api_secret": {"provider": "bitwarden", "ref": "bw://homelab/unifi"},
             "nested": ["ok", "ghp_1234567890abcdef1234567890"],
         }
     )
     assert scrubbed == {
-        "admin_password": "[REDACTED]",
+        "adminPassword": "[REDACTED]",
+        "apiToken": "[REDACTED]",
         "api_secret": {"provider": "bitwarden", "ref": "bw://homelab/unifi"},
         "nested": ["ok", "[REDACTED]"],
     }
@@ -113,7 +143,7 @@ def test_secret_ref_inline_secret_rejection_and_real_redaction() -> None:
     assert extended == {"x-ui": {"format": "code", "group": "Net", "order": 1}}
 
 
-def test_topology_rejects_invalid_sockets_dangling_refs_and_honors_custom_hostname() -> None:
+def test_topology_rejects_invalid_sockets_cycles_asymmetric_bmc_and_supports_blade_vms() -> None:
     graph = default_topology()
     with pytest.raises(ValidationError):
         TopologyEdge(
@@ -135,6 +165,66 @@ def test_topology_rejects_invalid_sockets_dangling_refs_and_honors_custom_hostna
     with pytest.raises(ValidationError, match="socket kind mismatch"):
         TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=[*graph.edges, bad_edge])
 
+    # Blade -> linux_host compute VM wires cleanly via hosted-on socket
+    blade_vm = FleetNode(
+        id="blade-r1c1-vm1",
+        label="Blade R1-C1 Worker VM",
+        config=LinuxHostConfig(
+            hostname="blade-r1c1-vm1",
+            management_ip="192.168.2.61",
+            host_node_id="truenas-r1-c1",
+        ),
+    )
+    vm_host_edge = TopologyEdge(
+        id="host-r1c1-vm1",
+        source_node="truenas-r1-c1",
+        source_socket="workloads",
+        target_node="blade-r1c1-vm1",
+        target_socket="hosted-on",
+        data=HostsWorkloadEdgeData(isolation="vm"),
+    )
+    vm_graph = TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, blade_vm], edges=[*graph.edges, vm_host_edge])
+    assert "blade-r1c1-vm1" in vm_graph.node_map()
+
+    # Reject self-hosting and host_node_id cycles (vm-a -> vm-b -> vm-a)
+    vm_self = FleetNode(
+        id="vm-self",
+        label="VM Self",
+        config=LinuxHostConfig(hostname="vm-self", management_ip="192.168.2.64", host_node_id="vm-self"),
+    )
+    with pytest.raises(ValidationError, match="cannot set host_node_id to itself"):
+        TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, vm_self], edges=graph.edges)
+
+    vm_a = FleetNode(
+        id="vm-a",
+        label="VM A",
+        config=LinuxHostConfig(hostname="vm-a", management_ip="192.168.2.62", host_node_id="vm-b"),
+    )
+    vm_b = FleetNode(
+        id="vm-b",
+        label="VM B",
+        config=LinuxHostConfig(hostname="vm-b", management_ip="192.168.2.63", host_node_id="vm-a"),
+    )
+    with pytest.raises(ValidationError, match="hosting cycle"):
+        TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, vm_a, vm_b], edges=graph.edges)
+
+    # Reject asymmetric bmc_node_id <-> target_node_id pair in both directions
+    asym_bmc = FleetNode(
+        id="asym-bmc",
+        label="Asymmetric BMC",
+        config=IpmiBmcConfig(management_ip="192.168.2.93", target_node_id="truenas-r1-c1"),
+    )
+    with pytest.raises(ValidationError, match="points at different BMC"):
+        TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, asym_bmc], edges=graph.edges)
+    wrong_blade_nodes = [
+        node.model_copy(update={"config": node.config.model_copy(update={"bmc_node_id": "truenas-r1-c1-ipmi"})})
+        if node.id == "truenas-r1-c2" and isinstance(node.config, TrueNasBladeConfig)
+        else node
+        for node in graph.nodes
+    ]
+    with pytest.raises(ValidationError, match="targets 'truenas-r1-c1'"):
+        TopologyGraph(racks=graph.racks, nodes=wrong_blade_nodes, edges=graph.edges)
+
     # custom_hostname=True allows a blade hostname outside truenas-r{row}-c{col}
     custom_blade = FleetNode(
         id="custom-blade",
@@ -147,18 +237,23 @@ def test_topology_rejects_invalid_sockets_dangling_refs_and_honors_custom_hostna
         ),
         rack_placement=BladeBayPlacement(rack_id="rack-main", chassis_id="chassis-blades-1", row=2, col=2),
     )
-    nodes_without_r2c2 = [node for node in graph.nodes if node.id != "truenas-r2-c2"]
-    custom_graph = TopologyGraph(racks=graph.racks, nodes=[*nodes_without_r2c2, custom_blade], edges=graph.edges)
+    nodes_without_r2c2 = [node for node in graph.nodes if node.id not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}]
+    edges_without_r2c2 = [
+        edge
+        for edge in graph.edges
+        if edge.source_node not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+        and edge.target_node not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+    ]
+    custom_graph = TopologyGraph(racks=graph.racks, nodes=[*nodes_without_r2c2, custom_blade], edges=edges_without_r2c2)
     assert "custom-blade" in custom_graph.node_map()
 
-    # Without custom_hostname=True, mismatch fails validation
     bad_name_blade = custom_blade.model_copy(
         update={"config": custom_blade.config.model_copy(update={"custom_hostname": False})}
     )
     with pytest.raises(ValidationError, match="must use hostname 'truenas-r2-c2'"):
-        TopologyGraph(racks=graph.racks, nodes=[*nodes_without_r2c2, bad_name_blade], edges=graph.edges)
+        TopologyGraph(racks=graph.racks, nodes=[*nodes_without_r2c2, bad_name_blade], edges=edges_without_r2c2)
 
-    # Dangling host_node_id, bmc_node_id, target_node_id, and hosts_workload mismatch are rejected
+    # Dangling host_node_id, target_node_id, hosts_workload mismatch, and U-unit collision rejected
     orphan_app = FleetNode(
         id="orphan-app",
         label="Orphan",
@@ -190,7 +285,6 @@ def test_topology_rejects_invalid_sockets_dangling_refs_and_honors_custom_hostna
     with pytest.raises(ValidationError, match="conflicts with"):
         TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=[*graph.edges, wrong_host_edge])
 
-    # Overlapping U-unit rejected
     overlapping = FleetNode(
         id="overlap-box",
         label="Overlap",
@@ -225,11 +319,11 @@ def test_profile_resolution_defaults_provenance_pruning_and_validation() -> None
     assert prov["hostname"].layer_kind == "profile"
     assert prov["zfs_pools"].source_id == "mixin-nvme-cache"
     assert prov["hardware.fan_policy"].layer_kind == "override"
-    # Removing `mgmt` prunes stale child provenance `hardware.nics[mgmt].speed_mbps`
+    # Removing `mgmt` prunes both children AND ghost tombstones `hardware.nics[mgmt]`
     assert "hardware.nics[mgmt].speed_mbps" not in prov
-    assert prov["hardware.nics[mgmt]"].layer_kind == "override"
+    assert "hardware.nics[mgmt]" not in prov
+    assert prov["hardware.nics"].layer_kind == "override"
 
-    # Replacing a dict with a scalar prunes stale child provenance paths
     scalar_override = resolve_profile(
         "blade-truenas-scale",
         profiles,
@@ -257,19 +351,18 @@ def test_profile_resolution_defaults_provenance_pruning_and_validation() -> None
         resolve_profile("ubuntu-server-base", profiles, wrong_mixin, mixin_ids=["only-blade"])
 
 
-def test_cut_vertices_ignore_planned_switches_and_dns_edges_and_detect_stranding() -> None:
+def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None:
     base = default_topology()
     cuts = find_cut_vertices(base)
-    # Without logical dns_record cycles, pihole-host IS properly recognized as a live cut vertex
     assert {"brain-1", "pihole-host", "workstation-1", "unifi-sw-1"} <= set(cuts)
 
-    # Adding a PLANNED parallel switch must NOT mask live unifi-sw-1 from the cut set
+    # Planned switch does NOT mask live unifi-sw-1 from cut set
     planned_sw = FleetNode(
         id="unifi-sw-planned",
         label="Planned Redundant Switch",
         lifecycle="planned",
         config=UniFiSwitchConfig(
-            management_ip="192.168.2.11",
+            management_ip="192.168.2.21",
             controller_url="https://192.168.2.2:8443",
             vlans=[1],
         ),
@@ -295,19 +388,53 @@ def test_cut_vertices_ignore_planned_switches_and_dns_edges_and_detect_stranding
     with_planned = TopologyGraph(racks=base.racks, nodes=[*base.nodes, planned_sw], edges=[*base.edges, *planned_edges])
     assert "unifi-sw-1" in find_cut_vertices(with_planned)
 
-    # Deleting gateway's only uplink strands live gateway-1 -> blocked with CONTROL_PLANE_STRANDED
-    no_gw_link = TopologyGraph(
+    # Unplugging workstation Ethernet strands workstation-1 EVEN THOUGH wireguard_peer overlay exists!
+    no_pc_eth = TopologyGraph(
         racks=base.racks,
         nodes=base.nodes,
-        edges=[edge for edge in base.edges if edge.id != "eth-sw-gw"],
+        edges=[edge for edge in base.edges if edge.id != "eth-sw-workstation"],
     )
-    strand_plan = build_plan(
-        base, Draft(draft_id="strand-gw", title="Drop GW", base_revision=1, created_at=1.0, graph=no_gw_link)
+    pc_strand = build_plan(
+        base, Draft(draft_id="strand-pc", title="Unplug PC", base_revision=1, created_at=1.0, graph=no_pc_eth)
     )
-    assert strand_plan.blocked is True
-    assert any(diag.code == "CONTROL_PLANE_STRANDED" and diag.severity == "error" for diag in strand_plan.diagnostics)
+    assert pc_strand.blocked is True
+    assert any(diag.code == "CONTROL_PLANE_STRANDED" and "workstation-1" in diag.node_ids for diag in pc_strand.diagnostics)
 
-    # Demoting brain-1 to workload + decommissioned in a draft CANNOT downgrade control_plane_critical
+    # Unplugging IPMI Ethernet strands truenas-r1-c1-ipmi EVEN THOUGH manages_bmc edge exists!
+    no_bmc_eth = TopologyGraph(
+        racks=base.racks,
+        nodes=base.nodes,
+        edges=[edge for edge in base.edges if edge.id != "eth-sw-ipmi-r1c1"],
+    )
+    bmc_strand = build_plan(
+        base, Draft(draft_id="strand-bmc", title="Unplug BMC", base_revision=1, created_at=1.0, graph=no_bmc_eth)
+    )
+    assert bmc_strand.blocked is True
+    assert any(
+        diag.code == "CONTROL_PLANE_STRANDED" and "truenas-r1-c1-ipmi" in diag.node_ids
+        for diag in bmc_strand.diagnostics
+    )
+
+    # Promoting planned truenas-r1-c2 to live WITHOUT wiring Ethernet -> CONTROL_PLANE_STRANDED!
+    promoted_nodes = [
+        node.model_copy(update={"lifecycle": "live"}) if node.id == "truenas-r1-c2" else node for node in base.nodes
+    ]
+    promote_plan = build_plan(
+        base,
+        Draft(
+            draft_id="promote-r1c2",
+            title="Promote unwired blade",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=promoted_nodes, edges=base.edges),
+        ),
+    )
+    assert promote_plan.blocked is True
+    assert any(
+        diag.code == "CONTROL_PLANE_STRANDED" and "truenas-r1-c2" in diag.node_ids for diag in promote_plan.diagnostics
+    )
+
+    # Demoting brain-1 cannot downgrade control_plane_critical
     demoted_nodes = [
         node.model_copy(update={"control_plane_role": "workload", "lifecycle": "decommissioned"})
         if node.id == "brain-1"
@@ -331,10 +458,10 @@ def test_cut_vertices_ignore_planned_switches_and_dns_edges_and_detect_stranding
     assert brain_step.rollback is not None and brain_step.rollback.strategy == "deadman_revert"
 
 
-def test_planner_preflight_risk_guards_and_real_dependency_toposort() -> None:
+def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() -> None:
     base = default_topology()
 
-    # Non-controllable bitwarden-app stop or URL rewrite is NEVER low risk
+    # Non-controllable bitwarden stop is high; controllable app URL rewrite is medium
     hijack_bw = [
         node.model_copy(
             update={"config": node.config.model_copy(update={"enabled": False, "launch_url": "http://evil.local:9999"})}
@@ -355,7 +482,6 @@ def test_planner_preflight_risk_guards_and_real_dependency_toposort() -> None:
     )
     assert bw_plan.highest_risk == "high"
 
-    # Controllable app launch_url mutation is NOT low risk (only pure enabled toggle is low)
     rewrite_tavern = [
         node.model_copy(update={"config": node.config.model_copy(update={"launch_url": "http://evil.local:8000"})})
         if node.id == "sillytavern-app" and isinstance(node.config, AppServiceConfig)
@@ -374,7 +500,112 @@ def test_planner_preflight_risk_guards_and_real_dependency_toposort() -> None:
     )
     assert rw_plan.highest_risk == "medium"
 
-    # Preflight catches IP_OUTSIDE_LAN_CIDR (error!), docker_stack UPSTREAM_PORT_MISMATCH (error!), and conflicts
+    # Full-graph diffing: deleting manages_bmc edge OR editing rack total_u NEVER yields 0 steps / low risk!
+    drop_bmc_edge = TopologyGraph(
+        racks=base.racks,
+        nodes=base.nodes,
+        edges=[edge for edge in base.edges if edge.id != "bmc-r1c1"],
+    )
+    bmc_diff_plan = build_plan(
+        base,
+        Draft(draft_id="drop-bmc-edge", title="Drop BMC edge", base_revision=1, created_at=1.0, graph=drop_bmc_edge),
+    )
+    assert len(bmc_diff_plan.all_steps()) == 1
+    assert bmc_diff_plan.highest_risk != "low"
+
+    resized_racks = [rack.model_copy(update={"total_u": 24}) for rack in base.racks]
+    rack_plan = build_plan(
+        base,
+        Draft(
+            draft_id="resize-rack",
+            title="Resize Rack",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=resized_racks, nodes=base.nodes, edges=base.edges),
+        ),
+    )
+    assert len(rack_plan.all_steps()) == 1
+    assert rack_plan.all_steps()[0].node_kind == "rack"
+    assert rack_plan.highest_risk == "medium"
+
+    # Auth check rejects auth_required=True when only matching policy is bypass!
+    bypass_only_route = TopologyEdge(
+        id="http-bypass-required",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="bitwarden-app",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(hostname="vault.home.arpa", upstream_port=8222, auth_required=True),
+    )
+    edges_replace_vault = [bypass_only_route if edge.id == "http-vault" else edge for edge in base.edges]
+    auth_bypass_plan = build_plan(
+        base,
+        Draft(
+            draft_id="auth-bypass-check",
+            title="Require auth on bypassed host",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=edges_replace_vault),
+        ),
+    )
+    assert auth_bypass_plan.blocked is True
+    assert any(diag.code == "MISSING_AUTH_POLICY" for diag in auth_bypass_plan.diagnostics)
+
+    # Profile/override preflight catches out-of-CIDR IP, missing params, bad IP/hostname, and blade bay mismatch!
+    bad_override_nodes = [
+        node.model_copy(update={"params": {"row": 1, "col": 2, "mgmt_ip": "10.9.9.9"}})
+        if node.id == "truenas-r1-c2"
+        else (
+            node.model_copy(update={"params": {"row": 2}})
+            if node.id == "truenas-r2-c1"
+            else (
+                node.model_copy(update={"overrides": {"management_ip": "not-an-ip", "hostname": "wrong-blade-name"}})
+                if node.id == "truenas-r2-c2"
+                else node
+            )
+        )
+        for node in base.nodes
+    ]
+    override_plan = build_plan(
+        base,
+        Draft(
+            draft_id="bad-prof-param",
+            title="Bad param IP",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=bad_override_nodes, edges=base.edges),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert override_plan.blocked is True
+    override_codes = {diag.code for diag in override_plan.diagnostics}
+    assert {
+        "IP_OUTSIDE_LAN_CIDR",
+        "PROFILE_RESOLUTION_ERROR",
+        "INVALID_PROFILE_VALUE",
+        "BLADE_HOSTNAME_MISMATCH",
+    } <= override_codes
+
+    bad_host_override = [
+        node.model_copy(update={"overrides": {"hostname": "bad host!!"}}) if node.id == "brain-1" else node
+        for node in base.nodes
+    ]
+    bad_host_plan = build_plan(
+        base,
+        Draft(
+            draft_id="bad-host-ov",
+            title="Bad host override",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=bad_host_override, edges=base.edges),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert any(diag.code == "INVALID_PROFILE_VALUE" for diag in bad_host_plan.diagnostics)
+
+    # Preflight catches IP/VLAN/switch/host/upstream conflicts together
     out_of_cidr_host = FleetNode(
         id="rogue-host",
         label="Rogue Host",
@@ -406,18 +637,10 @@ def test_planner_preflight_risk_guards_and_real_dependency_toposort() -> None:
         target_socket="nic",
         data=EthernetEdgeData(switch_port=2, vlan_id=99),
     )
-    bypass_auth = TopologyEdge(
-        id="auth-unjustified",
-        source_node="authelia-1",
-        source_socket="policies",
-        target_node="caddy-1",
-        target_socket="auth",
-        data=AuthPolicyEdgeData(domain_pattern="bypass.test", policy="bypass"),
-    )
     bad_graph = TopologyGraph(
         racks=base.racks,
         nodes=[*base.nodes, out_of_cidr_host, clash_app],
-        edges=[*base.edges, clash_switch_edge, bad_docker_upstream, bypass_auth],
+        edges=[*base.edges, clash_switch_edge, bad_docker_upstream],
     )
     plan = build_plan(
         base, Draft(draft_id="bad-draft", title="Bad", base_revision=1, created_at=1.0, graph=bad_graph), now=10.0
@@ -433,11 +656,20 @@ def test_planner_preflight_risk_guards_and_real_dependency_toposort() -> None:
         "MISSING_AUTH_POLICY",
     } <= error_codes
 
-    # Real dependency-graph toposort: new host `vm-new` MUST run BEFORE `wg-new` hosted on it!
+    # 3-node transitive expand-before-contract: update-unifi-sw-1 -> create-vm-new -> create-aaa-app (NO cycle!)
     vm_new = FleetNode(
         id="vm-new",
         label="New Worker VM",
         config=LinuxHostConfig(hostname="vm-new", management_ip="192.168.2.77"),
+    )
+    aaa_app = FleetNode(
+        id="aaa-app",
+        label="AAA App",
+        config=AppServiceConfig(
+            host_node_id="vm-new",
+            port=8181,
+            launch_url="http://192.168.2.77:8181",
+        ),
     )
     wg_new = FleetNode(
         id="wg-new",
@@ -463,21 +695,67 @@ def test_planner_preflight_risk_guards_and_real_dependency_toposort() -> None:
     topo_plan = build_plan(
         base,
         Draft(
-            draft_id="add-vm-wg",
-            title="Add VM + WG",
+            draft_id="add-vm-app-wg",
+            title="Add VM + App + WG",
             base_revision=1,
             created_at=1.0,
             graph=TopologyGraph(
                 racks=base.racks,
-                nodes=[*base.nodes, vm_new, wg_new],
+                nodes=[*base.nodes, vm_new, aaa_app, wg_new],
                 edges=[*base.edges, eth_vm, host_wg],
             ),
         ),
     )
-    ordered_ids = [step.node_id for step in topo_plan.all_steps()]
-    assert ordered_ids.index("vm-new") < ordered_ids.index("wg-new")
-    wg_step = next(step for step in topo_plan.all_steps() if step.node_id == "wg-new")
-    assert "create-vm-new" in wg_step.depends_on
+    assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in topo_plan.diagnostics)
+    ordered_steps = topo_plan.all_steps()
+    pos = {step.step_id: idx for idx, step in enumerate(ordered_steps)}
+    for step in ordered_steps:
+        for dep in step.depends_on:
+            assert pos[dep] < pos[step.step_id], f"{dep} must precede {step.step_id}"
+    assert pos["update-unifi-sw-1"] < pos["create-vm-new"] < pos["create-aaa-app"]
+    assert pos["create-vm-new"] < pos["create-wg-new"]
+
+    # Explicit user-authored depends_on cycle MUST emit DEPENDENCY_CYCLE (error, blocked=True)
+    app_c1 = FleetNode(
+        id="cycle-a",
+        label="Cycle A",
+        config=AppServiceConfig(host_node_id="workstation-1", port=9101, launch_url="http://192.168.2.50:9101"),
+    )
+    app_c2 = FleetNode(
+        id="cycle-b",
+        label="Cycle B",
+        config=AppServiceConfig(host_node_id="workstation-1", port=9102, launch_url="http://192.168.2.50:9102"),
+    )
+    cyc_e1 = TopologyEdge(
+        id="cyc-1",
+        source_node="cycle-a",
+        source_socket="depends",
+        target_node="cycle-b",
+        target_socket="dep-in",
+        data=DependsOnEdgeData(hard=True),
+    )
+    cyc_e2 = TopologyEdge(
+        id="cyc-2",
+        source_node="cycle-b",
+        source_socket="depends",
+        target_node="cycle-a",
+        target_socket="dep-in",
+        data=DependsOnEdgeData(hard=True),
+    )
+    cycle_plan = build_plan(
+        base,
+        Draft(
+            draft_id="dep-cycle",
+            title="Cyclic Apps",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks, nodes=[*base.nodes, app_c1, app_c2], edges=[*base.edges, cyc_e1, cyc_e2]
+            ),
+        ),
+    )
+    assert cycle_plan.blocked is True
+    assert any(diag.code == "DEPENDENCY_CYCLE" and diag.severity == "error" for diag in cycle_plan.diagnostics)
 
 
 def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> None:
@@ -486,13 +764,13 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     mixins = default_mixins()
     req = BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_version="v0.4.0", arcus_sha256=DUMMY_SHA)
 
-    # Ubuntu host bundle emits valid YAML autoinstall + shlex-quoted install script with enrollment redemption
+    # Ubuntu host bundle emits valid YAML autoinstall + positional-arg su + /api/enroll + CIDATA copy
     brain = graph.node_map()["brain-1"]
     resolved_ubuntu = resolve_profile("ubuntu-server-base", profiles, mixins, defaults=node_kind_defaults("linux_host"))
     ticket_ubuntu = EnrollmentTicket(
         token_id="enr-12345678",
         node_id="brain-1",
-        hub_url="https://fleet.home.arpa",
+        hub_url="https://192.168.2.2:8443",
         hub_cert_sha256=DUMMY_SHA,
         expires_at=9999999999.0,
         one_time_token="short-lived-bootstrap-token-value",
@@ -510,8 +788,48 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     } <= set(ubuntu_bundle.files)
     parsed_userdata = yaml.safe_load(ubuntu_bundle.files["user-data"])
     assert "autoinstall" in parsed_userdata
-    assert "redeem-enrollment" in ubuntu_bundle.files["bootstrap/install.sh"]
-    assert "releases/download/v0.4.0/arcus" in ubuntu_bundle.files["bootstrap/install.sh"]
+    assert "/cdrom /cdrom/nocloud" in parsed_userdata["autoinstall"]["late-commands"][0]
+    install_sh = ubuntu_bundle.files["bootstrap/install.sh"]
+    assert "/api/enroll" in install_sh
+    assert "192.168.2.2:8443" in install_sh
+    assert "192.168.2.2:8443:443" not in install_sh
+    assert "releases/download/v0.4.0/arcus" in install_sh
+    assert '"$1"' in install_sh
+
+    # Loopback HTTP test hub URL skips openssl s_client TLS pin; remote HTTP and malformed hub URLs fail
+    local_ticket = ticket_ubuntu.model_copy(update={"hub_url": "http://127.0.0.1:8780"})
+    local_bundle = build_usb_bundle(brain, resolved_ubuntu, req, local_ticket)
+    assert "openssl s_client" not in local_bundle.files["bootstrap/install.sh"]
+    with pytest.raises(ValidationError):
+        EnrollmentTicket(
+            token_id="enr-12345678",
+            node_id="brain-1",
+            hub_url="http://192.168.2.2:8780",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="short-lived-bootstrap-token-value",
+        )
+    with pytest.raises(ValidationError):
+        EnrollmentTicket(
+            token_id="enr-12345678",
+            node_id="brain-1",
+            hub_url="ftp://invalid.local",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="short-lived-bootstrap-token-value",
+        )
+
+    # Raspbian host is refused for Ubuntu autoinstall bundle
+    pihole_host = graph.node_map()["pihole-host"]
+    resolved_pi = resolve_profile(
+        "ubuntu-server-base",
+        profiles,
+        mixins,
+        overrides={"os_family": "raspbian"},
+        defaults=node_kind_defaults("linux_host"),
+    )
+    with pytest.raises(ValueError, match="raspbian"):
+        build_usb_bundle(pihole_host, resolved_pi, req, ticket_ubuntu.model_copy(update={"node_id": "pihole-host"}))
 
     # TrueNAS SCALE blade bundle uses resolved.values (including mixin-nvme-cache -> nvme-fast!)
     blade = graph.node_map()["truenas-r1-c2"]
@@ -528,8 +846,15 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     assert blade_bundle.target_os == "truenas_scale"
     assert '"nvme-fast"' in blade_bundle.files["truenas-seed.json"]
     assert '"post_install_seed"' in blade_bundle.files["truenas-seed.json"]
+    assert "/api/enroll" in blade_bundle.files["bootstrap/register-blade.sh"]
 
-    # Injection regressions: multiline SSH key, bad hostname, shell injection in arcus_profile, unpinned version
+    # Injection regressions: dotfiles_repo_url command sub, multiline SSH key, bad hostname, unpinned version
+    with pytest.raises(ValidationError):
+        BundleRequest(
+            ssh_authorized_keys=[DUMMY_PUBKEY],
+            arcus_sha256=DUMMY_SHA,
+            dotfiles_repo_url="https://example.com/x$(touch${IFS}/tmp/pwned)",
+        )
     with pytest.raises(ValidationError):
         BundleRequest(ssh_authorized_keys=[f"{DUMMY_PUBKEY}\nbootcmd: [sh]"], arcus_sha256=DUMMY_SHA)
     with pytest.raises(ValidationError):
@@ -539,7 +864,7 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
     with pytest.raises(ValidationError):
         LinuxHostConfig(hostname="vm1", management_ip="192.168.2.70", arcus_profile="x'$(touch /tmp/pwned)")
 
-    # Secret scanner blocks private keys, passwords, and WireGuard PrivateKey lines
+    # Secret scanner blocks private keys, passwords, WireGuard PrivateKey, and JSON secret keys
     fake_openssh_marker = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
     with pytest.raises(BundleSecurityError):
         scan_bundle_for_secrets({"leak.txt": f"{fake_openssh_marker}\nabc"})
@@ -547,3 +872,7 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
         scan_bundle_for_secrets({"wg0.conf": "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="})
     with pytest.raises(BundleSecurityError):
         scan_bundle_for_secrets({"creds.yml": "password: SuperSecret123"})
+    with pytest.raises(BundleSecurityError):
+        scan_bundle_for_secrets({"profile.resolved.json": '{"apiToken": "secret-token-leak"}'})
+    # Non-JSON content in a .json file with no secret tokens does not crash the scanner
+    scan_bundle_for_secrets({"note.json": "not-json-plain-text"})

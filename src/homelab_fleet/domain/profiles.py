@@ -127,7 +127,7 @@ def _merge_keyed_lists(
             if item_id in order:
                 order.remove(item_id)
             _prune_provenance(provenance, item_path)
-            provenance[item_path] = ProvenanceEntry(path=item_path, layer_kind=layer_kind, source_id=source_id)
+            provenance[prefix] = ProvenanceEntry(path=prefix, layer_kind=layer_kind, source_id=source_id)
             continue
         cleaned = {k: v for k, v in entry.items() if k != "$remove"}
         if item_id in merged:
@@ -266,8 +266,11 @@ def resolve_profile(
         assert_no_inline_secrets(dict(overrides), "overrides")
         merged = _merge_dicts(merged, dict(overrides), "", "override", node_id, provenance)
 
+    if params:
+        assert_no_inline_secrets(dict(params), "params")
     resolved_values = _substitute_params(merged, params or {})
     assert isinstance(resolved_values, dict)
+    assert_no_inline_secrets(resolved_values, "resolved")
     return ResolvedProfile(
         profile_id=profile_id,
         node_kind=root_kind,

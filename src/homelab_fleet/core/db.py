@@ -16,8 +16,25 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 SqlParams = Sequence[Any] | dict[str, Any]
 
 
+class TopologyConflictError(Exception):
+    """Raised when an atomic topology commit finds a newer committed revision in SQLite."""
+
+
+class ApprovalConsumedError(Exception):
+    """Raised when an approval token was already consumed inside an atomic commit."""
+
+
+class EnrollmentError(Exception):
+    """Raised when an enrollment token fails verification or atomic consumption."""
+
+    def __init__(self, message: str, *, status: int = 403) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
 class AuditEntry(BaseModel):
-    """One recorded UI, API, CLI, or MCP invocation."""
+    """One recorded UI, API, CLI, enroll, or MCP invocation."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -76,7 +93,7 @@ MIGRATIONS: tuple[str, ...] = (
 
 
 class Database:
-    """One aiosqlite connection in WAL mode with serialized writes."""
+    """One aiosqlite connection in WAL mode with serialized writes and explicit BEGIN IMMEDIATE transactions."""
 
     def __init__(self, connection: aiosqlite.Connection, path: Path) -> None:
         self._connection = connection
@@ -90,7 +107,7 @@ class Database:
     @classmethod
     async def open(cls, path: Path) -> Database:
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = await aiosqlite.connect(path)
+        connection = await aiosqlite.connect(path, isolation_level=None)
         connection.row_factory = sqlite3.Row
         await connection.execute("PRAGMA journal_mode=WAL")
         await connection.execute("PRAGMA synchronous=NORMAL")
@@ -111,7 +128,7 @@ class Database:
             try:
                 await self._connection.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {index};\nCOMMIT;")
             except BaseException:
-                await self._connection.rollback()
+                await self._connection.execute("ROLLBACK")
                 raise
 
     async def close(self) -> None:
@@ -120,19 +137,22 @@ class Database:
     async def execute(self, sql: str, params: SqlParams = ()) -> int:
         async with self._writing:
             cursor = await self._connection.execute(sql, params)
-            await self._connection.commit()
             return cursor.lastrowid or 0
 
     async def execute_rowcount(self, sql: str, params: SqlParams = ()) -> int:
         async with self._writing:
             cursor = await self._connection.execute(sql, params)
-            await self._connection.commit()
             return int(cursor.rowcount)
 
     async def execute_many(self, sql: str, rows: Iterable[SqlParams]) -> None:
         async with self._writing:
-            await self._connection.executemany(sql, rows)
-            await self._connection.commit()
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                await self._connection.executemany(sql, rows)
+                await self._connection.execute("COMMIT")
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
 
     async def fetch_all(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
         async with self._connection.execute(sql, params) as cursor:
@@ -160,6 +180,136 @@ class Database:
     async def kv_all(self, namespace: str) -> dict[str, JsonValue]:
         rows = await self.fetch_all("SELECT key, value FROM kv WHERE namespace = ?", (namespace,))
         return {str(row["key"]): json.loads(row["value"]) for row in rows}
+
+    async def commit_topology_atomic(
+        self,
+        *,
+        expected_revision: int,
+        next_graph_json: str,
+        draft_id: str | None,
+        approval_token_hash: str | None,
+        now: float,
+    ) -> int:
+        """Atomically compare-and-swap committed topology, delete the draft, and burn any approval token."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as cursor:
+                    row = await cursor.fetchone()
+                stored_rev = int(json.loads(row["value"]).get("revision", 0)) if row is not None else 0
+                if stored_rev != expected_revision:
+                    raise TopologyConflictError(
+                        f"committed topology is at revision {stored_rev}, expected {expected_revision}"
+                    )
+                if approval_token_hash is not None:
+                    update_cursor = await self._connection.execute(
+                        "UPDATE approval_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
+                        (now, approval_token_hash),
+                    )
+                    if int(update_cursor.rowcount) != 1:
+                        raise ApprovalConsumedError("approval token has already been consumed")
+                await self._connection.execute(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
+                    "ON CONFLICT (namespace, key) DO UPDATE SET "
+                    "value = excluded.value, updated_at = excluded.updated_at",
+                    (next_graph_json, now),
+                )
+                if draft_id is not None:
+                    await self._connection.execute(
+                        "DELETE FROM kv WHERE namespace = 'drafts' AND key = ?",
+                        (draft_id,),
+                    )
+                await self._connection.execute("COMMIT")
+                return expected_revision + 1
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
+
+    async def reset_topology_atomic(self, *, build_graph_json: Callable[[int], str], now: float) -> int:
+        """Atomically reset committed topology at the next monotonic revision and clear all staged drafts."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as cursor:
+                    row = await cursor.fetchone()
+                stored_rev = int(json.loads(row["value"]).get("revision", 0)) if row is not None else 0
+                next_rev = stored_rev + 1
+                next_graph_json = build_graph_json(next_rev)
+                await self._connection.execute(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
+                    "ON CONFLICT (namespace, key) DO UPDATE SET "
+                    "value = excluded.value, updated_at = excluded.updated_at",
+                    (next_graph_json, now),
+                )
+                await self._connection.execute("DELETE FROM kv WHERE namespace = 'drafts'")
+                await self._connection.execute("COMMIT")
+                return next_rev
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
+
+    async def consume_enrollment_atomic(
+        self,
+        *,
+        token_hash: str,
+        node_id: str,
+        now: float,
+        wireguard_public_key: str | None,
+    ) -> tuple[str, bool]:
+        """Atomically validate and burn a single-use enrollment token and persist any WireGuard public key."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT token_id, node_id, expires_at, consumed_at, revoked_at "
+                    "FROM enrollment_tokens WHERE token_hash = ?",
+                    (token_hash,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row is None:
+                    raise EnrollmentError("invalid enrollment token", status=403)
+                if str(row["node_id"]) != node_id:
+                    raise EnrollmentError("enrollment token is bound to a different node", status=403)
+                if row["revoked_at"] is not None:
+                    raise EnrollmentError("enrollment token has been revoked", status=403)
+                if row["consumed_at"] is not None:
+                    raise EnrollmentError("enrollment token has already been used", status=403)
+                if float(row["expires_at"]) < now:
+                    raise EnrollmentError("enrollment token has expired", status=403)
+                update_cursor = await self._connection.execute(
+                    "UPDATE enrollment_tokens SET consumed_at = ? "
+                    "WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                    (now, token_hash),
+                )
+                if int(update_cursor.rowcount) != 1:
+                    raise EnrollmentError("enrollment token has already been consumed", status=403)
+                token_id = str(row["token_id"])
+                stored_wg = False
+                if wireguard_public_key is not None:
+                    record = json.dumps(
+                        {
+                            "node_id": node_id,
+                            "token_id": token_id,
+                            "wireguard_public_key": wireguard_public_key,
+                            "enrolled_at": now,
+                        }
+                    )
+                    await self._connection.execute(
+                        "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('enrolled_nodes', ?, ?, ?) "
+                        "ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value, "
+                        "updated_at = excluded.updated_at",
+                        (node_id, record, now),
+                    )
+                    stored_wg = True
+                await self._connection.execute("COMMIT")
+                return token_id, stored_wg
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
 
     async def record_audit(
         self,

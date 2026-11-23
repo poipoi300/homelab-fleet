@@ -1,4 +1,4 @@
-"""Host/Origin defense and trusted-proxy identity extraction (Authelia/Caddy SSO)."""
+"""Host/Origin defense and fail-closed trusted-proxy identity extraction (Authelia/Caddy SSO)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from homelab_fleet.core.service import ActionError, CapabilityTier
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-_LOOPBACK_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_LOOPBACK_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 _DNS_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 
 
@@ -51,7 +51,7 @@ def origin_host(origin: str) -> str | None:
 
 
 def is_loopback_peer(client_host: str | None) -> bool:
-    """Return True when the direct TCP peer is local loopback (or Starlette TestClient)."""
+    """Return True strictly when the direct TCP peer is local loopback."""
     if not client_host:
         return False
     if client_host in _LOOPBACK_PEERS:
@@ -65,12 +65,16 @@ def resolve_http_identity(
     client_host: str | None,
     trusted_proxies: frozenset[str],
 ) -> tuple[str, CapabilityTier]:
-    """Authenticate an HTTP caller into `(actor, tier)` enforcing trusted-proxy SSO boundaries.
+    """Authenticate an HTTP caller into `(actor, tier)` enforcing fail-closed trusted-proxy SSO boundaries.
 
     - Direct peer in `trusted_proxies`: requires non-empty `Remote-User` (else 401); maps
-      `Remote-Groups` containing `fleet-readonly` -> `read_only`, `fleet-planner` -> `plan_only`,
-      otherwise `full_operator`.
-    - Local loopback peer (`127.0.0.1` / `::1`): `("local", "full_operator")`.
+      `Remote-Groups` fail-closed:
+      - `fleet-operator` or `admins` -> `full_operator`
+      - `fleet-apply-safe` -> `apply_safe`
+      - `fleet-planner` -> `plan_only`
+      - missing or unrecognized group -> `read_only`
+    - Direct local loopback peer (`127.0.0.1` / `::1`) NOT listed in `trusted_proxies`:
+      `("local", "full_operator")`.
     - Untrusted non-loopback peer: rejected with HTTP 403.
     """
     if client_host and client_host in trusted_proxies:
@@ -78,11 +82,13 @@ def resolve_http_identity(
         if not remote_user:
             raise ActionError("trusted proxy request missing Remote-User header", status=401)
         groups = {part.strip().lower() for part in headers.get("remote-groups", "").split(",") if part.strip()}
-        if "fleet-readonly" in groups:
-            return remote_user, "read_only"
+        if "fleet-operator" in groups or "admins" in groups:
+            return remote_user, "full_operator"
+        if "fleet-apply-safe" in groups:
+            return remote_user, "apply_safe"
         if "fleet-planner" in groups:
             return remote_user, "plan_only"
-        return remote_user, "full_operator"
+        return remote_user, "read_only"
     if is_loopback_peer(client_host):
         return "local", "full_operator"
     raise ActionError("direct non-loopback requests require an authenticated trusted reverse proxy", status=403)
