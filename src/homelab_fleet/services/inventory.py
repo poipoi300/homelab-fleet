@@ -1,0 +1,162 @@
+"""InventoryService: read-only local host observation, forge project discovery, and draft import."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, override
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from homelab_fleet.core.service import ActionError, NoInput, Service, action
+from homelab_fleet.domain.topology import (
+    AppServiceConfig,
+    CanvasPosition,
+    Draft,
+    FleetNode,
+    HostsWorkloadEdgeData,
+    TopologyEdge,
+    TopologyGraph,
+    validate_slug,
+)
+from homelab_fleet.domain.ui import ui
+from homelab_fleet.drivers.base import DiscoveredService, NodeObservation
+from homelab_fleet.drivers.catalog import discover_forge_projects, observe_local_host
+from homelab_fleet.services.topology import TopologyService
+
+if TYPE_CHECKING:
+    from homelab_fleet.core.runtime import Runtime
+
+
+class InventoryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    local_host_node_id: str = Field(
+        default="workstation-1",
+        json_schema_extra=ui(format="code", help="Topology node ID representing this local machine."),
+    )
+    forge_scan_roots: list[str] = Field(
+        default_factory=list,
+        json_schema_extra=ui(
+            widget="tags",
+            help="Directories scanned read-only for forge.project.toml services.",
+        ),
+    )
+
+
+class InventoryState(BaseModel):
+    local_observation: NodeObservation | None = None
+    discovered_services: list[DiscoveredService] = Field(default_factory=list)
+    last_scanned_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
+
+
+class ImportDiscoveredInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str = Field(default="inventory-import", json_schema_extra=ui(placeholder="inventory-import"))
+    service_ids: list[str] = Field(
+        default_factory=list,
+        json_schema_extra=ui(help="Subset of discovered suggested_id values to import; empty imports all new."),
+    )
+
+
+class InventoryService(Service[InventoryConfig, InventoryState]):
+    id = "inventory"
+    title = "Inventory & Discovery"
+    description = "Read-only host telemetry and forge.project.toml discovery imported safely into drafts."
+    Config = InventoryConfig
+    State = InventoryState
+
+    def __init__(self, runtime: Runtime, topology: TopologyService) -> None:
+        super().__init__(runtime)
+        self._topology = topology
+
+    @override
+    async def start(self) -> None:
+        obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+        self.set_state(InventoryState(local_observation=obs, discovered_services=[], last_scanned_at=obs.observed_at))
+
+    @action(title="Scan local host & forge projects", min_tier="plan_only")
+    async def scan(self, _request: NoInput) -> InventoryState:
+        """Observe local host telemetry and scan configured directories for forge.project.toml services."""
+        roots = [Path(raw).expanduser() for raw in self.config.forge_scan_roots]
+        obs, found = await asyncio.gather(
+            asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
+            asyncio.to_thread(discover_forge_projects, roots, host_node_id=self.config.local_host_node_id),
+        )
+        state = InventoryState(local_observation=obs, discovered_services=found, last_scanned_at=time.time())
+        self.set_state(state)
+        return state
+
+    @action(title="Import discovered services into draft", min_tier="plan_only")
+    async def import_to_draft(self, request: ImportDiscoveredInput) -> Draft:
+        """Create a reviewable draft adding newly discovered services without altering live state."""
+        try:
+            draft_id = validate_slug(request.draft_id, "draft_id")
+        except ValueError as error:
+            raise ActionError(str(error), status=422) from error
+
+        committed = self._topology.committed
+        existing = committed.node_map()
+        selected = set(request.service_ids)
+        candidates = [
+            item
+            for item in self.state.discovered_services
+            if (not selected or item.suggested_id in selected) and item.suggested_id not in existing
+        ]
+        if not candidates:
+            raise ActionError("no new discovered services available to import", status=400)
+
+        nodes = list(committed.nodes)
+        edges = list(committed.edges)
+        existing_edge_ids = {edge.id for edge in edges}
+        for idx, item in enumerate(candidates):
+            nodes.append(
+                FleetNode(
+                    id=item.suggested_id,
+                    label=item.label,
+                    lifecycle="live",
+                    config=AppServiceConfig(
+                        host_node_id=item.host_node_id,
+                        category=item.category,
+                        runtime=item.runtime,
+                        port=item.port,
+                        launch_url=item.launch_url,
+                        health_path=item.health_path,
+                        controllable=True,
+                        forge_project_id=item.forge_project_id,
+                    ),
+                    canvas_pos=CanvasPosition(x=1180, y=860 + idx * 80),
+                    tags=["discovered", item.runtime],
+                )
+            )
+            edge_id = f"host-{item.suggested_id}"
+            if item.host_node_id in existing and edge_id not in existing_edge_ids:
+                edges.append(
+                    TopologyEdge(
+                        id=edge_id,
+                        source_node=item.host_node_id,
+                        source_socket="workloads",
+                        target_node=item.suggested_id,
+                        target_socket="hosted-on",
+                        data=HostsWorkloadEdgeData(isolation="native"),
+                    )
+                )
+                existing_edge_ids.add(edge_id)
+
+        draft = Draft(
+            draft_id=draft_id,
+            title=f"Import {len(candidates)} discovered service(s)",
+            base_revision=committed.revision,
+            source="inventory_import",
+            created_at=time.time(),
+            graph=TopologyGraph(
+                schema_version=committed.schema_version,
+                revision=committed.revision,
+                racks=committed.racks,
+                nodes=nodes,
+                edges=edges,
+            ),
+        )
+        return await self._topology.save_draft(draft)

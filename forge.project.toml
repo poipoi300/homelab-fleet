@@ -1,0 +1,178 @@
+schema = 1
+
+[project]
+name = "homelab-fleet"
+id = "homelab-fleet"
+summary = "API-first homelab and fleet control plane with rack maps, node canvas, safe planning, USB provisioning, and MCP"
+kind = "app"
+languages = ["python", "typescript"]
+tags = ["homelab", "fleet", "infrastructure", "mcp", "forge"]
+docs = "docs/SPEC.md"
+
+[v1]
+source = "github-milestone"
+github_milestone = "V1"
+
+[[checks]]
+id = "trailing-whitespace"
+label = "Trailing whitespace"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "trailing-whitespace", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "end-of-file-fixer"
+label = "End of file fixer"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "end-of-file-fixer", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "check-merge-conflict"
+label = "Merge conflict markers"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "check-merge-conflict", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "check-case-conflict"
+label = "Case-insensitive filename collisions"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "check-case-conflict", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "check-added-large-files"
+label = "Added large files"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "check-added-large-files", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "check-yaml"
+label = "YAML syntax"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "check-yaml", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "check-toml"
+label = "TOML syntax"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "check-toml", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "check-json"
+label = "JSON syntax"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "check-json", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "debug-statements"
+label = "Python debug statements"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "debug-statements", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "detect-private-key"
+label = "Private key detection"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "detect-private-key", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "no-todo"
+label = "No TODO comments or files"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "no-todo", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "ruff-format"
+label = "Ruff format"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "ruff-format", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "ruff-check"
+label = "Ruff lint"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "ruff-check", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "mypy"
+label = "mypy --strict"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "mypy", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "dependency-boundaries"
+label = "Module dependency boundaries"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "dependency-boundaries", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "gate-registry"
+label = "Gate registry and CI mirror"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "gate-registry", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "api-schema-drift"
+label = "OpenAPI and descriptor drift"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "api-schema-drift", "--hook-stage", "pre-commit", "--all-files"]
+stage = "commit"
+
+[[checks]]
+id = "tests-and-diff-coverage"
+label = "Python tests + >=90% diff-cover"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "tests-and-diff-coverage", "--hook-stage", "pre-push", "--all-files"]
+stage = "push"
+timeout_s = 1200
+
+[[checks]]
+id = "biome"
+label = "WebUI Biome lint and format"
+argv = ["bun", "run", "--cwd", "web", "lint"]
+stage = "ci"
+
+[[checks]]
+id = "tsc"
+label = "WebUI TypeScript typecheck"
+argv = ["bun", "run", "--cwd", "web", "typecheck"]
+stage = "ci"
+
+[[checks]]
+id = "bun-test"
+label = "WebUI tests"
+argv = ["bun", "test", "--reporter=junit", "--reporter-outfile={report_path}"]
+cwd = "web"
+report = "junit"
+stage = "ci"
+
+[[checks]]
+id = "web-build"
+label = "WebUI production build"
+argv = ["bun", "run", "--cwd", "web", "build"]
+stage = "ci"
+
+[[services]]
+id = "fleet"
+label = "homelab-fleet (dev data)"
+description = "API and built WebUI backed by .dev-data so development never touches real state."
+argv = ["uv", "run", "homelab-fleet", "serve", "--host", "{host}", "--port", "{port}"]
+env = { HOMELAB_FLEET_DATA_DIR = "{project_root}/.dev-data" }
+port = { policy = "dynamic", preferred = 8780 }
+ready = { kind = "http", path = "/api/health" }
+open = "/"
+
+[[actions]]
+id = "build-web"
+label = "Build WebUI"
+description = "Build the production WebUI bundle into web/dist."
+argv = ["bun", "run", "build"]
+cwd = "web"
+timeout_s = 300
+
+[[actions]]
+id = "regenerate-api"
+label = "Regenerate OpenAPI and TS types"
+description = "Export web/openapi.json, web/test/fixtures/services.json, and web/src/api/schema.d.ts."
+argv = ["bun", "run", "gen:api"]
+cwd = "web"
+timeout_s = 300
+
+[launch]
+primary_service = "fleet"

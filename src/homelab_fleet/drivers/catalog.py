@@ -1,0 +1,278 @@
+"""Driver catalog derived from domain schemas plus local host and forge.project.toml observers."""
+
+from __future__ import annotations
+
+import platform
+import re
+import socket
+import time
+import tomllib
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any, Literal
+
+import psutil
+from pydantic import BaseModel, JsonValue
+
+from homelab_fleet.domain.topology import (
+    NODE_SOCKETS,
+    AppServiceConfig,
+    AutheliaAuthConfig,
+    CaddyProxyConfig,
+    DockerStackConfig,
+    GatewayConfig,
+    IpmiBmcConfig,
+    LinuxHostConfig,
+    NodeKind,
+    PiholeDnsConfig,
+    T3EnvironmentConfig,
+    TrueNasBladeConfig,
+    UniFiSwitchConfig,
+    WireGuardVpnConfig,
+)
+from homelab_fleet.drivers.base import DiscoveredService, DriverDescriptor, NodeObservation
+
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+
+_DRIVER_SPECS: tuple[
+    tuple[
+        NodeKind,
+        str,
+        str,
+        Literal["network", "compute", "storage", "ingress", "apps"],
+        type[BaseModel],
+        str,
+        bool,
+    ],
+    ...,
+] = (
+    (
+        "gateway",
+        "Gateway / Router",
+        "LAN gateway, DHCP leases, and upstream routing boundary.",
+        "network",
+        GatewayConfig,
+        "Gateway API / SNMP",
+        False,
+    ),
+    (
+        "unifi_switch",
+        "UniFi Managed Switch",
+        "L2/L3 switch ports, VLANs, trunks, and PoE managed strictly through UniFi Network Controller API.",
+        "network",
+        UniFiSwitchConfig,
+        "UniFi Controller HTTPS API",
+        False,
+    ),
+    (
+        "linux_host",
+        "Linux Host (Arch / Ubuntu / Debian)",
+        "General-purpose Linux node managed via arcus (pacman/apt) and unattended ~/.agents sync.",
+        "compute",
+        LinuxHostConfig,
+        "SSH / Local psutil / arcus",
+        False,
+    ),
+    (
+        "truenas_blade",
+        "TrueNAS SCALE Blade",
+        "Immutable appliance blade managed via TrueNAS WebSocket JSON-RPC API (never host apt).",
+        "storage",
+        TrueNasBladeConfig,
+        "TrueNAS SCALE WebSocket JSON-RPC",
+        False,
+    ),
+    (
+        "ipmi_bmc",
+        "IPMI / Redfish BMC",
+        "Out-of-band chassis power, fan curve, thermal ceiling, wattage, and UID LED controller.",
+        "storage",
+        IpmiBmcConfig,
+        "IPMI lanplus / Redfish HTTPS",
+        False,
+    ),
+    (
+        "pihole_dns",
+        "Pi-hole Local DNS",
+        "Local DNS resolver and static A/AAAA/CNAME records for homelab domains.",
+        "network",
+        PiholeDnsConfig,
+        "Pi-hole REST API",
+        False,
+    ),
+    (
+        "caddy_proxy",
+        "Caddy Reverse Proxy",
+        "HTTPS ingress reverse proxy routing domain names to services across fleet nodes.",
+        "ingress",
+        CaddyProxyConfig,
+        "Caddy Admin API / Compose",
+        False,
+    ),
+    (
+        "authelia_auth",
+        "Authelia SSO & 2FA",
+        "Forward-auth identity gate protecting Caddy-exposed homelab services.",
+        "ingress",
+        AutheliaAuthConfig,
+        "Authelia YAML / Compose",
+        False,
+    ),
+    (
+        "wireguard_vpn",
+        "WireGuard VPN",
+        "Low-overhead bare-metal WireGuard tunnel for remote access and out-of-home game streaming.",
+        "network",
+        WireGuardVpnConfig,
+        "Native wg / systemd",
+        False,
+    ),
+    (
+        "docker_stack",
+        "Docker Compose Stack",
+        "Containerized service stack on a Linux host.",
+        "apps",
+        DockerStackConfig,
+        "Docker Engine / Compose",
+        False,
+    ),
+    (
+        "app_service",
+        "App / Project Service",
+        "User-facing application or forge project service hosted on any fleet node.",
+        "apps",
+        AppServiceConfig,
+        "HTTP health / forge-dashboard bridge",
+        True,
+    ),
+    (
+        "t3_environment",
+        "T3 Code Environment",
+        "Headless or desktop T3 Code compute environment participating in load-balanced agent execution.",
+        "compute",
+        T3EnvironmentConfig,
+        "T3 CLI status / OTLP metrics",
+        False,
+    ),
+)
+
+
+def driver_catalog() -> list[DriverDescriptor]:
+    """Build self-describing driver descriptors directly from domain Pydantic models."""
+    catalog: list[DriverDescriptor] = []
+    for kind, title, description, category, model, transport, supports_apply in _DRIVER_SPECS:
+        schema: dict[str, Any] = model.model_json_schema(mode="validation")
+        catalog.append(
+            DriverDescriptor(
+                node_kind=kind,
+                title=title,
+                description=description,
+                category=category,
+                supports_observe=True,
+                supports_apply=supports_apply,
+                transport=transport,
+                config_schema=schema,
+                sockets=list(NODE_SOCKETS[kind]),
+            )
+        )
+    return catalog
+
+
+def observe_local_host(node_id: str) -> NodeObservation:
+    """Sample live local CPU, memory, and OS metadata via psutil (cross-platform, read-only)."""
+    mem = psutil.virtual_memory()
+    cpu_pct = psutil.cpu_percent(interval=None)
+    metrics: dict[str, JsonValue] = {
+        "hostname": socket.gethostname(),
+        "os": platform.system(),
+        "cpu_count": psutil.cpu_count(logical=True) or 1,
+        "cpu_percent": round(cpu_pct, 1),
+        "ram_used_bytes": int(mem.used),
+        "ram_total_bytes": int(mem.total),
+        "ram_percent": round(mem.percent, 1),
+    }
+    return NodeObservation(
+        node_id=node_id,
+        status="online",
+        observed_at=time.time(),
+        detail=f"{metrics['hostname']} ({metrics['ram_percent']}% RAM)",
+        metrics=metrics,
+    )
+
+
+def _slugify(raw: str) -> str:
+    cleaned = _SLUG_CLEAN_RE.sub("-", raw.lower()).strip("-")
+    return cleaned[:60] or "app"
+
+
+def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "workstation-1") -> list[DiscoveredService]:
+    """Scan directories (up to depth 2) for `forge.project.toml` manifests and extract services."""
+    discovered: list[DiscoveredService] = []
+    seen_ids: set[str] = set()
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        candidates = [root / "forge.project.toml", *sorted(root.glob("*/forge.project.toml"))]
+        for manifest_path in candidates:
+            if not manifest_path.is_file():
+                continue
+            try:
+                data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            project = data.get("project")
+            if not isinstance(project, dict) or not isinstance(project.get("id"), str):
+                continue
+            project_id = project["id"]
+            project_name = str(project.get("name") or project_id)
+            services = data.get("services")
+            if not isinstance(services, list):
+                continue
+            for svc in services:
+                if not isinstance(svc, dict) or not isinstance(svc.get("id"), str):
+                    continue
+                port_cfg = svc.get("port")
+                port = _extract_port(port_cfg)
+                if port is None:
+                    continue
+                suggested = _slugify(f"{project_id}-{svc['id']}")
+                if suggested in seen_ids:
+                    continue
+                seen_ids.add(suggested)
+                host = str(svc.get("host") or "127.0.0.1")
+                open_path = str(svc.get("open") or "/")
+                if not open_path.startswith("/"):
+                    open_path = f"/{open_path}"
+                ready = svc.get("ready")
+                health_path = (
+                    str(ready["path"])
+                    if isinstance(ready, dict) and ready.get("kind") == "http" and isinstance(ready.get("path"), str)
+                    else None
+                )
+                discovered.append(
+                    DiscoveredService(
+                        suggested_id=suggested,
+                        label=f"{project_name}: {svc.get('label') or svc['id']}",
+                        host_node_id=host_node_id,
+                        category="Dev & Forge",
+                        runtime="forge_project",
+                        port=port,
+                        launch_url=f"http://{host}:{port}{open_path}",
+                        health_path=health_path,
+                        forge_project_id=project_id,
+                        source_path=str(manifest_path),
+                    )
+                )
+    return discovered
+
+
+def _extract_port(port_cfg: object) -> int | None:
+    if not isinstance(port_cfg, dict):
+        return None
+    policy = port_cfg.get("policy")
+    if policy == "pinned" and isinstance(port_cfg.get("port"), int):
+        return int(port_cfg["port"])
+    if policy == "dynamic" and isinstance(port_cfg.get("preferred"), int):
+        return int(port_cfg["preferred"])
+    return None

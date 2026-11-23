@@ -1,0 +1,6185 @@
+{
+  "components": {
+    "schemas": {
+      "ActionDescriptor": {
+        "properties": {
+          "confirm": {
+            "title": "Confirm",
+            "type": "boolean"
+          },
+          "danger": {
+            "title": "Danger",
+            "type": "boolean"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "input_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Input Schema",
+            "type": "object"
+          },
+          "min_tier": {
+            "enum": [
+              "read_only",
+              "plan_only",
+              "apply_safe",
+              "full_operator"
+            ],
+            "title": "Min Tier",
+            "type": "string"
+          },
+          "output_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Output Schema",
+            "type": "object"
+          },
+          "query": {
+            "title": "Query",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "input_schema",
+          "output_schema",
+          "danger",
+          "confirm",
+          "query",
+          "min_tier"
+        ],
+        "title": "ActionDescriptor",
+        "type": "object"
+      },
+      "AppServiceConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "bind_host": {
+            "default": "0.0.0.0",
+            "minLength": 1,
+            "title": "Bind Host",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "category": {
+            "default": "Apps",
+            "minLength": 1,
+            "title": "Category",
+            "type": "string",
+            "x-ui": {
+              "group": "Dashboard"
+            }
+          },
+          "controllable": {
+            "default": true,
+            "title": "Controllable",
+            "type": "boolean",
+            "x-ui": {
+              "group": "Runtime",
+              "widget": "toggle"
+            }
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean",
+            "x-ui": {
+              "group": "Runtime",
+              "widget": "toggle"
+            }
+          },
+          "forge_project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forge Project Id",
+            "x-ui": {
+              "format": "code",
+              "group": "Forge"
+            }
+          },
+          "health_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Health Path",
+            "x-ui": {
+              "format": "code",
+              "group": "Health"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "kind": {
+            "const": "app_service",
+            "default": "app_service",
+            "title": "Kind",
+            "type": "string"
+          },
+          "launch_url": {
+            "minLength": 1,
+            "title": "Launch Url",
+            "type": "string",
+            "x-ui": {
+              "format": "url",
+              "group": "Dashboard"
+            }
+          },
+          "port": {
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          },
+          "protocol": {
+            "default": "tcp",
+            "enum": [
+              "tcp",
+              "udp"
+            ],
+            "title": "Protocol",
+            "type": "string",
+            "x-ui": {
+              "group": "Network",
+              "widget": "select"
+            }
+          },
+          "runtime": {
+            "default": "external",
+            "enum": [
+              "forge_project",
+              "systemd",
+              "docker",
+              "truenas_app",
+              "external"
+            ],
+            "title": "Runtime",
+            "type": "string",
+            "x-ui": {
+              "group": "Runtime",
+              "widget": "select"
+            }
+          }
+        },
+        "required": [
+          "host_node_id",
+          "port",
+          "launch_url"
+        ],
+        "title": "AppServiceConfig",
+        "type": "object"
+      },
+      "ApplyPlanInput": {
+        "additionalProperties": false,
+        "properties": {
+          "approval_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Token",
+            "x-ui": {
+              "help": "Required for high or control_plane_critical plans.",
+              "widget": "secret"
+            }
+          },
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          }
+        },
+        "required": [
+          "draft_id"
+        ],
+        "title": "ApplyPlanInput",
+        "type": "object"
+      },
+      "ApplyResult": {
+        "additionalProperties": false,
+        "properties": {
+          "executed_steps": {
+            "title": "Executed Steps",
+            "type": "integer"
+          },
+          "highest_risk": {
+            "title": "Highest Risk",
+            "type": "string"
+          },
+          "new_revision": {
+            "title": "New Revision",
+            "type": "integer"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_id",
+          "new_revision",
+          "executed_steps",
+          "highest_risk"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
+      },
+      "ApprovalReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "approval_token": {
+            "title": "Approval Token",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "number"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "topology_hash": {
+            "title": "Topology Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_token",
+          "plan_id",
+          "topology_hash",
+          "expires_at"
+        ],
+        "title": "ApprovalReceipt",
+        "type": "object"
+      },
+      "AuditConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "default_limit": {
+            "default": 100,
+            "maximum": 1000.0,
+            "minimum": 10.0,
+            "title": "Default Limit",
+            "type": "integer",
+            "x-ui": {
+              "help": "Rows returned by default."
+            }
+          }
+        },
+        "title": "AuditConfig",
+        "type": "object"
+      },
+      "AuditEntry": {
+        "additionalProperties": false,
+        "description": "One recorded UI, API, CLI, or MCP invocation.",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "channel": {
+            "title": "Channel",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "tier": {
+            "title": "Tier",
+            "type": "string"
+          },
+          "ts": {
+            "title": "Ts",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "ts",
+          "actor",
+          "channel",
+          "tier",
+          "action",
+          "summary",
+          "outcome"
+        ],
+        "title": "AuditEntry",
+        "type": "object"
+      },
+      "AuditState": {
+        "properties": {
+          "recent": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "title": "Recent",
+            "type": "array",
+            "x-ui": {
+              "columns": [
+                "ts",
+                "actor",
+                "channel",
+                "tier",
+                "action",
+                "outcome"
+              ]
+            }
+          }
+        },
+        "required": [
+          "recent"
+        ],
+        "title": "AuditState",
+        "type": "object"
+      },
+      "AuditStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/AuditState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "AuditStateSnapshot",
+        "type": "object"
+      },
+      "AuthPolicyEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "domain_pattern": {
+            "minLength": 1,
+            "title": "Domain Pattern",
+            "type": "string"
+          },
+          "justification": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Justification"
+          },
+          "kind": {
+            "const": "auth_policy",
+            "default": "auth_policy",
+            "title": "Kind",
+            "type": "string"
+          },
+          "policy": {
+            "default": "two_factor",
+            "enum": [
+              "bypass",
+              "one_factor",
+              "two_factor",
+              "deny"
+            ],
+            "title": "Policy",
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain_pattern"
+        ],
+        "title": "AuthPolicyEdgeData",
+        "type": "object"
+      },
+      "AutheliaAuthConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "default_policy": {
+            "default": "two_factor",
+            "enum": [
+              "deny",
+              "one_factor",
+              "two_factor"
+            ],
+            "title": "Default Policy",
+            "type": "string",
+            "x-ui": {
+              "group": "Policy",
+              "widget": "select"
+            }
+          },
+          "deployment": {
+            "default": "docker_compose",
+            "enum": [
+              "docker_compose",
+              "systemd"
+            ],
+            "title": "Deployment",
+            "type": "string",
+            "x-ui": {
+              "group": "Runtime",
+              "widget": "select"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "kind": {
+            "const": "authelia_auth",
+            "default": "authelia_auth",
+            "title": "Kind",
+            "type": "string"
+          },
+          "port": {
+            "default": 9091,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          }
+        },
+        "required": [
+          "host_node_id"
+        ],
+        "title": "AutheliaAuthConfig",
+        "type": "object"
+      },
+      "BladeBayCell": {
+        "additionalProperties": false,
+        "properties": {
+          "bmc_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bmc Ip"
+          },
+          "col": {
+            "title": "Col",
+            "type": "integer"
+          },
+          "expected_hostname": {
+            "title": "Expected Hostname",
+            "type": "string"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "lifecycle": {
+            "anyOf": [
+              {
+                "enum": [
+                  "live",
+                  "planned",
+                  "decommissioned"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "empty",
+                "type": "string"
+              }
+            ],
+            "default": "empty",
+            "title": "Lifecycle",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "decommissioned": "neutral",
+                "empty": "neutral",
+                "live": "good",
+                "planned": "info"
+              }
+            }
+          },
+          "management_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Management Ip"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Id"
+          },
+          "row": {
+            "title": "Row",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "row",
+          "col",
+          "expected_hostname",
+          "node_id",
+          "label",
+          "lifecycle",
+          "management_ip",
+          "bmc_ip"
+        ],
+        "title": "BladeBayCell",
+        "type": "object"
+      },
+      "BladeBayPlacement": {
+        "additionalProperties": false,
+        "properties": {
+          "chassis_id": {
+            "minLength": 1,
+            "title": "Chassis Id",
+            "type": "string"
+          },
+          "col": {
+            "maximum": 16.0,
+            "minimum": 1.0,
+            "title": "Col",
+            "type": "integer"
+          },
+          "kind": {
+            "const": "blade_bay",
+            "default": "blade_bay",
+            "title": "Kind",
+            "type": "string"
+          },
+          "rack_id": {
+            "minLength": 1,
+            "title": "Rack Id",
+            "type": "string"
+          },
+          "row": {
+            "maximum": 16.0,
+            "minimum": 1.0,
+            "title": "Row",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rack_id",
+          "chassis_id",
+          "row",
+          "col"
+        ],
+        "title": "BladeBayPlacement",
+        "type": "object"
+      },
+      "BuildUsbBundleInput": {
+        "additionalProperties": false,
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/BundleRequest"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "bundle"
+        ],
+        "title": "BuildUsbBundleInput",
+        "type": "object"
+      },
+      "BundleRequest": {
+        "additionalProperties": false,
+        "description": "Input parameters for compiling a USB provisioning bundle.",
+        "properties": {
+          "arcus_release_url": {
+            "default": "https://github.com/grunclepug/arcus/releases/latest/download/arcus",
+            "title": "Arcus Release Url",
+            "type": "string"
+          },
+          "arcus_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Arcus Sha256",
+            "type": "string"
+          },
+          "dns_ip": {
+            "default": "192.168.2.3",
+            "title": "Dns Ip",
+            "type": "string"
+          },
+          "dotfiles_repo_url": {
+            "default": "https://github.com/poipoi300/dotfiles.git",
+            "title": "Dotfiles Repo Url",
+            "type": "string"
+          },
+          "gateway_ip": {
+            "default": "192.168.2.1",
+            "title": "Gateway Ip",
+            "type": "string"
+          },
+          "prefix_length": {
+            "default": 24,
+            "maximum": 30.0,
+            "minimum": 8.0,
+            "title": "Prefix Length",
+            "type": "integer"
+          },
+          "ssh_authorized_keys": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Ssh Authorized Keys",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ssh_authorized_keys",
+          "arcus_sha256"
+        ],
+        "title": "BundleRequest",
+        "type": "object"
+      },
+      "CaddyProxyConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "deployment": {
+            "default": "docker_compose",
+            "enum": [
+              "docker_compose",
+              "systemd"
+            ],
+            "title": "Deployment",
+            "type": "string",
+            "x-ui": {
+              "group": "Runtime",
+              "widget": "select"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "http_port": {
+            "default": 80,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Http Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          },
+          "https_port": {
+            "default": 443,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Https Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          },
+          "kind": {
+            "const": "caddy_proxy",
+            "default": "caddy_proxy",
+            "title": "Kind",
+            "type": "string"
+          },
+          "tls_mode": {
+            "default": "internal",
+            "enum": [
+              "internal",
+              "acme"
+            ],
+            "title": "Tls Mode",
+            "type": "string",
+            "x-ui": {
+              "group": "TLS",
+              "widget": "select"
+            }
+          }
+        },
+        "required": [
+          "host_node_id"
+        ],
+        "title": "CaddyProxyConfig",
+        "type": "object"
+      },
+      "CanvasPosition": {
+        "additionalProperties": false,
+        "properties": {
+          "x": {
+            "default": 0.0,
+            "title": "X",
+            "type": "number"
+          },
+          "y": {
+            "default": 0.0,
+            "title": "Y",
+            "type": "number"
+          }
+        },
+        "title": "CanvasPosition",
+        "type": "object"
+      },
+      "CreateDraftInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "placeholder": "add-caddy-route"
+            }
+          },
+          "source": {
+            "default": "ui",
+            "enum": [
+              "ui",
+              "cli",
+              "mcp",
+              "inventory_import"
+            ],
+            "title": "Source",
+            "type": "string",
+            "x-ui": {
+              "widget": "select"
+            }
+          },
+          "title": {
+            "maxLength": 140,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id",
+          "title"
+        ],
+        "title": "CreateDraftInput",
+        "type": "object"
+      },
+      "DashboardConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "show_planned_cards": {
+            "default": true,
+            "title": "Show Planned Cards",
+            "type": "boolean",
+            "x-ui": {
+              "help": "Include planned/offline services on the main card grid.",
+              "widget": "toggle"
+            }
+          }
+        },
+        "title": "DashboardConfig",
+        "type": "object"
+      },
+      "DashboardState": {
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceCard"
+            },
+            "title": "Cards",
+            "type": "array"
+          },
+          "categories": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "online_count": {
+            "default": 0,
+            "title": "Online Count",
+            "type": "integer"
+          },
+          "total_count": {
+            "default": 0,
+            "title": "Total Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cards",
+          "categories",
+          "online_count",
+          "total_count"
+        ],
+        "title": "DashboardState",
+        "type": "object"
+      },
+      "DashboardStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DashboardState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "DashboardStateSnapshot",
+        "type": "object"
+      },
+      "DeleteEdgeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          },
+          "edge_id": {
+            "title": "Edge Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id",
+          "edge_id"
+        ],
+        "title": "DeleteEdgeInput",
+        "type": "object"
+      },
+      "DeleteNodeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "draft_id",
+          "node_id"
+        ],
+        "title": "DeleteNodeInput",
+        "type": "object"
+      },
+      "DependsOnEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "hard": {
+            "default": true,
+            "title": "Hard",
+            "type": "boolean"
+          },
+          "kind": {
+            "const": "depends_on",
+            "default": "depends_on",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "title": "DependsOnEdgeData",
+        "type": "object"
+      },
+      "DiscoveredService": {
+        "additionalProperties": false,
+        "description": "One app or service found during read-only inventory discovery.",
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "forge_project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forge Project Id"
+          },
+          "health_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Health Path"
+          },
+          "host_node_id": {
+            "title": "Host Node Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "launch_url": {
+            "title": "Launch Url",
+            "type": "string"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "runtime": {
+            "enum": [
+              "forge_project",
+              "external"
+            ],
+            "title": "Runtime",
+            "type": "string"
+          },
+          "source_path": {
+            "title": "Source Path",
+            "type": "string",
+            "x-ui": {
+              "format": "path"
+            }
+          },
+          "suggested_id": {
+            "title": "Suggested Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suggested_id",
+          "label",
+          "host_node_id",
+          "category",
+          "runtime",
+          "port",
+          "launch_url",
+          "health_path",
+          "forge_project_id",
+          "source_path"
+        ],
+        "title": "DiscoveredService",
+        "type": "object"
+      },
+      "DnsRecordEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "fqdn": {
+            "minLength": 1,
+            "title": "Fqdn",
+            "type": "string"
+          },
+          "kind": {
+            "const": "dns_record",
+            "default": "dns_record",
+            "title": "Kind",
+            "type": "string"
+          },
+          "record_type": {
+            "default": "A",
+            "enum": [
+              "A",
+              "AAAA",
+              "CNAME"
+            ],
+            "title": "Record Type",
+            "type": "string"
+          },
+          "target_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ip"
+          }
+        },
+        "required": [
+          "fqdn"
+        ],
+        "title": "DnsRecordEdgeData",
+        "type": "object"
+      },
+      "DockerStackConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "compose_path": {
+            "minLength": 1,
+            "title": "Compose Path",
+            "type": "string",
+            "x-ui": {
+              "format": "path",
+              "group": "Compose"
+            }
+          },
+          "compose_project": {
+            "minLength": 1,
+            "title": "Compose Project",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Compose"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "kind": {
+            "const": "docker_stack",
+            "default": "docker_stack",
+            "title": "Kind",
+            "type": "string"
+          },
+          "published_ports": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Published Ports",
+            "type": "array",
+            "x-ui": {
+              "group": "Network"
+            }
+          }
+        },
+        "required": [
+          "host_node_id",
+          "compose_project",
+          "compose_path"
+        ],
+        "title": "DockerStackConfig",
+        "type": "object"
+      },
+      "Draft": {
+        "additionalProperties": false,
+        "description": "Staged desired-state mutation pinned to a committed base revision.",
+        "properties": {
+          "base_revision": {
+            "minimum": 1.0,
+            "title": "Base Revision",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "number"
+          },
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/TopologyGraph"
+          },
+          "source": {
+            "default": "ui",
+            "enum": [
+              "ui",
+              "cli",
+              "mcp",
+              "inventory_import"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 140,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id",
+          "title",
+          "base_revision",
+          "source",
+          "created_at",
+          "graph"
+        ],
+        "title": "Draft",
+        "type": "object"
+      },
+      "DraftRef": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          }
+        },
+        "required": [
+          "draft_id"
+        ],
+        "title": "DraftRef",
+        "type": "object"
+      },
+      "DriverDescriptor": {
+        "additionalProperties": false,
+        "description": "Self-description of one node driver used by the canvas palette and inspector.",
+        "properties": {
+          "category": {
+            "enum": [
+              "network",
+              "compute",
+              "storage",
+              "ingress",
+              "apps"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "config_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Config Schema",
+            "type": "object"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "node_kind": {
+            "enum": [
+              "gateway",
+              "unifi_switch",
+              "linux_host",
+              "truenas_blade",
+              "ipmi_bmc",
+              "pihole_dns",
+              "caddy_proxy",
+              "authelia_auth",
+              "wireguard_vpn",
+              "docker_stack",
+              "app_service",
+              "t3_environment"
+            ],
+            "title": "Node Kind",
+            "type": "string"
+          },
+          "sockets": {
+            "items": {
+              "$ref": "#/components/schemas/SocketSpec"
+            },
+            "title": "Sockets",
+            "type": "array"
+          },
+          "supports_apply": {
+            "default": false,
+            "title": "Supports Apply",
+            "type": "boolean"
+          },
+          "supports_observe": {
+            "default": true,
+            "title": "Supports Observe",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "transport": {
+            "title": "Transport",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_kind",
+          "title",
+          "description",
+          "category",
+          "supports_observe",
+          "supports_apply",
+          "transport",
+          "config_schema",
+          "sockets"
+        ],
+        "title": "DriverDescriptor",
+        "type": "object"
+      },
+      "DriversConfig": {
+        "additionalProperties": false,
+        "properties": {},
+        "title": "DriversConfig",
+        "type": "object"
+      },
+      "DriversState": {
+        "properties": {
+          "drivers": {
+            "items": {
+              "$ref": "#/components/schemas/DriverDescriptor"
+            },
+            "title": "Drivers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "drivers"
+        ],
+        "title": "DriversState",
+        "type": "object"
+      },
+      "DriversStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DriversState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "DriversStateSnapshot",
+        "type": "object"
+      },
+      "EthernetEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "ethernet",
+            "default": "ethernet",
+            "title": "Kind",
+            "type": "string"
+          },
+          "poe": {
+            "default": false,
+            "title": "Poe",
+            "type": "boolean"
+          },
+          "speed_mbps": {
+            "anyOf": [
+              {
+                "maximum": 100000.0,
+                "minimum": 10.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speed Mbps"
+          },
+          "switch_port": {
+            "maximum": 96.0,
+            "minimum": 1.0,
+            "title": "Switch Port",
+            "type": "integer"
+          },
+          "trunk_vlans": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Trunk Vlans",
+            "type": "array"
+          },
+          "vlan_id": {
+            "default": 1,
+            "maximum": 4094.0,
+            "minimum": 1.0,
+            "title": "Vlan Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "switch_port"
+        ],
+        "title": "EthernetEdgeData",
+        "type": "object"
+      },
+      "EventDescriptor": {
+        "properties": {
+          "schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Schema",
+            "type": "object"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "schema"
+        ],
+        "title": "EventDescriptor",
+        "type": "object"
+      },
+      "EventEnvelope": {
+        "description": "Wire representation of a published event.",
+        "properties": {
+          "data": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Data",
+            "type": "object"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Id"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "service": {
+            "title": "Service",
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "success",
+              "warning",
+              "error"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "ts": {
+            "title": "Ts",
+            "type": "number"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "ts",
+          "service",
+          "type",
+          "node_id",
+          "title",
+          "severity",
+          "data"
+        ],
+        "title": "EventEnvelope",
+        "type": "object"
+      },
+      "EventMessage": {
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/EventEnvelope"
+          },
+          "kind": {
+            "const": "event",
+            "default": "event",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "event"
+        ],
+        "title": "EventMessage",
+        "type": "object"
+      },
+      "ExecutionPhase": {
+        "additionalProperties": false,
+        "properties": {
+          "order": {
+            "title": "Order",
+            "type": "integer"
+          },
+          "parallel_safe": {
+            "title": "Parallel Safe",
+            "type": "boolean"
+          },
+          "phase_id": {
+            "title": "Phase Id",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/PlanStep"
+            },
+            "title": "Steps",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phase_id",
+          "title",
+          "order",
+          "parallel_safe",
+          "steps"
+        ],
+        "title": "ExecutionPhase",
+        "type": "object"
+      },
+      "ExecutionPlan": {
+        "additionalProperties": false,
+        "properties": {
+          "base_revision": {
+            "title": "Base Revision",
+            "type": "integer"
+          },
+          "blocked": {
+            "title": "Blocked",
+            "type": "boolean"
+          },
+          "committed_revision": {
+            "title": "Committed Revision",
+            "type": "integer"
+          },
+          "cut_vertices": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cut Vertices",
+            "type": "array"
+          },
+          "diagnostics": {
+            "items": {
+              "$ref": "#/components/schemas/PreflightDiagnostic"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "generated_at": {
+            "title": "Generated At",
+            "type": "number",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "highest_risk": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "control_plane_critical"
+            ],
+            "title": "Highest Risk",
+            "type": "string"
+          },
+          "phases": {
+            "items": {
+              "$ref": "#/components/schemas/ExecutionPhase"
+            },
+            "title": "Phases",
+            "type": "array"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "topology_hash": {
+            "title": "Topology Hash",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          }
+        },
+        "required": [
+          "plan_id",
+          "draft_id",
+          "base_revision",
+          "committed_revision",
+          "generated_at",
+          "topology_hash",
+          "blocked",
+          "highest_risk",
+          "cut_vertices",
+          "diagnostics",
+          "phases"
+        ],
+        "title": "ExecutionPlan",
+        "type": "object"
+      },
+      "FieldChange": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "before": {
+            "$ref": "#/components/schemas/JsonValue"
+          },
+          "field": {
+            "title": "Field",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "before",
+          "after"
+        ],
+        "title": "FieldChange",
+        "type": "object"
+      },
+      "FleetNode": {
+        "additionalProperties": false,
+        "description": "One modeled node in the homelab fleet graph.",
+        "properties": {
+          "canvas_pos": {
+            "$ref": "#/components/schemas/CanvasPosition"
+          },
+          "config": {
+            "discriminator": {
+              "mapping": {
+                "app_service": "#/components/schemas/AppServiceConfig",
+                "authelia_auth": "#/components/schemas/AutheliaAuthConfig",
+                "caddy_proxy": "#/components/schemas/CaddyProxyConfig",
+                "docker_stack": "#/components/schemas/DockerStackConfig",
+                "gateway": "#/components/schemas/GatewayConfig",
+                "ipmi_bmc": "#/components/schemas/IpmiBmcConfig",
+                "linux_host": "#/components/schemas/LinuxHostConfig",
+                "pihole_dns": "#/components/schemas/PiholeDnsConfig",
+                "t3_environment": "#/components/schemas/T3EnvironmentConfig",
+                "truenas_blade": "#/components/schemas/TrueNasBladeConfig",
+                "unifi_switch": "#/components/schemas/UniFiSwitchConfig",
+                "wireguard_vpn": "#/components/schemas/WireGuardVpnConfig"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewayConfig"
+              },
+              {
+                "$ref": "#/components/schemas/UniFiSwitchConfig"
+              },
+              {
+                "$ref": "#/components/schemas/LinuxHostConfig"
+              },
+              {
+                "$ref": "#/components/schemas/TrueNasBladeConfig"
+              },
+              {
+                "$ref": "#/components/schemas/IpmiBmcConfig"
+              },
+              {
+                "$ref": "#/components/schemas/PiholeDnsConfig"
+              },
+              {
+                "$ref": "#/components/schemas/CaddyProxyConfig"
+              },
+              {
+                "$ref": "#/components/schemas/AutheliaAuthConfig"
+              },
+              {
+                "$ref": "#/components/schemas/WireGuardVpnConfig"
+              },
+              {
+                "$ref": "#/components/schemas/DockerStackConfig"
+              },
+              {
+                "$ref": "#/components/schemas/AppServiceConfig"
+              },
+              {
+                "$ref": "#/components/schemas/T3EnvironmentConfig"
+              }
+            ],
+            "title": "Config"
+          },
+          "control_plane_role": {
+            "default": "workload",
+            "enum": [
+              "hub",
+              "operator",
+              "critical_path",
+              "workload"
+            ],
+            "title": "Control Plane Role",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "lifecycle": {
+            "default": "live",
+            "enum": [
+              "live",
+              "planned",
+              "decommissioned"
+            ],
+            "title": "Lifecycle",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "decommissioned": "neutral",
+                "live": "good",
+                "planned": "info"
+              }
+            }
+          },
+          "mixins": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Mixins",
+            "type": "array"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Overrides",
+            "type": "object"
+          },
+          "params": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "title": "Params",
+            "type": "object"
+          },
+          "profile_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile Id"
+          },
+          "rack_placement": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "blade_bay": "#/components/schemas/BladeBayPlacement",
+                    "u_unit": "#/components/schemas/UUnitPlacement"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/UUnitPlacement"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BladeBayPlacement"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rack Placement"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "config"
+        ],
+        "title": "FleetNode",
+        "type": "object"
+      },
+      "FleetRackSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "off_rack_nodes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Off Rack Nodes",
+            "type": "array"
+          },
+          "racks": {
+            "items": {
+              "$ref": "#/components/schemas/RackLayoutView"
+            },
+            "title": "Racks",
+            "type": "array"
+          }
+        },
+        "required": [
+          "racks",
+          "off_rack_nodes"
+        ],
+        "title": "FleetRackSnapshot",
+        "type": "object"
+      },
+      "FleetRackSnapshotSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/FleetRackSnapshot"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "FleetRackSnapshotSnapshot",
+        "type": "object"
+      },
+      "GatewayConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "dhcp_range_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dhcp Range End",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "dhcp_range_start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dhcp Range Start",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "kind": {
+            "const": "gateway",
+            "default": "gateway",
+            "title": "Kind",
+            "type": "string"
+          },
+          "lan_cidr": {
+            "default": "192.168.2.0/24",
+            "title": "Lan Cidr",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "management_ip": {
+            "title": "Management Ip",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          }
+        },
+        "required": [
+          "management_ip"
+        ],
+        "title": "GatewayConfig",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "HardwareMixin": {
+        "additionalProperties": false,
+        "description": "Composable hardware or role overlay layered onto a profile.",
+        "properties": {
+          "applies_to": {
+            "items": {
+              "enum": [
+                "gateway",
+                "unifi_switch",
+                "linux_host",
+                "truenas_blade",
+                "ipmi_bmc",
+                "pihole_dns",
+                "caddy_proxy",
+                "authelia_auth",
+                "wireguard_vpn",
+                "docker_stack",
+                "app_service",
+                "t3_environment"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Applies To",
+            "type": "array"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Values",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "applies_to"
+        ],
+        "title": "HardwareMixin",
+        "type": "object"
+      },
+      "Health": {
+        "properties": {
+          "services": {
+            "title": "Services",
+            "type": "integer"
+          },
+          "status": {
+            "const": "ok",
+            "default": "ok",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "services"
+        ],
+        "title": "Health",
+        "type": "object"
+      },
+      "HelloMessage": {
+        "properties": {
+          "kind": {
+            "const": "hello",
+            "default": "hello",
+            "title": "Kind",
+            "type": "string"
+          },
+          "states": {
+            "items": {
+              "$ref": "#/components/schemas/StateSnapshot"
+            },
+            "title": "States",
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "states"
+        ],
+        "title": "HelloMessage",
+        "type": "object"
+      },
+      "HostsWorkloadEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "isolation": {
+            "default": "native",
+            "enum": [
+              "native",
+              "docker",
+              "vm",
+              "lxc"
+            ],
+            "title": "Isolation",
+            "type": "string"
+          },
+          "kind": {
+            "const": "hosts_workload",
+            "default": "hosts_workload",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "title": "HostsWorkloadEdgeData",
+        "type": "object"
+      },
+      "HttpUpstreamEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_required": {
+            "default": true,
+            "title": "Auth Required",
+            "type": "boolean"
+          },
+          "hostname": {
+            "minLength": 1,
+            "title": "Hostname",
+            "type": "string"
+          },
+          "kind": {
+            "const": "http_upstream",
+            "default": "http_upstream",
+            "title": "Kind",
+            "type": "string"
+          },
+          "tls_upstream": {
+            "default": false,
+            "title": "Tls Upstream",
+            "type": "boolean"
+          },
+          "upstream_port": {
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Upstream Port",
+            "type": "integer"
+          },
+          "websocket": {
+            "default": false,
+            "title": "Websocket",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hostname",
+          "upstream_port"
+        ],
+        "title": "HttpUpstreamEdgeData",
+        "type": "object"
+      },
+      "ImportDiscoveredInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "default": "inventory-import",
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "placeholder": "inventory-import"
+            }
+          },
+          "service_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Service Ids",
+            "type": "array",
+            "x-ui": {
+              "help": "Subset of discovered suggested_id values to import; empty imports all new."
+            }
+          }
+        },
+        "title": "ImportDiscoveredInput",
+        "type": "object"
+      },
+      "InventoryConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "forge_scan_roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Forge Scan Roots",
+            "type": "array",
+            "x-ui": {
+              "help": "Directories scanned read-only for forge.project.toml services.",
+              "widget": "tags"
+            }
+          },
+          "local_host_node_id": {
+            "default": "workstation-1",
+            "title": "Local Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "help": "Topology node ID representing this local machine."
+            }
+          }
+        },
+        "title": "InventoryConfig",
+        "type": "object"
+      },
+      "InventoryState": {
+        "properties": {
+          "discovered_services": {
+            "items": {
+              "$ref": "#/components/schemas/DiscoveredService"
+            },
+            "title": "Discovered Services",
+            "type": "array"
+          },
+          "last_scanned_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scanned At",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "local_observation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "local_observation",
+          "discovered_services",
+          "last_scanned_at"
+        ],
+        "title": "InventoryState",
+        "type": "object"
+      },
+      "InventoryStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/InventoryState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "InventoryStateSnapshot",
+        "type": "object"
+      },
+      "IpmiBmcConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "bmc_secret": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "advanced": true,
+              "group": "Credentials"
+            }
+          },
+          "fan_policy": {
+            "default": "quiet",
+            "enum": [
+              "quiet",
+              "balanced",
+              "performance"
+            ],
+            "title": "Fan Policy",
+            "type": "string",
+            "x-ui": {
+              "group": "Thermals",
+              "widget": "select"
+            }
+          },
+          "kind": {
+            "const": "ipmi_bmc",
+            "default": "ipmi_bmc",
+            "title": "Kind",
+            "type": "string"
+          },
+          "management_ip": {
+            "title": "Management Ip",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "max_temp_c": {
+            "default": 78,
+            "maximum": 105.0,
+            "minimum": 40.0,
+            "title": "Max Temp C",
+            "type": "integer",
+            "x-ui": {
+              "group": "Thermals",
+              "unit": "C"
+            }
+          },
+          "protocol": {
+            "default": "ipmi",
+            "enum": [
+              "ipmi",
+              "redfish"
+            ],
+            "title": "Protocol",
+            "type": "string",
+            "x-ui": {
+              "group": "BMC",
+              "widget": "select"
+            }
+          },
+          "target_node_id": {
+            "minLength": 1,
+            "title": "Target Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "BMC"
+            }
+          }
+        },
+        "required": [
+          "management_ip",
+          "target_node_id"
+        ],
+        "title": "IpmiBmcConfig",
+        "type": "object"
+      },
+      "JsonValue": {},
+      "LinuxHostConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "arcus_profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arcus Profile",
+            "x-ui": {
+              "group": "Config Sync"
+            }
+          },
+          "hostname": {
+            "minLength": 1,
+            "title": "Hostname",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Identity"
+            }
+          },
+          "keep_lightweight": {
+            "default": false,
+            "title": "Keep Lightweight",
+            "type": "boolean",
+            "x-ui": {
+              "group": "Policy",
+              "help": "Reserve this host for brain/interconnect duties rather than heavy compute workloads.",
+              "widget": "toggle"
+            }
+          },
+          "kind": {
+            "const": "linux_host",
+            "default": "linux_host",
+            "title": "Kind",
+            "type": "string"
+          },
+          "management_ip": {
+            "title": "Management Ip",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "os_family": {
+            "default": "ubuntu",
+            "enum": [
+              "arch",
+              "ubuntu",
+              "debian",
+              "raspbian"
+            ],
+            "title": "Os Family",
+            "type": "string",
+            "x-ui": {
+              "group": "Identity",
+              "widget": "select"
+            }
+          },
+          "ssh_port": {
+            "default": 22,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Ssh Port",
+            "type": "integer",
+            "x-ui": {
+              "advanced": true,
+              "group": "Access"
+            }
+          },
+          "ssh_user": {
+            "default": "admin",
+            "minLength": 1,
+            "title": "Ssh User",
+            "type": "string",
+            "x-ui": {
+              "group": "Access"
+            }
+          }
+        },
+        "required": [
+          "hostname",
+          "management_ip"
+        ],
+        "title": "LinuxHostConfig",
+        "type": "object"
+      },
+      "ListAuditInput": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "ListAuditInput",
+        "type": "object"
+      },
+      "ManagesBmcEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "default": "lanplus",
+            "minLength": 1,
+            "title": "Channel",
+            "type": "string"
+          },
+          "kind": {
+            "const": "manages_bmc",
+            "default": "manages_bmc",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "title": "ManagesBmcEdgeData",
+        "type": "object"
+      },
+      "MintApprovalInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          },
+          "issued_by": {
+            "default": "operator",
+            "minLength": 1,
+            "title": "Issued By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id"
+        ],
+        "title": "MintApprovalInput",
+        "type": "object"
+      },
+      "NoInput": {
+        "description": "Empty action input model.",
+        "properties": {},
+        "title": "NoInput",
+        "type": "object"
+      },
+      "NodeObservation": {
+        "additionalProperties": false,
+        "description": "Latest observed live state for one fleet node.",
+        "properties": {
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "metrics": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Metrics",
+            "type": "object"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "observed_at": {
+            "title": "Observed At",
+            "type": "number",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "status": {
+            "enum": [
+              "online",
+              "degraded",
+              "offline",
+              "planned",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "degraded": "warn",
+                "offline": "bad",
+                "online": "good",
+                "planned": "info",
+                "unknown": "neutral"
+              }
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "status",
+          "observed_at",
+          "detail",
+          "metrics"
+        ],
+        "title": "NodeObservation",
+        "type": "object"
+      },
+      "NodeProfile": {
+        "additionalProperties": false,
+        "description": "Reusable base configuration template with optional parent inheritance.",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "extends": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extends"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "node_kind": {
+            "enum": [
+              "gateway",
+              "unifi_switch",
+              "linux_host",
+              "truenas_blade",
+              "ipmi_bmc",
+              "pihole_dns",
+              "caddy_proxy",
+              "authelia_auth",
+              "wireguard_vpn",
+              "docker_stack",
+              "app_service",
+              "t3_environment"
+            ],
+            "title": "Node Kind",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Values",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "node_kind"
+        ],
+        "title": "NodeProfile",
+        "type": "object"
+      },
+      "PiholeDnsConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "api_secret": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "advanced": true,
+              "group": "Credentials"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "kind": {
+            "const": "pihole_dns",
+            "default": "pihole_dns",
+            "title": "Kind",
+            "type": "string"
+          },
+          "local_domain": {
+            "default": "home.arpa",
+            "minLength": 1,
+            "title": "Local Domain",
+            "type": "string",
+            "x-ui": {
+              "group": "DNS"
+            }
+          },
+          "management_ip": {
+            "title": "Management Ip",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "web_port": {
+            "default": 80,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Web Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "DNS"
+            }
+          }
+        },
+        "required": [
+          "host_node_id",
+          "management_ip"
+        ],
+        "title": "PiholeDnsConfig",
+        "type": "object"
+      },
+      "PlanStep": {
+        "additionalProperties": false,
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/FieldChange"
+            },
+            "title": "Changes",
+            "type": "array"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Depends On",
+            "type": "array"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "node_kind": {
+            "enum": [
+              "gateway",
+              "unifi_switch",
+              "linux_host",
+              "truenas_blade",
+              "ipmi_bmc",
+              "pihole_dns",
+              "caddy_proxy",
+              "authelia_auth",
+              "wireguard_vpn",
+              "docker_stack",
+              "app_service",
+              "t3_environment"
+            ],
+            "title": "Node Kind",
+            "type": "string"
+          },
+          "operation": {
+            "enum": [
+              "create",
+              "update",
+              "delete",
+              "start",
+              "stop",
+              "restart"
+            ],
+            "title": "Operation",
+            "type": "string",
+            "x-ui": {
+              "format": "badge"
+            }
+          },
+          "requires_break_glass": {
+            "default": false,
+            "title": "Requires Break Glass",
+            "type": "boolean"
+          },
+          "risk": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "control_plane_critical"
+            ],
+            "title": "Risk",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "control_plane_critical": "bad",
+                "high": "warn",
+                "low": "good",
+                "medium": "info"
+              }
+            }
+          },
+          "rollback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RollbackSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "step_id": {
+            "title": "Step Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/VerificationSpec"
+          }
+        },
+        "required": [
+          "step_id",
+          "node_id",
+          "node_kind",
+          "operation",
+          "risk",
+          "summary",
+          "changes",
+          "depends_on",
+          "rollback",
+          "verification",
+          "requires_break_glass"
+        ],
+        "title": "PlanStep",
+        "type": "object"
+      },
+      "PlannerConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "approval_ttl_s": {
+            "default": 900,
+            "maximum": 3600.0,
+            "minimum": 60.0,
+            "title": "Approval Ttl S",
+            "type": "integer",
+            "x-ui": {
+              "help": "Lifetime of human approval tokens for critical plans.",
+              "widget": "duration"
+            }
+          }
+        },
+        "title": "PlannerConfig",
+        "type": "object"
+      },
+      "PlannerState": {
+        "properties": {
+          "applied_count": {
+            "default": 0,
+            "title": "Applied Count",
+            "type": "integer"
+          },
+          "last_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "last_plan",
+          "applied_count"
+        ],
+        "title": "PlannerState",
+        "type": "object"
+      },
+      "PlannerStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PlannerState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "PlannerStateSnapshot",
+        "type": "object"
+      },
+      "PreflightDiagnostic": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "edge_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Edge Ids",
+            "type": "array"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "node_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Node Ids",
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "error",
+              "warning",
+              "info"
+            ],
+            "title": "Severity",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "error": "bad",
+                "info": "info",
+                "warning": "warn"
+              }
+            }
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "message",
+          "node_ids",
+          "edge_ids"
+        ],
+        "title": "PreflightDiagnostic",
+        "type": "object"
+      },
+      "ProfilesConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "enrollment_ttl_s": {
+            "default": 86400,
+            "maximum": 604800.0,
+            "minimum": 300.0,
+            "title": "Enrollment Ttl S",
+            "type": "integer",
+            "x-ui": {
+              "help": "Lifetime of one-time USB enrollment tokens.",
+              "widget": "duration"
+            }
+          },
+          "hub_cert_sha256": {
+            "default": "0000000000000000000000000000000000000000000000000000000000000000",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Hub Cert Sha256",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "help": "SHA-256 fingerprint of the hub TLS certificate."
+            }
+          },
+          "hub_url": {
+            "default": "https://fleet.home.arpa",
+            "title": "Hub Url",
+            "type": "string",
+            "x-ui": {
+              "format": "url",
+              "help": "Hub URL embedded in USB enrollment tickets."
+            }
+          }
+        },
+        "title": "ProfilesConfig",
+        "type": "object"
+      },
+      "ProfilesState": {
+        "properties": {
+          "mixins": {
+            "items": {
+              "$ref": "#/components/schemas/HardwareMixin"
+            },
+            "title": "Mixins",
+            "type": "array"
+          },
+          "profiles": {
+            "items": {
+              "$ref": "#/components/schemas/NodeProfile"
+            },
+            "title": "Profiles",
+            "type": "array"
+          }
+        },
+        "required": [
+          "profiles",
+          "mixins"
+        ],
+        "title": "ProfilesState",
+        "type": "object"
+      },
+      "ProfilesStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProfilesState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "ProfilesStateSnapshot",
+        "type": "object"
+      },
+      "ProvenanceEntry": {
+        "additionalProperties": false,
+        "description": "Origin of one resolved field value.",
+        "properties": {
+          "layer_kind": {
+            "enum": [
+              "default",
+              "profile",
+              "mixin",
+              "override"
+            ],
+            "title": "Layer Kind",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "source_id": {
+            "title": "Source Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "layer_kind",
+          "source_id"
+        ],
+        "title": "ProvenanceEntry",
+        "type": "object"
+      },
+      "ProvisioningBundle": {
+        "additionalProperties": false,
+        "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or installer USB.",
+        "properties": {
+          "enrollment_token_id": {
+            "title": "Enrollment Token Id",
+            "type": "string"
+          },
+          "files": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Files",
+            "type": "object"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "sha256sums": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Sha256Sums",
+            "type": "object"
+          },
+          "target_os": {
+            "enum": [
+              "ubuntu",
+              "debian",
+              "truenas_scale"
+            ],
+            "title": "Target Os",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "target_os",
+          "profile_id",
+          "enrollment_token_id",
+          "files",
+          "sha256sums"
+        ],
+        "title": "ProvisioningBundle",
+        "type": "object"
+      },
+      "RackConfig": {
+        "additionalProperties": false,
+        "properties": {},
+        "title": "RackConfig",
+        "type": "object"
+      },
+      "RackDefinition": {
+        "additionalProperties": false,
+        "description": "Physical rack container with optional blade chassis grid.",
+        "properties": {
+          "blade_cols": {
+            "default": 0,
+            "maximum": 16.0,
+            "minimum": 0.0,
+            "title": "Blade Cols",
+            "type": "integer"
+          },
+          "blade_rows": {
+            "default": 0,
+            "maximum": 16.0,
+            "minimum": 0.0,
+            "title": "Blade Rows",
+            "type": "integer"
+          },
+          "chassis_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chassis Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "total_u": {
+            "default": 12,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Total U",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "total_u",
+          "chassis_id",
+          "blade_rows",
+          "blade_cols"
+        ],
+        "title": "RackDefinition",
+        "type": "object"
+      },
+      "RackLayoutView": {
+        "additionalProperties": false,
+        "properties": {
+          "blade_cells": {
+            "items": {
+              "$ref": "#/components/schemas/BladeBayCell"
+            },
+            "title": "Blade Cells",
+            "type": "array"
+          },
+          "rack": {
+            "$ref": "#/components/schemas/RackDefinition"
+          },
+          "switch_ports": {
+            "items": {
+              "$ref": "#/components/schemas/SwitchPortBinding"
+            },
+            "title": "Switch Ports",
+            "type": "array"
+          },
+          "u_units": {
+            "items": {
+              "$ref": "#/components/schemas/RackUnitSlot"
+            },
+            "title": "U Units",
+            "type": "array"
+          }
+        },
+        "required": [
+          "rack",
+          "u_units",
+          "blade_cells",
+          "switch_ports"
+        ],
+        "title": "RackLayoutView",
+        "type": "object"
+      },
+      "RackUnitSlot": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "gateway",
+              "unifi_switch",
+              "linux_host",
+              "truenas_blade",
+              "ipmi_bmc",
+              "pihole_dns",
+              "caddy_proxy",
+              "authelia_auth",
+              "wireguard_vpn",
+              "docker_stack",
+              "app_service",
+              "t3_environment"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "lifecycle": {
+            "enum": [
+              "live",
+              "planned",
+              "decommissioned"
+            ],
+            "title": "Lifecycle",
+            "type": "string"
+          },
+          "management_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Management Ip"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "u_height": {
+            "title": "U Height",
+            "type": "integer"
+          },
+          "u_start": {
+            "title": "U Start",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "label",
+          "kind",
+          "lifecycle",
+          "u_start",
+          "u_height",
+          "management_ip"
+        ],
+        "title": "RackUnitSlot",
+        "type": "object"
+      },
+      "ResolveProfileInput": {
+        "additionalProperties": false,
+        "properties": {
+          "mixin_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Mixin Ids",
+            "type": "array"
+          },
+          "node_id": {
+            "default": "preview-node",
+            "title": "Node Id",
+            "type": "string"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Overrides",
+            "type": "object"
+          },
+          "params": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "title": "Params",
+            "type": "object"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile_id"
+        ],
+        "title": "ResolveProfileInput",
+        "type": "object"
+      },
+      "ResolvedProfile": {
+        "additionalProperties": false,
+        "description": "Concrete merged configuration plus per-field provenance chain.",
+        "properties": {
+          "applied_mixins": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Applied Mixins",
+            "type": "array"
+          },
+          "chain": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Chain",
+            "type": "array"
+          },
+          "node_kind": {
+            "enum": [
+              "gateway",
+              "unifi_switch",
+              "linux_host",
+              "truenas_blade",
+              "ipmi_bmc",
+              "pihole_dns",
+              "caddy_proxy",
+              "authelia_auth",
+              "wireguard_vpn",
+              "docker_stack",
+              "app_service",
+              "t3_environment"
+            ],
+            "title": "Node Kind",
+            "type": "string"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "provenance": {
+            "items": {
+              "$ref": "#/components/schemas/ProvenanceEntry"
+            },
+            "title": "Provenance",
+            "type": "array"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Values",
+            "type": "object"
+          }
+        },
+        "required": [
+          "profile_id",
+          "node_kind",
+          "chain",
+          "applied_mixins",
+          "values",
+          "provenance"
+        ],
+        "title": "ResolvedProfile",
+        "type": "object"
+      },
+      "RollbackSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "deadman_timeout_s": {
+            "anyOf": [
+              {
+                "maximum": 600.0,
+                "minimum": 30.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadman Timeout S"
+          },
+          "notes": {
+            "default": "",
+            "title": "Notes",
+            "type": "string"
+          },
+          "strategy": {
+            "enum": [
+              "deadman_revert",
+              "restore_previous_config",
+              "reverse_toggle"
+            ],
+            "title": "Strategy",
+            "type": "string"
+          }
+        },
+        "required": [
+          "strategy",
+          "deadman_timeout_s",
+          "notes"
+        ],
+        "title": "RollbackSpec",
+        "type": "object"
+      },
+      "SecretRef": {
+        "additionalProperties": false,
+        "description": "Opaque pointer to a secret stored outside the fleet graph.",
+        "properties": {
+          "provider": {
+            "enum": [
+              "bitwarden",
+              "onepassword",
+              "keyring",
+              "env"
+            ],
+            "title": "Provider",
+            "type": "string",
+            "x-ui": {
+              "enum_labels": {
+                "bitwarden": "Bitwarden",
+                "env": "Environment Variable",
+                "keyring": "OS Keyring",
+                "onepassword": "1Password"
+              },
+              "widget": "select"
+            }
+          },
+          "ref": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Ref",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          }
+        },
+        "required": [
+          "provider",
+          "ref"
+        ],
+        "title": "SecretRef",
+        "type": "object"
+      },
+      "ServiceCard": {
+        "additionalProperties": false,
+        "description": "One clickable service card shown on the default Dashboard landing page.",
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "controllable": {
+            "default": false,
+            "title": "Controllable",
+            "type": "boolean"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "host_label": {
+            "title": "Host Label",
+            "type": "string"
+          },
+          "launch_url": {
+            "title": "Launch Url",
+            "type": "string",
+            "x-ui": {
+              "format": "url"
+            }
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Port"
+          },
+          "runtime": {
+            "default": "service",
+            "title": "Runtime",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "online",
+              "stopped",
+              "planned",
+              "degraded",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "degraded": "warn",
+                "online": "good",
+                "planned": "info",
+                "stopped": "neutral",
+                "unknown": "neutral"
+              }
+            }
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "title",
+          "category",
+          "host_label",
+          "launch_url",
+          "port",
+          "status",
+          "controllable",
+          "enabled",
+          "runtime",
+          "tags"
+        ],
+        "title": "ServiceCard",
+        "type": "object"
+      },
+      "ServiceDescriptor": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionDescriptor"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "config_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Config Schema",
+            "type": "object"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/EventDescriptor"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "state_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "State Schema",
+            "type": "object"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "config_schema",
+          "state_schema",
+          "actions",
+          "events"
+        ],
+        "title": "ServiceDescriptor",
+        "type": "object"
+      },
+      "SimulateInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          }
+        },
+        "required": [
+          "draft_id"
+        ],
+        "title": "SimulateInput",
+        "type": "object"
+      },
+      "SocketSpec": {
+        "additionalProperties": false,
+        "description": "Declared connection point on a node kind.",
+        "properties": {
+          "direction": {
+            "enum": [
+              "in",
+              "out"
+            ],
+            "title": "Direction",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ethernet",
+              "manages_bmc",
+              "dns_record",
+              "http_upstream",
+              "auth_policy",
+              "wireguard_peer",
+              "hosts_workload",
+              "depends_on"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "layer": {
+            "enum": [
+              "physical",
+              "network",
+              "apps"
+            ],
+            "title": "Layer",
+            "type": "string"
+          },
+          "multi": {
+            "default": true,
+            "title": "Multi",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "direction",
+          "layer",
+          "multi"
+        ],
+        "title": "SocketSpec",
+        "type": "object"
+      },
+      "StateMessage": {
+        "properties": {
+          "kind": {
+            "const": "state",
+            "default": "state",
+            "title": "Kind",
+            "type": "string"
+          },
+          "patch": {
+            "$ref": "#/components/schemas/StatePatch"
+          }
+        },
+        "required": [
+          "kind",
+          "patch"
+        ],
+        "title": "StateMessage",
+        "type": "object"
+      },
+      "StatePatch": {
+        "description": "RFC 6902 state diff for one service against `rev - 1`.",
+        "properties": {
+          "ops": {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "title": "Ops",
+            "type": "array"
+          },
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "service": {
+            "title": "Service",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "rev",
+          "ops"
+        ],
+        "title": "StatePatch",
+        "type": "object"
+      },
+      "StateSnapshot": {
+        "description": "Full service state at a revision.",
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "service": {
+            "title": "Service",
+            "type": "string"
+          },
+          "state": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "State",
+            "type": "object"
+          }
+        },
+        "required": [
+          "service",
+          "rev",
+          "state"
+        ],
+        "title": "StateSnapshot",
+        "type": "object"
+      },
+      "SwitchPortBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "poe": {
+            "default": false,
+            "title": "Poe",
+            "type": "boolean"
+          },
+          "port": {
+            "title": "Port",
+            "type": "integer"
+          },
+          "speed_mbps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speed Mbps"
+          },
+          "switch_id": {
+            "title": "Switch Id",
+            "type": "string"
+          },
+          "target_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Label"
+          },
+          "target_node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Node Id"
+          },
+          "trunk_vlans": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Trunk Vlans",
+            "type": "array"
+          },
+          "vlan_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vlan Id"
+          }
+        },
+        "required": [
+          "switch_id",
+          "port",
+          "vlan_id",
+          "trunk_vlans",
+          "poe",
+          "speed_mbps",
+          "target_node_id",
+          "target_label"
+        ],
+        "title": "SwitchPortBinding",
+        "type": "object"
+      },
+      "T3EnvironmentConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "balance_weight": {
+            "default": "normal",
+            "enum": [
+              "prefer",
+              "normal",
+              "less_often",
+              "manual_only"
+            ],
+            "title": "Balance Weight",
+            "type": "string",
+            "x-ui": {
+              "group": "Load Balancing",
+              "widget": "select"
+            }
+          },
+          "environment_label": {
+            "minLength": 1,
+            "title": "Environment Label",
+            "type": "string",
+            "x-ui": {
+              "group": "T3 Code"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "kind": {
+            "const": "t3_environment",
+            "default": "t3_environment",
+            "title": "Kind",
+            "type": "string"
+          },
+          "port": {
+            "default": 3773,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          },
+          "transport": {
+            "default": "lan",
+            "enum": [
+              "lan",
+              "tailscale",
+              "connect"
+            ],
+            "title": "Transport",
+            "type": "string",
+            "x-ui": {
+              "group": "Network",
+              "widget": "select"
+            }
+          }
+        },
+        "required": [
+          "host_node_id",
+          "environment_label"
+        ],
+        "title": "T3EnvironmentConfig",
+        "type": "object"
+      },
+      "ToggleServiceInput": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean",
+            "x-ui": {
+              "widget": "toggle"
+            }
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "enabled"
+        ],
+        "title": "ToggleServiceInput",
+        "type": "object"
+      },
+      "TopologyConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_seed_default_network": {
+            "default": true,
+            "title": "Auto Seed Default Network",
+            "type": "boolean",
+            "x-ui": {
+              "help": "Seed the initial home-network topology when starting from an empty database.",
+              "widget": "toggle"
+            }
+          }
+        },
+        "title": "TopologyConfig",
+        "type": "object"
+      },
+      "TopologyEdge": {
+        "additionalProperties": false,
+        "description": "Typed directed connection between two node sockets.",
+        "properties": {
+          "data": {
+            "discriminator": {
+              "mapping": {
+                "auth_policy": "#/components/schemas/AuthPolicyEdgeData",
+                "depends_on": "#/components/schemas/DependsOnEdgeData",
+                "dns_record": "#/components/schemas/DnsRecordEdgeData",
+                "ethernet": "#/components/schemas/EthernetEdgeData",
+                "hosts_workload": "#/components/schemas/HostsWorkloadEdgeData",
+                "http_upstream": "#/components/schemas/HttpUpstreamEdgeData",
+                "manages_bmc": "#/components/schemas/ManagesBmcEdgeData",
+                "wireguard_peer": "#/components/schemas/WireGuardPeerEdgeData"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EthernetEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/ManagesBmcEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/DnsRecordEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/HttpUpstreamEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/AuthPolicyEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/WireGuardPeerEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/HostsWorkloadEdgeData"
+              },
+              {
+                "$ref": "#/components/schemas/DependsOnEdgeData"
+              }
+            ],
+            "title": "Data"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "source_node": {
+            "title": "Source Node",
+            "type": "string"
+          },
+          "source_socket": {
+            "minLength": 1,
+            "title": "Source Socket",
+            "type": "string"
+          },
+          "target_node": {
+            "title": "Target Node",
+            "type": "string"
+          },
+          "target_socket": {
+            "minLength": 1,
+            "title": "Target Socket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "source_node",
+          "source_socket",
+          "target_node",
+          "target_socket",
+          "data"
+        ],
+        "title": "TopologyEdge",
+        "type": "object"
+      },
+      "TopologyGraph": {
+        "additionalProperties": false,
+        "description": "Complete desired-state homelab model: racks, typed nodes, and typed edges.",
+        "properties": {
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/TopologyEdge"
+            },
+            "title": "Edges",
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/FleetNode"
+            },
+            "title": "Nodes",
+            "type": "array"
+          },
+          "racks": {
+            "items": {
+              "$ref": "#/components/schemas/RackDefinition"
+            },
+            "title": "Racks",
+            "type": "array"
+          },
+          "revision": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "revision",
+          "racks",
+          "nodes",
+          "edges"
+        ],
+        "title": "TopologyGraph",
+        "type": "object"
+      },
+      "TopologyState": {
+        "properties": {
+          "committed": {
+            "$ref": "#/components/schemas/TopologyGraph"
+          },
+          "drafts": {
+            "items": {
+              "$ref": "#/components/schemas/Draft"
+            },
+            "title": "Drafts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "committed",
+          "drafts"
+        ],
+        "title": "TopologyState",
+        "type": "object"
+      },
+      "TopologyStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/TopologyState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "TopologyStateSnapshot",
+        "type": "object"
+      },
+      "TrueNasBladeConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "api_secret": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "advanced": true,
+              "group": "Credentials"
+            }
+          },
+          "api_url": {
+            "title": "Api Url",
+            "type": "string",
+            "x-ui": {
+              "format": "url",
+              "group": "API"
+            }
+          },
+          "bmc_node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bmc Node Id",
+            "x-ui": {
+              "format": "code",
+              "group": "Hardware"
+            }
+          },
+          "hostname": {
+            "minLength": 1,
+            "title": "Hostname",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Blade"
+            }
+          },
+          "kind": {
+            "const": "truenas_blade",
+            "default": "truenas_blade",
+            "title": "Kind",
+            "type": "string"
+          },
+          "management_ip": {
+            "title": "Management Ip",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "zfs_pools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Zfs Pools",
+            "type": "array",
+            "x-ui": {
+              "group": "Storage",
+              "widget": "tags"
+            }
+          }
+        },
+        "required": [
+          "hostname",
+          "management_ip",
+          "api_url"
+        ],
+        "title": "TrueNasBladeConfig",
+        "type": "object"
+      },
+      "UUnitPlacement": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "u_unit",
+            "default": "u_unit",
+            "title": "Kind",
+            "type": "string"
+          },
+          "rack_id": {
+            "minLength": 1,
+            "title": "Rack Id",
+            "type": "string"
+          },
+          "u_height": {
+            "default": 1,
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "U Height",
+            "type": "integer"
+          },
+          "u_start": {
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "U Start",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rack_id",
+          "u_start"
+        ],
+        "title": "UUnitPlacement",
+        "type": "object"
+      },
+      "UniFiSwitchConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "api_secret": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "advanced": true,
+              "group": "Credentials"
+            }
+          },
+          "controller_url": {
+            "title": "Controller Url",
+            "type": "string",
+            "x-ui": {
+              "format": "url",
+              "group": "Switch"
+            }
+          },
+          "kind": {
+            "const": "unifi_switch",
+            "default": "unifi_switch",
+            "title": "Kind",
+            "type": "string"
+          },
+          "management_ip": {
+            "title": "Management Ip",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Switch"
+            }
+          },
+          "port_count": {
+            "default": 24,
+            "maximum": 96.0,
+            "minimum": 4.0,
+            "title": "Port Count",
+            "type": "integer",
+            "x-ui": {
+              "group": "Hardware"
+            }
+          },
+          "site": {
+            "default": "default",
+            "minLength": 1,
+            "title": "Site",
+            "type": "string",
+            "x-ui": {
+              "group": "Switch"
+            }
+          },
+          "vlans": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Vlans",
+            "type": "array",
+            "x-ui": {
+              "group": "Network"
+            }
+          }
+        },
+        "required": [
+          "management_ip",
+          "controller_url"
+        ],
+        "title": "UniFiSwitchConfig",
+        "type": "object"
+      },
+      "UpsertEdgeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          },
+          "edge": {
+            "$ref": "#/components/schemas/TopologyEdge"
+          }
+        },
+        "required": [
+          "draft_id",
+          "edge"
+        ],
+        "title": "UpsertEdgeInput",
+        "type": "object"
+      },
+      "UpsertMixinInput": {
+        "additionalProperties": false,
+        "properties": {
+          "mixin": {
+            "$ref": "#/components/schemas/HardwareMixin"
+          }
+        },
+        "required": [
+          "mixin"
+        ],
+        "title": "UpsertMixinInput",
+        "type": "object"
+      },
+      "UpsertNodeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "draft"
+            }
+          },
+          "node": {
+            "$ref": "#/components/schemas/FleetNode"
+          }
+        },
+        "required": [
+          "draft_id",
+          "node"
+        ],
+        "title": "UpsertNodeInput",
+        "type": "object"
+      },
+      "UpsertProfileInput": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "$ref": "#/components/schemas/NodeProfile"
+          }
+        },
+        "required": [
+          "profile"
+        ],
+        "title": "UpsertProfileInput",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type",
+          "input",
+          "ctx"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      },
+      "VerificationSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "check_kind": {
+            "enum": [
+              "reachability",
+              "http_health",
+              "dns_resolve",
+              "port_listen",
+              "driver_observe"
+            ],
+            "title": "Check Kind",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "timeout_s": {
+            "default": 30,
+            "maximum": 300.0,
+            "minimum": 5.0,
+            "title": "Timeout S",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "check_kind",
+          "target",
+          "timeout_s"
+        ],
+        "title": "VerificationSpec",
+        "type": "object"
+      },
+      "WireGuardPeerEdgeData": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_ips": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Allowed Ips",
+            "type": "array"
+          },
+          "keepalive_s": {
+            "anyOf": [
+              {
+                "maximum": 300.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 25,
+            "title": "Keepalive S"
+          },
+          "kind": {
+            "const": "wireguard_peer",
+            "default": "wireguard_peer",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "allowed_ips"
+        ],
+        "title": "WireGuardPeerEdgeData",
+        "type": "object"
+      },
+      "WireGuardVpnConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "deployment": {
+            "default": "bare_metal",
+            "enum": [
+              "bare_metal",
+              "container"
+            ],
+            "title": "Deployment",
+            "type": "string",
+            "x-ui": {
+              "group": "Runtime",
+              "help": "Bare-metal kernel WireGuard avoids container networking overhead for game streaming.",
+              "widget": "select"
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "interface": {
+            "default": "wg0",
+            "minLength": 1,
+            "title": "Interface",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          },
+          "kind": {
+            "const": "wireguard_vpn",
+            "default": "wireguard_vpn",
+            "title": "Kind",
+            "type": "string"
+          },
+          "listen_port": {
+            "default": 51820,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Listen Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          },
+          "tunnel_cidr": {
+            "default": "10.8.0.0/24",
+            "title": "Tunnel Cidr",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network"
+            }
+          }
+        },
+        "required": [
+          "host_node_id"
+        ],
+        "title": "WireGuardVpnConfig",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "homelab-fleet",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Health"
+      }
+    },
+    "/api/services": {
+      "get": {
+        "operationId": "list_services",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ServiceDescriptor"
+                  },
+                  "title": "Response List Services",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Services"
+      }
+    },
+    "/api/services/audit/actions/list-recent": {
+      "post": {
+        "description": "Read the latest recorded audit log entries.",
+        "operationId": "audit_list_recent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListAuditInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List recent audit entries",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/services/audit/config": {
+      "get": {
+        "operationId": "audit_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "audit"
+        ]
+      },
+      "put": {
+        "operationId": "audit_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/services/audit/state": {
+      "get": {
+        "operationId": "audit_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/services/dashboard/actions/refresh": {
+      "post": {
+        "description": "Recompute dashboard service cards from current topology.",
+        "operationId": "dashboard_refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh service cards",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
+    "/api/services/dashboard/actions/toggle-service": {
+      "post": {
+        "description": "Start or stop a controllable non-critical app service via a validated topology update.",
+        "operationId": "dashboard_toggle_service",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToggleServiceInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceCard"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Toggle app service",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
+    "/api/services/dashboard/config": {
+      "get": {
+        "operationId": "dashboard_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "dashboard"
+        ]
+      },
+      "put": {
+        "operationId": "dashboard_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
+    "/api/services/dashboard/state": {
+      "get": {
+        "operationId": "dashboard_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "dashboard"
+        ]
+      }
+    },
+    "/api/services/drivers/actions/catalog": {
+      "post": {
+        "description": "Return every registered driver descriptor with its config JSON Schema and sockets.",
+        "operationId": "drivers_catalog",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriversState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List driver catalog",
+        "tags": [
+          "drivers"
+        ]
+      }
+    },
+    "/api/services/drivers/config": {
+      "get": {
+        "operationId": "drivers_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriversConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "drivers"
+        ]
+      },
+      "put": {
+        "operationId": "drivers_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DriversConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriversConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "drivers"
+        ]
+      }
+    },
+    "/api/services/drivers/state": {
+      "get": {
+        "operationId": "drivers_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriversStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "drivers"
+        ]
+      }
+    },
+    "/api/services/inventory/actions/import-to-draft": {
+      "post": {
+        "description": "Create a reviewable draft adding newly discovered services without altering live state.",
+        "operationId": "inventory_import_to_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportDiscoveredInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Import discovered services into draft",
+        "tags": [
+          "inventory"
+        ]
+      }
+    },
+    "/api/services/inventory/actions/scan": {
+      "post": {
+        "description": "Observe local host telemetry and scan configured directories for forge.project.toml services.",
+        "operationId": "inventory_scan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InventoryState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Scan local host & forge projects",
+        "tags": [
+          "inventory"
+        ]
+      }
+    },
+    "/api/services/inventory/config": {
+      "get": {
+        "operationId": "inventory_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InventoryConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "inventory"
+        ]
+      },
+      "put": {
+        "operationId": "inventory_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InventoryConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InventoryConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "inventory"
+        ]
+      }
+    },
+    "/api/services/inventory/state": {
+      "get": {
+        "operationId": "inventory_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InventoryStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "inventory"
+        ]
+      }
+    },
+    "/api/services/planner/actions/apply": {
+      "post": {
+        "description": "Validate preflight invariants, verify risk/approval gates, and commit the staged draft.",
+        "operationId": "planner_apply",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyPlanInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Apply staged draft",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/planner/actions/mint-approval": {
+      "post": {
+        "description": "Mint a single-use human approval token bound to the draft's exact plan_id and topology_hash.",
+        "operationId": "planner_mint_approval",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MintApprovalInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve critical plan",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/planner/actions/simulate": {
+      "post": {
+        "description": "Simulate `fleet plan` against a staged draft without mutating live infrastructure.",
+        "operationId": "planner_simulate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimulateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionPlan"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run preflight plan",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/planner/config": {
+      "get": {
+        "operationId": "planner_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlannerConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "planner"
+        ]
+      },
+      "put": {
+        "operationId": "planner_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlannerConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlannerConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/planner/state": {
+      "get": {
+        "operationId": "planner_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlannerStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/build-usb-bundle": {
+      "post": {
+        "description": "Mint a single-use enrollment token and compile a verified zero-secret USB bundle.",
+        "operationId": "profiles_build_usb_bundle",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildUsbBundleInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvisioningBundle"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Build USB provisioning bundle",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/preview-usb-bundle": {
+      "post": {
+        "description": "Render a dry-run USB provisioning bundle with a synthetic preview ticket (mints no token).",
+        "operationId": "profiles_preview_usb_bundle",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildUsbBundleInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvisioningBundle"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview USB provisioning bundle",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/resolve": {
+      "post": {
+        "description": "Compute concrete config and per-field provenance for a profile + mixins + overrides.",
+        "operationId": "profiles_resolve",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveProfileInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolvedProfile"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve profile with provenance",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/upsert-mixin": {
+      "post": {
+        "description": "Create or update a reusable hardware or role mixin.",
+        "operationId": "profiles_upsert_mixin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertMixinInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareMixin"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save hardware mixin",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/upsert-profile": {
+      "post": {
+        "description": "Create or update a base or derived node profile, validating acyclic inheritance.",
+        "operationId": "profiles_upsert_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertProfileInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeProfile"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save node profile",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/config": {
+      "get": {
+        "operationId": "profiles_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfilesConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "profiles"
+        ]
+      },
+      "put": {
+        "operationId": "profiles_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfilesConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfilesConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/state": {
+      "get": {
+        "operationId": "profiles_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfilesStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/rack/actions/refresh": {
+      "post": {
+        "description": "Re-project physical rack slots from the committed topology.",
+        "operationId": "rack_refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetRackSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh rack layout",
+        "tags": [
+          "rack"
+        ]
+      }
+    },
+    "/api/services/rack/config": {
+      "get": {
+        "operationId": "rack_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "rack"
+        ]
+      },
+      "put": {
+        "operationId": "rack_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RackConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RackConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "rack"
+        ]
+      }
+    },
+    "/api/services/rack/state": {
+      "get": {
+        "operationId": "rack_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetRackSnapshotSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "rack"
+        ]
+      }
+    },
+    "/api/services/topology/actions/create-draft": {
+      "post": {
+        "description": "Create a staged draft cloned from the current committed topology.",
+        "operationId": "topology_create_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDraftInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create draft",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/delete-draft": {
+      "post": {
+        "description": "Discard a staged draft without affecting committed state.",
+        "operationId": "topology_delete_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete draft",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/delete-edge": {
+      "post": {
+        "description": "Remove an edge from a staged draft.",
+        "operationId": "topology_delete_edge",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteEdgeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete edge from draft",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/delete-node": {
+      "post": {
+        "description": "Remove a node and its incident edges from a staged draft.",
+        "operationId": "topology_delete_node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteNodeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete node from draft",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/reset-seed": {
+      "post": {
+        "description": "Replace committed topology with the default seed network and clear open drafts.",
+        "operationId": "topology_reset_seed",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyGraph"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset to default topology",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/upsert-edge": {
+      "post": {
+        "description": "Add or update one typed edge in a staged draft.",
+        "operationId": "topology_upsert_edge",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertEdgeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upsert edge in draft",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/upsert-node": {
+      "post": {
+        "description": "Add or update one typed node in a staged draft.",
+        "operationId": "topology_upsert_node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertNodeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upsert node in draft",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/config": {
+      "get": {
+        "operationId": "topology_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "topology"
+        ]
+      },
+      "put": {
+        "operationId": "topology_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TopologyConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/state": {
+      "get": {
+        "operationId": "topology_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "topology"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+[test]
+preload = ["./test/setup.ts"]
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = ["src/api/schema.d.ts", "src/main.tsx", "test/**", "build.ts", "dev.ts"]
+
+[serve.static]
+plugins = ["bun-plugin-tailwind"]

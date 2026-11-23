@@ -1,0 +1,77 @@
+# Anti-slop gates pinned to poipoi300/forge.
+# Move the forge rev here and the `uses:` pin in .github/workflows/ci.yml together;
+# test/test_registry.py enforces parity across this file, forge.project.toml, and CI.
+#
+# Install once:  uv run --locked pre-commit install --install-hooks -t pre-commit -t pre-push
+# Run manually:  uv run --locked pre-commit run --all-files
+
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+exclude: '^(?:\.venv/|web/node_modules/|web/dist/|web/coverage/)'
+
+repos:
+  - repo: https://github.com/poipoi300/forge
+    rev: a47512d3105319c5521e6a657ec31c1db6cbd80d
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: debug-statements
+      - id: detect-private-key
+      - id: no-todo
+      - id: tests-and-diff-coverage
+        stages: [pre-push]
+        args: [--python]
+
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --locked ruff format --force-exclude --check
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --locked ruff check --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+      - id: mypy
+        name: mypy --strict
+        entry: uv run --locked mypy .
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+        require_serial: true
+
+      - id: dependency-boundaries
+        name: enforce inward module dependency boundaries
+        entry: uv run --locked pytest -q test/test_dependencies.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        require_serial: true
+
+      - id: gate-registry
+        name: verify gate registry, pre-commit, forge pins, and CI match
+        entry: uv run --locked pytest -q test/test_registry.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        require_serial: true
+
+      - id: api-schema-drift
+        name: verify committed OpenAPI and service descriptors match live app
+        entry: uv run --locked pytest -q test/test_api_schema_drift.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        require_serial: true

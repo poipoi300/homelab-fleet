@@ -1,0 +1,58 @@
+"""Application assembly: wire all services into a Runtime and create the ASGI app."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from pathlib import Path
+
+from fastapi import FastAPI
+
+from homelab_fleet.api.access import LOOPBACK_HOSTS
+from homelab_fleet.api.app import create_app
+from homelab_fleet.core.paths import DataPaths
+from homelab_fleet.core.runtime import Runtime
+from homelab_fleet.services.audit import AuditService
+from homelab_fleet.services.dashboard import DashboardService
+from homelab_fleet.services.drivers import DriversService
+from homelab_fleet.services.inventory import InventoryService
+from homelab_fleet.services.planner import PlannerService
+from homelab_fleet.services.profiles import ProfilesService
+from homelab_fleet.services.rack import RackService
+from homelab_fleet.services.topology import TopologyService
+
+
+def build_runtime(paths: DataPaths | None = None) -> Runtime:
+    """Assemble the full set of self-describing services without opening I/O yet."""
+    runtime = Runtime(paths or DataPaths.default())
+    topology = TopologyService(runtime)
+    rack = RackService(runtime, topology)
+    dashboard = DashboardService(runtime, topology)
+    profiles = ProfilesService(runtime, topology)
+    planner = PlannerService(runtime, topology)
+    inventory = InventoryService(runtime, topology)
+    drivers = DriversService(runtime)
+    audit = AuditService(runtime)
+    runtime.register([topology, rack, dashboard, profiles, planner, inventory, drivers, audit])
+    return runtime
+
+
+def default_static_dir() -> Path | None:
+    candidate = Path(__file__).resolve().parents[2] / "web" / "dist"
+    return candidate if (candidate / "index.html").is_file() else None
+
+
+def build_app(
+    *,
+    paths: DataPaths | None = None,
+    static_dir: Path | None = None,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
+    trusted_proxies: Iterable[str] = (),
+) -> FastAPI:
+    """Construct the FastAPI app ready for uvicorn or OpenAPI export."""
+    runtime = build_runtime(paths)
+    return create_app(
+        runtime,
+        static_dir=static_dir if static_dir is not None else default_static_dir(),
+        allowed_hosts=allowed_hosts,
+        trusted_proxies=trusted_proxies,
+    )

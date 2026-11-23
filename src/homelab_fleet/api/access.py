@@ -1,0 +1,80 @@
+"""Host/Origin defense and trusted-proxy identity extraction (Authelia/Caddy SSO)."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from collections.abc import Iterable
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI
+from starlette.datastructures import Headers
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DNS_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+
+
+def _ip_literal(name: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(name)
+    except ValueError:
+        return None
+
+
+def parse_host_name(text: str) -> str:
+    """Validate and normalize one plain hostname or IP literal (no wildcards, ports, or schemes)."""
+    name = text.strip().lower()
+    if name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    literal = _ip_literal(name)
+    if literal is not None:
+        return literal.compressed
+    if name and all(_DNS_LABEL.fullmatch(label) for label in name.split(".")):
+        return name
+    raise ValueError(f"{text!r} is not a plain host name or IP address")
+
+
+def origin_host(origin: str) -> str | None:
+    """Extract normalized host from an http(s) Origin header."""
+    try:
+        parts = urlsplit(origin)
+        host = parts.hostname
+    except ValueError:
+        return None
+    return host.lower() if parts.scheme in ("http", "https") and host else None
+
+
+def resolve_actor(headers: Headers, client_host: str | None, trusted_proxies: frozenset[str]) -> str:
+    """Honor `Remote-User` strictly when the direct TCP peer is in `trusted_proxies`."""
+    if client_host and client_host in trusted_proxies:
+        remote_user = headers.get("remote-user", "").strip()
+        if remote_user:
+            return remote_user
+    return "local"
+
+
+class OriginGuard:
+    """Reject browser requests and WebSockets whose Origin host is not allow-listed."""
+
+    def __init__(self, app: ASGIApp, allowed_hosts: frozenset[str]) -> None:
+        self.app = app
+        self.allowed_hosts = allowed_hosts
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            origin = Headers(scope=scope).get("origin")
+            if origin is not None and origin_host(origin) not in self.allowed_hosts:
+                await PlainTextResponse("Forbidden origin", status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def restrict_access(app: FastAPI, allowed_hosts: Iterable[str]) -> None:
+    """Restrict HTTP and WebSocket traffic to explicit host names and origins."""
+    hosts = frozenset(parse_host_name(name) for name in allowed_hosts)
+    app.add_middleware(OriginGuard, allowed_hosts=hosts)
+    patterns = [f"[{host}]" if ":" in host else host for host in sorted(hosts)]
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=patterns, www_redirect=False)

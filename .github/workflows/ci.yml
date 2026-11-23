@@ -1,0 +1,129 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # All forge hygiene, Python lint/types, policy tests, and >=90% Python diff-coverage
+  # run directly through forge's reusable workflow across Linux, macOS, and Windows.
+  gates:
+    uses: poipoi300/forge/.github/workflows/gates.yml@a47512d3105319c5521e6a657ec31c1db6cbd80d
+    with:
+      uv-version: "0.13.8"
+
+  # Companion Bun/TypeScript gate matrix until poipoi300/forge#15 adds native --bun support
+  # to forge's gates.yml. Mirrors forge's 3-OS lane + merged >=90% diff-cover contract.
+  web-gates:
+    name: web gates (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Install frontend dependencies
+        run: bun install --cwd web --frozen-lockfile
+      - name: Biome lint and format check
+        run: bun run --cwd web lint
+      - name: TypeScript typecheck
+        run: bun run --cwd web typecheck
+      - name: Production WebUI bundle build
+        run: bun run --cwd web build
+      - name: Frontend tests under LCOV coverage
+        run: |
+          set -euo pipefail
+          rm -rf web/coverage
+          (cd web && bun test --coverage --coverage-reporter=lcov --coverage-dir=coverage)
+          mkdir -p "${RUNNER_TEMP}/web-coverage/lane-${{ matrix.os }}"
+          bun -e '
+          import { readFileSync, writeFileSync } from "node:fs";
+          const outPath = process.argv[1];
+          const lines = readFileSync("web/coverage/lcov.info", "utf8").split(/\r?\n/).map((raw) => {
+            if (!raw.startsWith("SF:")) return raw;
+            const rel = raw.slice(3).replaceAll("\\", "/").replace(/^\.\//, "");
+            return `SF:${rel.startsWith("web/") ? rel : `web/${rel}`}`;
+          });
+          writeFileSync(outPath, `${lines.join("\n").trimEnd()}\n`, "utf8");
+          ' "${RUNNER_TEMP}/web-coverage/lane-${{ matrix.os }}/lcov.info"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-coverage-${{ matrix.os }}
+          path: ${{ runner.temp }}/web-coverage
+          if-no-files-found: error
+
+  web-coverage:
+    needs: web-gates
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.13.8"
+          enable-cache: true
+      - name: Install diff-cover from lockfile
+        run: uv sync --locked
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: web-coverage-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/web-coverage
+      - name: Choose coverage comparison base
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ -n $PR_BASE ]]; then
+            base=$PR_BASE notation=...
+          elif [[ $EVENT == push && $REF == "refs/heads/$DEFAULT_BRANCH" && $BEFORE =~ ^0+$ ]]; then
+            base=$(git hash-object -t tree /dev/null) notation=..
+          elif [[ $EVENT == push && $REF == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            base=$BEFORE notation=..
+          else
+            base=origin/$DEFAULT_BRANCH notation=...
+          fi
+          {
+            echo "DIFF_COVER_COMPARE_BRANCH=$base"
+            echo "FORGE_DIFF_RANGE_NOTATION=$notation"
+          } >> "$GITHUB_ENV"
+      - name: Gate changed TypeScript lines (>=90% coverage across platforms)
+        env:
+          REPORTS: ${{ runner.temp }}/web-coverage
+        run: |
+          set -euo pipefail
+          for os in ubuntu-24.04 macos-15 windows-2025; do
+            test -f "${REPORTS}/lane-${os}/lcov.info"
+          done
+          uv run --locked diff-cover \
+            "${REPORTS}/lane-ubuntu-24.04/lcov.info" \
+            "${REPORTS}/lane-macos-15/lcov.info" \
+            "${REPORTS}/lane-windows-2025/lcov.info" \
+            --compare-branch="${DIFF_COVER_COMPARE_BRANCH}" \
+            --diff-range-notation="${FORGE_DIFF_RANGE_NOTATION}" \
+            --fail-under=90

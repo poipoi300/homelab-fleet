@@ -1,0 +1,99 @@
+[project]
+name = "homelab-fleet"
+version = "0.1.0"
+description = "API-first homelab and fleet control plane with physical rack maps, layered node canvas, safe planning, USB provisioning, and MCP integration"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "anyio>=4.9",
+    "fastapi>=0.120",
+    "httpx>=0.28",
+    "jsonpatch>=1.33",
+    "platformdirs>=4.3",
+    "psutil>=7.0",
+    "pydantic>=2.12",
+    "pyyaml>=6.0.3",
+    "uvicorn>=0.38",
+    "websockets>=15.0",
+]
+
+[project.scripts]
+homelab-fleet = "homelab_fleet.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.8"]
+build-backend = "uv_build"
+
+[tool.uv]
+required-version = ">=0.8"
+
+[tool.uv.build-backend]
+module-name = "homelab_fleet"
+
+[dependency-groups]
+dev = [
+    "coverage>=7.6",
+    "diff-cover>=9.2",
+    "mypy>=1.14",
+    "pre-commit>=4.0",
+    "pytest>=9.1",
+    "pytest-asyncio>=1.2",
+    "ruff>=0.14",
+    "types-psutil>=7.0",
+    "types-pyyaml>=6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: touches real home-network hardware or external services; skipped unless explicitly enabled",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",
+    "I",       # imports
+    "UP",      # pyupgrade
+    "B",       # bugbear
+    "SIM",     # simplify
+    "C4",      # comprehensions
+    "RET",     # return consistency
+    "ARG",     # unused arguments
+    "PTH",     # pathlib consistency
+    "PERF",    # performance anti-patterns
+    "RUF",     # ruff-specific rules
+    "PGH",     # blanket noqa / type: ignore without codes
+    "ISC",     # implicit string concatenation
+    "PIE",     # misc cleanup
+    "ERA",     # commented-out code
+]
+ignore = [
+    "ISC001",  # conflicts with ruff format
+]
+
+[tool.ruff.lint.per-file-ignores]
+"test/**" = ["ARG"]
+
+[tool.mypy]
+strict = true
+explicit_package_bases = true
+mypy_path = "src"
+ignore_missing_imports = true
+exclude = ['^\.venv/', '^web/']
+plugins = ["pydantic.mypy"]
+
+[tool.coverage.run]
+branch = true
+relative_files = true
+source = ["src"]
+
+[tool.coverage.report]
+include_namespace_packages = true

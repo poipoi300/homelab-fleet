@@ -1,0 +1,191 @@
+import { useId, useState } from "react";
+import { fieldsOf, isVisible, type JsonSchema, labelOf, type ResolvedField } from "./schema";
+
+export interface SchemaFormProps {
+  schema: JsonSchema;
+  value: Record<string, unknown>;
+  onChange: (next: Record<string, unknown>) => void;
+  omit?: string[];
+}
+
+function renderControl(
+  field: ResolvedField,
+  id: string,
+  value: unknown,
+  onChange: (next: unknown) => void,
+) {
+  const type = Array.isArray(field.schema.type) ? field.schema.type[0] : field.schema.type;
+
+  if (field.schema.enum && field.schema.enum.length > 0) {
+    const labels = field.ui.enum_labels ?? {};
+    return (
+      <select
+        id={id}
+        value={String(value ?? field.schema.enum[0] ?? "")}
+        onChange={(event) => onChange(event.target.value)}
+        className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+      >
+        {field.schema.enum.map((option) => {
+          const text = String(option);
+          return (
+            <option key={text} value={text}>
+              {labels[text] ?? text}
+            </option>
+          );
+        })}
+      </select>
+    );
+  }
+
+  if (type === "boolean") {
+    return (
+      <input
+        id={id}
+        type="checkbox"
+        checked={Boolean(value)}
+        onChange={(event) => onChange(event.target.checked)}
+        className="h-4 w-4 accent-emerald-500"
+      />
+    );
+  }
+
+  if (type === "integer" || type === "number") {
+    return (
+      <input
+        id={id}
+        type="number"
+        value={value === null || value === undefined ? "" : Number(value)}
+        min={field.schema.minimum}
+        max={field.schema.maximum}
+        onChange={(event) =>
+          onChange(
+            event.target.value === ""
+              ? null
+              : type === "integer"
+                ? Number.parseInt(event.target.value, 10)
+                : Number(event.target.value),
+          )
+        }
+        className="figures w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+      />
+    );
+  }
+
+  if (type === "array") {
+    const list = Array.isArray(value) ? value.map(String).join(", ") : "";
+    return (
+      <input
+        id={id}
+        type="text"
+        value={list}
+        placeholder={field.ui.placeholder ?? "comma-separated values"}
+        onChange={(event) =>
+          onChange(
+            event.target.value
+              .split(",")
+              .map((part) => part.trim())
+              .filter(Boolean),
+          )
+        }
+        className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+      />
+    );
+  }
+
+  return (
+    <input
+      id={id}
+      type={field.ui.widget === "secret" ? "password" : "text"}
+      value={value === null || value === undefined ? "" : String(value)}
+      placeholder={field.ui.placeholder}
+      onChange={(event) => onChange(event.target.value)}
+      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+    />
+  );
+}
+
+function FieldRow({
+  field,
+  value,
+  onChange,
+}: {
+  field: ResolvedField;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  const id = useId();
+  const label = labelOf(field.name, field.schema);
+  const help = field.ui.help ?? field.schema.description;
+  const isBool = field.schema.type === "boolean";
+
+  return (
+    <div
+      data-field={field.name}
+      className={
+        isBool
+          ? "flex items-center justify-between gap-4 rounded-md border border-zinc-800/80 bg-zinc-900/50 px-3 py-2"
+          : "flex flex-col gap-1"
+      }
+    >
+      <div className="flex flex-col gap-0.5">
+        <label htmlFor={id} className="text-xs font-medium text-zinc-200">
+          {label}
+          {field.ui.unit ? <span className="ml-1 text-zinc-400">({field.ui.unit})</span> : null}
+        </label>
+        {help ? <p className="text-xs text-zinc-400">{help}</p> : null}
+      </div>
+      {renderControl(field, id, value, onChange)}
+    </div>
+  );
+}
+
+export function SchemaForm({ schema, value, onChange, omit = [] }: SchemaFormProps) {
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const all = fieldsOf(schema, schema).filter(
+    (field) =>
+      !field.ui.hidden &&
+      !field.ui.bind &&
+      !omit.includes(field.name) &&
+      field.schema.const === undefined &&
+      isVisible(field, value),
+  );
+  const regular = all.filter((field) => !field.ui.advanced);
+  const advanced = all.filter((field) => field.ui.advanced);
+
+  const setField = (name: string, next: unknown) => onChange({ ...value, [name]: next });
+
+  return (
+    <div className="flex flex-col gap-3">
+      {regular.map((field) => (
+        <FieldRow
+          key={field.name}
+          field={field}
+          value={value[field.name]}
+          onChange={(next) => setField(field.name, next)}
+        />
+      ))}
+      {advanced.length > 0 ? (
+        <div className="flex flex-col gap-2 pt-1">
+          <button
+            type="button"
+            aria-expanded={showAdvanced}
+            onClick={() => setShowAdvanced((open) => !open)}
+            className="self-start text-xs font-medium text-zinc-400 hover:text-zinc-200"
+          >
+            {showAdvanced ? "Hide advanced" : `Show advanced (${advanced.length})`}
+          </button>
+          {showAdvanced
+            ? advanced.map((field) => (
+                <FieldRow
+                  key={field.name}
+                  field={field}
+                  value={value[field.name]}
+                  onChange={(next) => setField(field.name, next)}
+                />
+              ))
+            : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -1,0 +1,310 @@
+"""FastAPI app factory mounting every self-describing service, `/api/events`, and SPA assets."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+import anyio
+from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, create_model
+from pydantic.json_schema import models_json_schema
+
+from homelab_fleet.api.access import LOOPBACK_HOSTS, parse_host_name, resolve_actor, restrict_access
+from homelab_fleet.core.descriptors import ServiceDescriptor, describe
+from homelab_fleet.core.events import EventEnvelope
+from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
+from homelab_fleet.core.service import ActionError, BoundAction, Service
+
+
+class Health(BaseModel):
+    status: Literal["ok"] = "ok"
+    services: int
+
+
+class HelloMessage(BaseModel):
+    kind: Literal["hello"] = "hello"
+    states: list[StateSnapshot]
+
+
+class StateMessage(BaseModel):
+    kind: Literal["state"] = "state"
+    patch: StatePatch
+
+
+class EventMessage(BaseModel):
+    kind: Literal["event"] = "event"
+    event: EventEnvelope
+
+
+STREAM_MODELS: tuple[type[BaseModel], ...] = (HelloMessage, StateMessage, EventMessage)
+_SCHEMA_REF = "#/components/schemas/"
+
+
+def _refs(node: object) -> Iterator[str]:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith(_SCHEMA_REF):
+            yield ref.removeprefix(_SCHEMA_REF)
+        for value in node.values():
+            yield from _refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _refs(value)
+
+
+def _closure(schemas: dict[str, Any], roots: Iterable[str]) -> set[str]:
+    seen: set[str] = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in schemas:
+            continue
+        seen.add(name)
+        pending.extend(_refs(schemas[name]))
+    return seen
+
+
+def require_output_fields(document: dict[str, Any], *, extra_outputs: Iterable[str]) -> None:
+    """Mark every field required on response-only schemas so TS clients avoid spurious optional checks."""
+    schemas: dict[str, Any] = document.get("components", {}).get("schemas", {})
+    inputs: list[str] = []
+    outputs: list[str] = list(extra_outputs)
+    for operations in document.get("paths", {}).values():
+        for operation in operations.values():
+            if not isinstance(operation, dict):
+                continue
+            inputs.extend(_refs(operation.get("requestBody", {})))
+            inputs.extend(_refs(operation.get("parameters", [])))
+            outputs.extend(_refs(operation.get("responses", {})))
+    for name in _closure(schemas, outputs) - _closure(schemas, inputs):
+        schema = schemas[name]
+        if isinstance(schema.get("properties"), dict):
+            schema["required"] = list(schema["properties"])
+
+
+def _typed_endpoint(
+    parameter: str,
+    annotation: type[BaseModel] | None,
+    returns: type[BaseModel],
+    call: Callable[..., Awaitable[Any]],
+    *,
+    with_request: bool = False,
+) -> Callable[..., Awaitable[Any]]:
+    async def endpoint(**kwargs: Any) -> Any:
+        return await call(**kwargs)
+
+    params: list[inspect.Parameter] = []
+    if with_request:
+        params.append(inspect.Parameter("http_request", inspect.Parameter.KEYWORD_ONLY, annotation=Request))
+    if annotation is not None:
+        params.append(inspect.Parameter(parameter, inspect.Parameter.KEYWORD_ONLY, annotation=annotation))
+    endpoint.__signature__ = inspect.Signature(params, return_annotation=returns)  # type: ignore[attr-defined]
+    return endpoint
+
+
+def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxies: frozenset[str]) -> None:
+    base = f"/api/services/{service.id}"
+    snapshot_model = create_model(
+        f"{service.State.__name__}Snapshot", __base__=BaseModel, rev=(int, ...), state=(service.State, ...)
+    )
+
+    async def get_config() -> BaseModel:
+        current: BaseModel = service.config
+        return current
+
+    async def put_config(config: BaseModel) -> BaseModel:
+        updated: BaseModel = await service.update_config(config)
+        return updated
+
+    async def get_state() -> BaseModel:
+        service.runtime.states.flush()
+        return snapshot_model(rev=service.runtime.states.snapshot(service.id).rev, state=service.state)
+
+    router.add_api_route(
+        f"{base}/config",
+        _typed_endpoint("config", None, service.Config, get_config),
+        methods=["GET"],
+        response_model=service.Config,
+        operation_id=f"{service.id}_get_config",
+        tags=[service.id],
+    )
+    router.add_api_route(
+        f"{base}/config",
+        _typed_endpoint("config", service.Config, service.Config, put_config),
+        methods=["PUT"],
+        response_model=service.Config,
+        operation_id=f"{service.id}_put_config",
+        tags=[service.id],
+    )
+    router.add_api_route(
+        f"{base}/state",
+        _typed_endpoint("state", None, snapshot_model, get_state),
+        methods=["GET"],
+        response_model=snapshot_model,
+        operation_id=f"{service.id}_get_state",
+        tags=[service.id],
+    )
+    for bound in service.bound_actions():
+        _mount_action(router, base, service, bound, trusted_proxies)
+
+
+def _mount_action(
+    router: APIRouter,
+    base: str,
+    service: Service[Any, Any],
+    bound: BoundAction,
+    trusted_proxies: frozenset[str],
+) -> None:
+    async def invoke(http_request: Request, request: BaseModel) -> BaseModel:
+        client_host = http_request.client.host if http_request.client else None
+        actor = resolve_actor(http_request.headers, client_host, trusted_proxies)
+        return await service.runtime.invoke(
+            service.id,
+            bound.id,
+            request.model_dump(mode="json"),
+            actor=actor,
+            channel="api",
+            tier="full_operator",
+        )
+
+    router.add_api_route(
+        f"{base}/actions/{bound.id}",
+        _typed_endpoint("request", bound.input_model, bound.output_model, invoke, with_request=True),
+        methods=["POST"],
+        response_model=bound.output_model,
+        operation_id=f"{service.id}_{bound.id.replace('-', '_')}",
+        summary=bound.meta.title,
+        description=bound.meta.description or "",
+        tags=[service.id],
+    )
+
+
+async def _stream(websocket: WebSocket, runtime: Runtime) -> None:
+    await websocket.accept()
+    runtime.states.flush()
+    async with runtime.states.subscribe() as patches, runtime.bus.subscribe() as events:
+        await websocket.send_text(HelloMessage(states=runtime.states.snapshots()).model_dump_json())
+
+        async def forward_patches() -> None:
+            while True:
+                patch = await patches.get()
+                message = (
+                    HelloMessage(states=runtime.states.snapshots()) if patch is None else StateMessage(patch=patch)
+                )
+                await websocket.send_text(message.model_dump_json())
+
+        async def forward_events() -> None:
+            while True:
+                envelope = await events.get()
+                await websocket.send_text(EventMessage(event=envelope).model_dump_json())
+
+        async with anyio.create_task_group() as group:
+
+            async def receive() -> None:
+                try:
+                    while True:
+                        message = await websocket.receive_json()
+                        if isinstance(message, dict) and message.get("kind") == "resync":
+                            runtime.states.flush()
+                            hello = HelloMessage(states=runtime.states.snapshots())
+                            await websocket.send_text(hello.model_dump_json())
+                except WebSocketDisconnect:
+                    group.cancel_scope.cancel()
+
+            group.start_soon(forward_patches)
+            group.start_soon(forward_events)
+            group.start_soon(receive)
+
+
+def _spa(static_dir: Path) -> Callable[[str], Awaitable[FileResponse]]:
+    root = static_dir.resolve()
+    index = root / "index.html"
+
+    async def serve(path: str) -> FileResponse:
+        if path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        candidate = (root / path).resolve()
+        if path and candidate.is_file() and root in candidate.parents:
+            return FileResponse(candidate)
+        return FileResponse(index)
+
+    return serve
+
+
+def create_app(
+    runtime: Runtime,
+    *,
+    static_dir: Path | None = None,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
+    trusted_proxies: Iterable[str] = (),
+) -> FastAPI:
+    """Create the FastAPI application from a registered Runtime."""
+    ready = asyncio.Event()
+    proxy_set = frozenset(parse_host_name(ip) for ip in trusted_proxies)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            await runtime.start()
+            ready.set()
+            yield
+        finally:
+            ready.clear()
+            await runtime.stop()
+
+    app = FastAPI(title="homelab-fleet", version="1", lifespan=lifespan)
+    restrict_access(app, allowed_hosts)
+
+    @app.exception_handler(ActionError)
+    async def action_error(_request: Request, error: ActionError) -> JSONResponse:
+        return JSONResponse(status_code=error.status, content={"detail": error.message})
+
+    @app.get("/api/health", operation_id="health")
+    async def health() -> Health:
+        if not ready.is_set():
+            raise HTTPException(status_code=503, detail="starting")
+        return Health(services=len(runtime.services))
+
+    @app.get("/api/services", operation_id="list_services")
+    async def list_services() -> list[ServiceDescriptor]:
+        return [describe(service) for service in runtime.services.values()]
+
+    @app.websocket("/api/events")
+    async def events(websocket: WebSocket) -> None:
+        with contextlib.suppress(WebSocketDisconnect):
+            await _stream(websocket, runtime)
+
+    router = APIRouter()
+    for service in runtime.services.values():
+        _mount_service(router, service, proxy_set)
+    app.include_router(router)
+
+    if static_dir is not None and (static_dir / "index.html").is_file():
+        assets = static_dir / "assets"
+        if assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+        app.add_api_route("/{path:path}", _spa(static_dir), methods=["GET"], include_in_schema=False)
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            document = get_openapi(title=app.title, version=app.version, routes=app.routes)
+            _keys, extra = models_json_schema(
+                [(model, "serialization") for model in STREAM_MODELS],
+                ref_template="#/components/schemas/{model}",
+            )
+            document.setdefault("components", {}).setdefault("schemas", {}).update(extra.get("$defs", {}))
+            require_output_fields(document, extra_outputs=[model.__name__ for model in STREAM_MODELS])
+            app.openapi_schema = document
+        return app.openapi_schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
+    return app

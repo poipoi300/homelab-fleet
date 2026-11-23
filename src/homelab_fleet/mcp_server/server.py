@@ -1,0 +1,183 @@
+"""Policy-gated MCP server generated directly from the Runtime's ServiceDescriptors."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Mapping
+from typing import Any, TextIO
+
+from pydantic import BaseModel, ConfigDict, JsonValue
+
+from homelab_fleet.core.descriptors import describe
+from homelab_fleet.core.runtime import Runtime
+from homelab_fleet.core.service import TIER_ORDER, ActionError, CapabilityTier
+from homelab_fleet.domain.planner import build_plan
+from homelab_fleet.services.topology import TopologyService
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+
+class McpToolDefinition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str
+    inputSchema: dict[str, JsonValue]
+
+
+class FleetMcpServer:
+    """Projects registered services into MCP tools with strict capability-tier enforcement."""
+
+    def __init__(self, runtime: Runtime, *, tier: CapabilityTier = "plan_only", actor: str = "mcp-agent") -> None:
+        self.runtime = runtime
+        self.tier: CapabilityTier = tier
+        self.actor = actor
+
+    def list_tools(self) -> list[McpToolDefinition]:
+        tools: list[McpToolDefinition] = [
+            McpToolDefinition(
+                name="fleet_state",
+                description="Read the live state snapshot of a fleet service (dashboard, topology, rack, planner).",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"service_id": {"type": "string"}},
+                    "required": ["service_id"],
+                },
+            )
+        ]
+        for service in self.runtime.services.values():
+            descriptor = describe(service)
+            for action in descriptor.actions:
+                if TIER_ORDER[action.min_tier] > TIER_ORDER[self.tier]:
+                    continue
+                detail = action.description or descriptor.description
+                tools.append(
+                    McpToolDefinition(
+                        name=f"{descriptor.id}__{action.id.replace('-', '_')}",
+                        description=f"[{action.min_tier}] {action.title}: {detail}",
+                        inputSchema=action.input_schema,
+                    )
+                )
+        return tools
+
+    async def call_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        if name == "fleet_state":
+            service_id = arguments.get("service_id")
+            if not isinstance(service_id, str) or service_id not in self.runtime.services:
+                raise ActionError(f"unknown service_id {service_id!r}", status=404)
+            self.runtime.states.flush()
+            return self.runtime.states.snapshot(service_id).model_dump(mode="json")
+
+        if "__" not in name:
+            raise ActionError(f"unknown MCP tool {name!r}", status=404)
+        service_id, raw_action = name.split("__", 1)
+        action_id = raw_action.replace("_", "-")
+        bound = self.runtime.action(service_id, action_id)
+
+        if TIER_ORDER[bound.meta.min_tier] > TIER_ORDER[self.tier]:
+            await self.runtime.db.record_audit(
+                actor=self.actor,
+                channel="mcp",
+                tier=self.tier,
+                action=f"{service_id}.{action_id}",
+                summary=f"Denied: requires tier {bound.meta.min_tier}",
+                outcome="denied:403",
+            )
+            raise ActionError(
+                f"tool {name!r} requires capability tier {bound.meta.min_tier!r}, session has {self.tier!r}",
+                status=403,
+            )
+
+        # Defense in depth: in `apply_safe`, `planner.apply` may only execute `low`-risk plans.
+        if service_id == "planner" and action_id == "apply" and self.tier == "apply_safe":
+            draft_id = arguments.get("draft_id")
+            topology = self.runtime.services.get("topology")
+            if isinstance(draft_id, str) and isinstance(topology, TopologyService):
+                draft = topology.get_draft(draft_id)
+                plan = build_plan(topology.committed, draft)
+                if plan.highest_risk != "low":
+                    await self.runtime.db.record_audit(
+                        actor=self.actor,
+                        channel="mcp",
+                        tier=self.tier,
+                        action="planner.apply",
+                        summary=f"Denied apply_safe on {plan.highest_risk} risk plan {plan.plan_id}",
+                        outcome="denied:403",
+                    )
+                    raise ActionError(
+                        f"apply_safe tier permits only low-risk plans; {plan.plan_id!r} is {plan.highest_risk!r}",
+                        status=403,
+                    )
+
+        result = await self.runtime.invoke(
+            service_id,
+            action_id,
+            dict(arguments),
+            actor=self.actor,
+            channel="mcp",
+            tier=self.tier,
+        )
+        return result.model_dump(mode="json")
+
+    async def handle_jsonrpc(self, request: Mapping[str, Any]) -> dict[str, Any] | None:
+        method = request.get("method")
+        req_id = request.get("id")
+        if method == "notifications/initialized":
+            return None
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "homelab-fleet", "version": "0.1.0"},
+                },
+            }
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": [tool.model_dump(mode="json") for tool in self.list_tools()]},
+            }
+        if method == "tools/call":
+            params = request.get("params") or {}
+            tool_name = str(params.get("name", ""))
+            args = params.get("arguments") or {}
+            try:
+                payload = await self.call_tool(tool_name, args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(payload, indent=2, sort_keys=True)}],
+                        "isError": False,
+                    },
+                }
+            except ActionError as error:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": error.message}],
+                        "isError": True,
+                    },
+                }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    async def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
+        reader = stdin or sys.stdin
+        writer = stdout or sys.stdout
+        for line in reader:
+            raw = line.strip()
+            if not raw:
+                continue
+            response = await self.handle_jsonrpc(json.loads(raw))
+            if response is not None:
+                writer.write(json.dumps(response) + "\n")
+                writer.flush()
