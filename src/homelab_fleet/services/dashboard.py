@@ -246,13 +246,23 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     (
                         edge.data.hostname
                         for edge in graph.edges
-                        if edge.target_node == node.id and edge.data.kind == "http_upstream"
+                        if edge.target_node == node.id
+                        and edge.data.kind == "http_upstream"
+                        and (src := nodes.get(edge.source_node)) is not None
+                        and src.lifecycle != "decommissioned"
                     ),
                     None,
                 )
-                local_domain = next(
-                    (other.config.local_domain for other in graph.nodes if isinstance(other.config, PiholeDnsConfig)),
-                    "home.arpa",
+                active_piholes = [
+                    other
+                    for other in graph.nodes
+                    if isinstance(other.config, PiholeDnsConfig) and other.lifecycle != "decommissioned"
+                ]
+                active_piholes.sort(key=lambda item: 0 if item.lifecycle == "live" else 1)
+                local_domain = (
+                    active_piholes[0].config.local_domain
+                    if active_piholes and isinstance(active_piholes[0].config, PiholeDnsConfig)
+                    else "home.arpa"
                 )
                 auth_url = f"https://{auth_route}" if auth_route else f"https://auth.{local_domain}"
                 cards.append(
@@ -300,10 +310,21 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
     @action(title="Toggle app service", confirm=True, min_tier="apply_safe")
     async def toggle_service(self, request: ToggleServiceInput) -> ServiceCard:
         """Start or stop a controllable non-critical app service via full `build_plan` preflight."""
-        await self._topology.reload_from_db()
+        (
+            committed_raw,
+            drafts_raw,
+            profiles_raw,
+            mixins_raw,
+            snap_prof_ver,
+        ) = await self.runtime.db.read_planning_snapshot()
+        graph = TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
+        self._topology.apply_snapshot(graph, {k: Draft.model_validate(v) for k, v in drafts_raw.items()})
+        profiles_map = None
+        mixins_map = None
+        expected_prof_ver: int | None = None
         if self._profiles is not None:
-            await self._profiles.reload_from_db()
-        graph = self._topology.committed
+            profiles_map, mixins_map = self._profiles.apply_snapshot(profiles_raw, mixins_raw)
+            expected_prof_ver = snap_prof_ver
         node = graph.node_map().get(request.node_id)
         if node is None:
             raise ActionError(f"unknown service node {request.node_id!r}", status=404)
@@ -344,8 +365,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         plan = build_plan(
             graph,
             draft,
-            profiles=self._profiles.profiles_map() if self._profiles is not None else None,
-            mixins=self._profiles.mixins_map() if self._profiles is not None else None,
+            profiles=profiles_map,
+            mixins=mixins_map,
         )
         if plan.blocked:
             errors = [diag.code for diag in plan.diagnostics if diag.severity == "error"]
@@ -358,6 +379,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
         await self._topology.commit_direct(
             expected_revision=graph.revision,
+            expected_profile_version=expected_prof_ver,
             next_graph=next_graph,
             label=toggle_label,
         )

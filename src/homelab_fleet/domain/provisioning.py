@@ -52,9 +52,9 @@ def _validate_url_host_and_port(url: str, *, label: str, allowed_schemes: frozen
 
 
 def validate_hub_url(value: str) -> str:
-    """Validate an HTTPS hub URL (or loopback HTTP for local development/testing)."""
-    trimmed = value.rstrip("/")
-    scheme, host, _port, _path, _query, _fragment = parse_http_url(
+    """Validate and canonicalize an HTTPS hub URL (or loopback HTTP for local development/testing)."""
+    trimmed = value.strip().rstrip("/")
+    scheme, host, port, path, _query, _fragment = parse_http_url(
         trimmed, label="hub_url", allowed_schemes=frozenset({"http", "https"})
     )
     _validate_url_host_and_port(
@@ -62,7 +62,9 @@ def validate_hub_url(value: str) -> str:
     )
     if scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("hub_url must use https:// (or loopback http:// for local testing)")
-    return trimmed
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_part = f":{port}" if port is not None else ""
+    return f"{scheme}://{host_fmt}{port_part}{path}"
 
 
 def _validate_debian_packages(packages: list[str]) -> list[str]:
@@ -164,6 +166,7 @@ class BundleRequest(BaseModel):
                 raise ValueError("ssh_authorized_keys must contain public keys only, never private keys")
             if not _SSH_PUBKEY_RE.fullmatch(text):
                 raise ValueError(f"invalid OpenSSH public key format: {text[:32]!r}")
+            assert_no_inline_secrets(text, "ssh_authorized_keys")
             cleaned.append(text)
         return cleaned
 
@@ -348,6 +351,12 @@ def _is_allowed_provenance_path(path: str, safe_values: dict[str, object]) -> bo
     if top_key == "hardware":
         return _HW_PROV_PATH_RE.fullmatch(path) is not None
     return True
+
+
+def allowlisted_resolved_profile(resolved: ResolvedProfile) -> ResolvedProfile:
+    """Return a ResolvedProfile restricted strictly to validated provisioning/hardware allowlisted fields."""
+    safe = _allowlisted_resolved_dump(resolved)
+    return ResolvedProfile.model_validate(safe)
 
 
 def _allowlisted_resolved_dump(resolved: ResolvedProfile) -> dict[str, object]:

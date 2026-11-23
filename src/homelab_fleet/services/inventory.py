@@ -155,8 +155,18 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                         tags=["discovered", item.runtime],
                     )
                 )
-                edge_id = bounded_slug("host-", item.suggested_id)
-                if item.host_node_id in existing and edge_id not in existing_edge_ids:
+                has_host_edge = any(
+                    edge.source_node == item.host_node_id
+                    and edge.target_node == item.suggested_id
+                    and edge.data.kind == "hosts_workload"
+                    for edge in edges
+                )
+                if item.host_node_id in existing and not has_host_edge:
+                    edge_id = bounded_slug("host-", item.suggested_id)
+                    suffix_idx = 2
+                    while edge_id in existing_edge_ids:
+                        edge_id = bounded_slug("host-", item.suggested_id, f"-{suffix_idx}")
+                        suffix_idx += 1
                     edges.append(
                         TopologyEdge(
                             id=edge_id,

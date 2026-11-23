@@ -42,14 +42,19 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "password-hash",
         re.compile(
-            r"(?:\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}"
+            r"(?:\$2[abyx]\$\d{2}\$[./A-Za-z0-9]{53}"
             r"|\$apr1\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{22}"
+            r"|\$1\$[./A-Za-z0-9]{1,8}\$[./A-Za-z0-9]{22}"
             r"|\$[56]\$[^\s:]+"
+            r"|\$y\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+"
+            r"|\$gy\$[^\s:$]+\$[^\s:$]+\$[^\s:$]+"
+            r"|\$7\$[./A-Za-z0-9$]+"
             r"|\$argon2(?:id|i|d)\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=._-]+\$[A-Za-z0-9+/=._-]+"
             r"|\$scrypt\$[^\s:$]+\$[A-Za-z0-9+/=._-]+\$[A-Za-z0-9+/=._-]+"
             r"|\$?pbkdf2(?:[-_][a-z0-9]+)?\$\d+\$[^\s:$]+\$[^\s:$]+)"
         ),
     ),
+    ("raw-base64-key", re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")),
     (
         "cli-inline-password",
         re.compile(
@@ -128,6 +133,10 @@ _PUBLIC_OR_META_KEY_SEGMENTS: frozenset[str] = frozenset(
     }
 )
 _RAW_B64_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+_SSH_PUBKEY_PREFIX_RE = re.compile(
+    r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com)\s+$"
+)
+_PUBLIC_KEY_FIELD_NORMS: frozenset[str] = frozenset({"wireguardpublickey", "publickey", "pubkey", "sshpubkey"})
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 # Strictly opaque structural token-identifier fields (never secret_ref, api_token_id, password_token_id, etc.).
@@ -201,13 +210,24 @@ def _looks_like_basic_auth_payload(payload: str) -> bool:
     return ":" in decoded or len(raw) >= 16
 
 
-def find_secret_violation(text: str, *, allow_keys: frozenset[str] = frozenset()) -> str | None:
+def find_secret_violation(
+    text: str,
+    *,
+    allow_keys: frozenset[str] = frozenset(),
+    allow_public_key_value: bool = False,
+) -> str | None:
     """Return the first matching secret rule name if `text` looks like raw secret material."""
     allowed_norm = {_normalize_key(key) for key in allow_keys}
     for label, pattern in _SECRET_VALUE_PATTERNS:
         for match in pattern.finditer(text):
             if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
                 continue
+            if label == "raw-base64-key":
+                if allow_public_key_value:
+                    continue
+                prefix = text[: match.start()]
+                if _SSH_PUBKEY_PREFIX_RE.search(prefix) is not None:
+                    continue
             if label == "inline-secret-assignment":
                 key_name = match.group(1)
                 val = match.group(2)
@@ -223,7 +243,13 @@ def find_secret_violation(text: str, *, allow_keys: frozenset[str] = frozenset()
     return None
 
 
-def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: frozenset[str] = frozenset()) -> None:
+def assert_no_inline_secrets(
+    value: Any,
+    path: str = "value",
+    *,
+    allow_keys: frozenset[str] = frozenset(),
+    allow_public_key_value: bool = False,
+) -> None:
     """Recursively reject raw secret values and sensitive plaintext keys in structured data."""
     if is_secret_ref_dict(value):
         hit = find_secret_violation(value["ref"], allow_keys=allow_keys)
@@ -231,7 +257,11 @@ def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: fro
             raise ValueError(f"{path}.ref must hold a SecretRef lookup key, not raw secret material ({hit})")
         return
     if isinstance(value, str):
-        hit = find_secret_violation(value, allow_keys=allow_keys)
+        hit = find_secret_violation(
+            value,
+            allow_keys=allow_keys,
+            allow_public_key_value=allow_public_key_value,
+        )
         if hit is not None:
             raise ValueError(f"{path} contains raw secret material ({hit}); use a SecretRef instead")
         return
@@ -259,14 +289,24 @@ def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: fro
                 raise ValueError(
                     f"{child_path} contains raw cryptographic key material; model credentials with SecretRef instead"
                 )
-            assert_no_inline_secrets(item, child_path, allow_keys=allow_keys)
+            assert_no_inline_secrets(
+                item,
+                child_path,
+                allow_keys=allow_keys,
+                allow_public_key_value=norm_key in _PUBLIC_KEY_FIELD_NORMS,
+            )
         return
     if isinstance(value, list):
         for idx, item in enumerate(value):
-            assert_no_inline_secrets(item, f"{path}[{idx}]", allow_keys=allow_keys)
+            assert_no_inline_secrets(
+                item,
+                f"{path}[{idx}]",
+                allow_keys=allow_keys,
+                allow_public_key_value=allow_public_key_value,
+            )
 
 
-def redact_sensitive(value: JsonValue) -> JsonValue:
+def redact_sensitive(value: JsonValue, *, allow_public_key_value: bool = False) -> JsonValue:
     """Replace sensitive key values and secret-shaped strings with `[REDACTED]`."""
     if is_secret_ref_dict(value):
         assert isinstance(value, dict)
@@ -274,7 +314,11 @@ def redact_sensitive(value: JsonValue) -> JsonValue:
         safe_ref = "[REDACTED]" if find_secret_violation(ref) is not None else ref
         return {"provider": value["provider"], "ref": safe_ref}
     if isinstance(value, str):
-        return "[REDACTED]" if find_secret_violation(value) is not None else value
+        return (
+            "[REDACTED]"
+            if find_secret_violation(value, allow_public_key_value=allow_public_key_value) is not None
+            else value
+        )
     if isinstance(value, dict):
         redacted: dict[str, JsonValue] = {}
         for key, item in value.items():
@@ -284,8 +328,8 @@ def redact_sensitive(value: JsonValue) -> JsonValue:
             elif (is_sensitive_key(key) and not is_secret_ref_dict(item)) or _is_raw_key_in_key_field(key, item):
                 redacted[key] = "[REDACTED]" if item is not None else None
             else:
-                redacted[key] = redact_sensitive(item)
+                redacted[key] = redact_sensitive(item, allow_public_key_value=norm_key in _PUBLIC_KEY_FIELD_NORMS)
         return redacted
     if isinstance(value, list):
-        return [redact_sensitive(item) for item in value]
+        return [redact_sensitive(item, allow_public_key_value=allow_public_key_value) for item in value]
     return value

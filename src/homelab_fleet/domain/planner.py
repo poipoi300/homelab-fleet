@@ -311,18 +311,27 @@ def find_cut_vertices(graph: TopologyGraph) -> list[str]:
     return sorted(articulation)
 
 
+_IDENTITY_PROFILE_SYNC_FIELDS: frozenset[str] = frozenset({"management_ip", "hostname"})
 _PROFILE_CONFIG_SYNC_FIELDS: tuple[str, ...] = (
     "management_ip",
     "hostname",
+    "ssh_user",
+    "ssh_port",
+    "os_family",
+    "arcus_profile",
+    "keep_lightweight",
+    "api_url",
+    "zfs_pools",
 )
+_LAYER_RANK: dict[str, int] = {"default": 0, "profile": 1, "mixin": 2, "override": 3}
 
 
 def _effective_profile_values(
     node: FleetNode,
     profiles: Mapping[str, NodeProfile] | None,
     mixins: Mapping[str, HardwareMixin] | None,
-) -> tuple[dict[str, JsonValue], set[str], str | None]:
-    """Resolve effective profile + override + param values and explicit (non-default) top-level keys."""
+) -> tuple[dict[str, JsonValue], dict[str, str], str | None]:
+    """Resolve effective profile + override + param values and highest non-default layer kind per top-level key."""
     if node.profile_id and profiles is not None:
         try:
             resolved = resolve_profile(
@@ -335,14 +344,17 @@ def _effective_profile_values(
                 node_id=node.id,
                 defaults=node_kind_defaults(node.kind),
             )
-            explicit_keys = {
-                entry.path.split(".", 1)[0].split("[", 1)[0]
-                for entry in resolved.provenance
-                if entry.layer_kind != "default"
-            }
-            return resolved.values, explicit_keys, None
+            layer_by_key: dict[str, str] = {}
+            for entry in resolved.provenance:
+                if entry.layer_kind == "default":
+                    continue
+                top_key = entry.path.split(".", 1)[0].split("[", 1)[0]
+                prev = layer_by_key.get(top_key)
+                if prev is None or _LAYER_RANK[entry.layer_kind] >= _LAYER_RANK[prev]:
+                    layer_by_key[top_key] = entry.layer_kind
+            return resolved.values, layer_by_key, None
         except (ProfileError, ValueError) as error:
-            return {}, set(), str(error)
+            return {}, {}, str(error)
 
     merged: dict[str, JsonValue] = dict(node.overrides)
     if "mgmt_ip" in node.params and "management_ip" not in merged:
@@ -351,7 +363,7 @@ def _effective_profile_values(
         merged["management_ip"] = node.params["management_ip"]
     if "hostname" in node.params and "hostname" not in merged:
         merged["hostname"] = node.params["hostname"]
-    return merged, set(merged), None
+    return merged, dict.fromkeys(merged, "override"), None
 
 
 def _preflight(
@@ -383,11 +395,12 @@ def _preflight(
         for node in graph.nodes
         if isinstance(node.config, GatewayConfig) and node.lifecycle == "live"
     ]
+    current_nodes = current.node_map()
     ip_owners: dict[str, list[str]] = defaultdict(list)
     for node in graph.nodes:
         if node.lifecycle == "decommissioned":
             continue
-        effective_values, explicit_keys, prof_error = _effective_profile_values(node, profiles, mixins)
+        effective_values, explicit_layers, prof_error = _effective_profile_values(node, profiles, mixins)
         if prof_error is not None:
             diagnostics.append(
                 PreflightDiagnostic(
@@ -398,8 +411,17 @@ def _preflight(
                 )
             )
         else:
+            prev_node = current_nodes.get(node.id)
+            profile_changed = prev_node is None or prev_node.profile_id != node.profile_id
             for sync_field in _PROFILE_CONFIG_SYNC_FIELDS:
-                if sync_field not in explicit_keys or not hasattr(node.config, sync_field):
+                layer = explicit_layers.get(sync_field)
+                if layer is None or not hasattr(node.config, sync_field):
+                    continue
+                if (
+                    sync_field not in _IDENTITY_PROFILE_SYNC_FIELDS
+                    and layer not in {"override", "mixin"}
+                    and not (sync_field == "os_family" and profile_changed)
+                ):
                     continue
                 resolved_val = effective_values.get(sync_field)
                 typed_val = getattr(node.config, sync_field)
@@ -1325,7 +1347,33 @@ def build_plan(
             highest = step.risk
 
     topo_hash = canonical_topology_hash(draft.graph)
-    plan_id = f"plan-{draft.draft_id}-{topo_hash[:8]}"
+    if profiles is not None or mixins is not None:
+        import hashlib
+        import json
+
+        ref_profiles: dict[str, object] = {}
+        ref_mixins: dict[str, object] = {}
+        prof_map = profiles or {}
+        mixin_map = mixins or {}
+        for node in (*current.nodes, *draft.graph.nodes):
+            cursor = node.profile_id
+            seen_chain: set[str] = set()
+            while cursor is not None and cursor not in seen_chain:
+                seen_chain.add(cursor)
+                prof = prof_map.get(cursor)
+                if prof is None:
+                    break
+                ref_profiles[cursor] = prof.model_dump(mode="json")
+                cursor = prof.extends
+            for mid in node.mixins:
+                mixin_obj = mixin_map.get(mid)
+                if mixin_obj is not None:
+                    ref_mixins[mid] = mixin_obj.model_dump(mode="json")
+        prof_blob = json.dumps({"profiles": ref_profiles, "mixins": ref_mixins}, sort_keys=True, separators=(",", ":"))
+        plan_digest = hashlib.sha256(f"{topo_hash}:{prof_blob}".encode()).hexdigest()[:8]
+    else:
+        plan_digest = topo_hash[:8]
+    plan_id = f"plan-{draft.draft_id}-{plan_digest}"
     blocked = any(diag.severity == "error" for diag in diagnostics)
 
     return ExecutionPlan(

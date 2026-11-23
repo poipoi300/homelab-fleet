@@ -111,14 +111,17 @@ function ArrayFieldControl({
       const nums = rawParts
         .map((part) => Number.parseInt(part, 10))
         .filter((num) => !Number.isNaN(num));
+      setDraft(nums.join(", "));
       onChange(nums);
       return;
     }
     if (itemType === "number") {
       const nums = rawParts.map(Number).filter((num) => !Number.isNaN(num));
+      setDraft(nums.join(", "));
       onChange(nums);
       return;
     }
+    setDraft(rawParts.join(", "));
     onChange(rawParts);
   };
 

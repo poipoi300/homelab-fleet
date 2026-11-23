@@ -98,6 +98,12 @@ def _canonical_graph_hash(graph_dict: object) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def canonical_drafts_hash(drafts: dict[str, JsonValue]) -> str:
+    """Compute a deterministic SHA-256 digest over all open staged drafts for profile/mixin preflight CAS."""
+    canonical = json.dumps(drafts, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class Database:
     """SQLite WAL state store with isolated reader/writer connections and explicit BEGIN IMMEDIATE transactions."""
 
@@ -330,9 +336,10 @@ class Database:
         *,
         expected_topology_revision: int | None = None,
         expected_profile_version: int | None = None,
+        expected_drafts_hash: str | None = None,
         now: float,
     ) -> int:
-        """Atomically verify topology/profile CAS, persist a profile/mixin entry, and bump `profiles_meta.version`."""
+        """Atomically verify topology/profile/drafts CAS, persist a profile/mixin entry, and bump version."""
         async with self._writing:
             await self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -346,6 +353,17 @@ class Database:
                         raise TopologyConflictError(
                             f"committed topology changed concurrently during profile/mixin preflight "
                             f"(expected revision {expected_topology_revision}, found {stored_rev}); retry"
+                        )
+                if expected_drafts_hash is not None:
+                    async with self._connection.execute(
+                        "SELECT key, value FROM kv WHERE namespace = 'drafts'"
+                    ) as draft_cursor:
+                        draft_rows = await draft_cursor.fetchall()
+                    stored_drafts: dict[str, JsonValue] = {str(r["key"]): json.loads(r["value"]) for r in draft_rows}
+                    actual_drafts_hash = canonical_drafts_hash(stored_drafts)
+                    if actual_drafts_hash != expected_drafts_hash:
+                        raise TopologyConflictError(
+                            "staged drafts changed concurrently during profile/mixin preflight; retry"
                         )
                 async with self._connection.execute(
                     "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"

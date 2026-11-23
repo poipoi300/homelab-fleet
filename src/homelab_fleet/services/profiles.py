@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, override
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
-from homelab_fleet.core.db import EnrollmentError, TopologyConflictError
+from homelab_fleet.core.db import EnrollmentError, TopologyConflictError, canonical_drafts_hash
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Done, Service, action
 from homelab_fleet.domain.planner import build_plan, find_cut_vertices
@@ -27,6 +27,7 @@ from homelab_fleet.domain.provisioning import (
     BundleSecurityError,
     EnrollmentTicket,
     ProvisioningBundle,
+    allowlisted_resolved_profile,
     build_usb_bundle,
     validate_hub_url,
 )
@@ -249,6 +250,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     def _preflight_committed_nodes(
         self,
         committed: TopologyGraph,
+        open_drafts: dict[str, Draft],
         base_profiles: dict[str, NodeProfile],
         base_mixins: dict[str, HardwareMixin],
         candidate_profiles: dict[str, NodeProfile],
@@ -258,8 +260,9 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         cut_set = set(find_cut_vertices(committed))
         ctx = current_invocation()
 
-        # Prevent non-interactive (MCP) shared profile/mixin edits from altering live control-plane/cut-vertex nodes,
-        # and reject shared profile edits that introduce typed-field mismatches against committed node.config values.
+        # Prevent non-interactive (MCP) shared profile/mixin edits from altering live control-plane/cut-vertex nodes
+        # in committed topology OR in any open staged draft, and reject shared profile edits introducing typed-field
+        # mismatches against committed node.config values.
         typed_sync_fields = (
             "management_ip",
             "hostname",
@@ -329,6 +332,44 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                         )
                     )
 
+        for draft in open_drafts.values():
+            draft_cut_set = set(find_cut_vertices(draft.graph))
+            for node in draft.graph.nodes:
+                if node.lifecycle != "live" or not node.profile_id:
+                    continue
+                if node.control_plane_role not in {"hub", "operator", "critical_path"} and node.id not in draft_cut_set:
+                    continue
+                try:
+                    d_before = resolve_profile(
+                        node.profile_id,
+                        base_profiles,
+                        base_mixins,
+                        mixin_ids=node.mixins,
+                        overrides=node.overrides,
+                        params=node.params,
+                        node_id=node.id,
+                        defaults=node_kind_defaults(node.kind),
+                    ).values
+                except (ProfileError, ValueError):
+                    d_before = {}
+                try:
+                    d_after = resolve_profile(
+                        node.profile_id,
+                        candidate_profiles,
+                        candidate_mixins,
+                        mixin_ids=node.mixins,
+                        overrides=node.overrides,
+                        params=node.params,
+                        node_id=node.id,
+                        defaults=node_kind_defaults(node.kind),
+                    ).values
+                except (ProfileError, ValueError):
+                    d_after = None
+                if d_after != d_before:
+                    label = f"{node.id} (draft {draft.draft_id})"
+                    if label not in affected_critical:
+                        affected_critical.append(label)
+
         if affected_critical and ctx is not None and ctx.channel == "mcp":
             raise ActionError(
                 f"profile/mixin update alters live control-plane/cut-vertex node(s) {', '.join(affected_critical)} "
@@ -365,7 +406,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         """Create or update a base or derived node profile, validating inheritance and committed fleet preflight."""
         (
             committed_raw,
-            _drafts,
+            drafts_raw,
             stored_profiles,
             stored_mixins,
             snap_ver,
@@ -373,6 +414,8 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         committed = (
             TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
         )
+        open_drafts = {key: Draft.model_validate(val) for key, val in drafts_raw.items()}
+        snap_drafts_hash = canonical_drafts_hash(drafts_raw)
         base_profiles, base_mixins = self.apply_snapshot(stored_profiles, stored_mixins)
         candidate = {**base_profiles, request.profile.id: request.profile}
         seen: set[str] = set()
@@ -398,7 +441,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     f"cannot change node_kind to {request.profile.node_kind!r}",
                     status=422,
                 )
-        self._preflight_committed_nodes(committed, base_profiles, base_mixins, candidate, base_mixins)
+        self._preflight_committed_nodes(committed, open_drafts, base_profiles, base_mixins, candidate, base_mixins)
         try:
             await self.runtime.db.put_profile_or_mixin_atomic(
                 "profiles",
@@ -406,6 +449,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 request.profile.model_dump(mode="json"),
                 expected_topology_revision=committed.revision,
                 expected_profile_version=snap_ver,
+                expected_drafts_hash=snap_drafts_hash,
                 now=time.time(),
             )
         except TopologyConflictError as error:
@@ -420,7 +464,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         """Create or update a reusable hardware or role mixin after verifying committed fleet preflight."""
         (
             committed_raw,
-            _drafts,
+            drafts_raw,
             stored_profiles,
             stored_mixins,
             snap_ver,
@@ -428,9 +472,13 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         committed = (
             TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
         )
+        open_drafts = {key: Draft.model_validate(val) for key, val in drafts_raw.items()}
+        snap_drafts_hash = canonical_drafts_hash(drafts_raw)
         base_profiles, base_mixins = self.apply_snapshot(stored_profiles, stored_mixins)
         candidate_mixins = {**base_mixins, request.mixin.id: request.mixin}
-        self._preflight_committed_nodes(committed, base_profiles, base_mixins, base_profiles, candidate_mixins)
+        self._preflight_committed_nodes(
+            committed, open_drafts, base_profiles, base_mixins, base_profiles, candidate_mixins
+        )
         try:
             await self.runtime.db.put_profile_or_mixin_atomic(
                 "mixins",
@@ -438,6 +486,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 request.mixin.model_dump(mode="json"),
                 expected_topology_revision=committed.revision,
                 expected_profile_version=snap_ver,
+                expected_drafts_hash=snap_drafts_hash,
                 now=time.time(),
             )
         except TopologyConflictError as error:
@@ -492,7 +541,10 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @action(title="Build USB provisioning bundle", confirm=True, min_tier="full_operator")
     async def build_usb_bundle(self, request: BuildUsbBundleInput) -> ProvisioningBundle:
         """Compile and verify a zero-secret USB bundle, then persist its hashed single-use token."""
-        if self.config.hub_url.startswith("https://") and self.config.hub_cert_sha256 == _PREVIEW_CERT_PIN:
+        if (
+            self.config.hub_url.strip().lower().startswith("https://")
+            and self.config.hub_cert_sha256 == _PREVIEW_CERT_PIN
+        ):
             raise ActionError(
                 "profiles.hub_cert_sha256 is set to the all-zero preview placeholder; configure the real hub TLS "
                 "certificate, SPKI, or CA SHA-256 fingerprint before minting a USB enrollment bundle",
@@ -547,7 +599,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             node_id=request.node_id,
             consumed_at=now,
             wireguard_public_key_stored=stored_wg,
-            resolved=resolved,
+            resolved=allowlisted_resolved_profile(resolved),
         )
 
     @action(title="Revoke USB enrollment token", confirm=True, min_tier="full_operator", interactive_only=True)

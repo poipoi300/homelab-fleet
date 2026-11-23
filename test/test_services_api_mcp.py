@@ -1672,30 +1672,29 @@ def test_round8_atomic_planning_snapshot_and_profile_cas_races(tmp_path: Path, m
             assert "profiles/mixins changed concurrently" in b2_err.value.message
             assert "vm-1" not in (await topo1.reload_from_db()).node_map()
 
-            # B3: Concurrent approved apply attaching mixin-tz to live hub brain-1 during MCP upsert_mixin MUST 409
-            await topo1.create_draft(CreateDraftInput(draft_id="brain-add-tz", title="Attach tz mixin to brain-1"))
-            brain = topo1.committed.node_map()["brain-1"]
-            await topo1.upsert_node(
-                UpsertNodeInput(
-                    draft_id="brain-add-tz",
-                    node=brain.model_copy(update={"mixins": [*brain.mixins, "mixin-tz"]}),
-                )
-            )
-            brain_plan = await planner1.simulate(SimulateInput(draft_id="brain-add-tz"))
-            receipt = await rt1.invoke(
-                "planner",
-                "mint-approval",
-                {"draft_id": "brain-add-tz", "expected_topology_hash": brain_plan.topology_hash},
-                actor="operator",
-                channel="cli",
-                tier="full_operator",
-            )
-            assert hasattr(receipt, "approval_token")
-
+            # B3: Concurrent approved apply attaching mixin-tz to live hub brain-1 AFTER MCP's clean preflight MUST 409
             orig_put_mixin = rt2.db.put_profile_or_mixin_atomic
 
             async def _put_after_concurrent_brain_commit(*args: object, **kwargs: object) -> int:
-                # Commit brain-add-tz AFTER MCP's preflight snapshot, BEFORE MCP writes mixin-tz!
+                # Stage, approve, and commit brain-add-tz AFTER MCP's clean preflight snapshot, BEFORE MCP writes!
+                await topo1.create_draft(CreateDraftInput(draft_id="brain-add-tz", title="Attach tz mixin to brain-1"))
+                brain = topo1.committed.node_map()["brain-1"]
+                await topo1.upsert_node(
+                    UpsertNodeInput(
+                        draft_id="brain-add-tz",
+                        node=brain.model_copy(update={"mixins": [*brain.mixins, "mixin-tz"]}),
+                    )
+                )
+                brain_plan = await planner1.simulate(SimulateInput(draft_id="brain-add-tz"))
+                receipt = await rt1.invoke(
+                    "planner",
+                    "mint-approval",
+                    {"draft_id": "brain-add-tz", "expected_topology_hash": brain_plan.topology_hash},
+                    actor="operator",
+                    channel="cli",
+                    tier="full_operator",
+                )
+                assert hasattr(receipt, "approval_token")
                 await rt1.invoke(
                     "planner",
                     "apply",
@@ -1899,3 +1898,237 @@ def test_round8_security_mcp_dashboard_and_plan_invalidation(tmp_path: Path, mon
             await rt.stop()
 
     asyncio.run(verify_runtime_hardening())
+
+
+def test_round9_approval_profile_binding_enroll_allowlist_inventory_and_authelia(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify R9 fixes: approval/profile binding, HTTPS pin case, enroll allowlist, inventory edge, Authelia URL."""
+
+    async def verify_r9() -> None:
+        from homelab_fleet.domain.topology import PiholeDnsConfig
+        from homelab_fleet.services.planner import ApprovalReceipt
+        from homelab_fleet.services.profiles import ProfilesConfig
+
+        data_dir = tmp_path / "r9-services"
+        rt = build_runtime(DataPaths(data_dir))
+        await rt.start()
+        topo = rt.services["topology"]
+        prof = rt.services["profiles"]
+        planner = rt.services["planner"]
+        dash = rt.services["dashboard"]
+        inv = rt.services["inventory"]
+        assert isinstance(topo, TopologyService)
+        assert isinstance(prof, ProfilesService)
+        assert isinstance(planner, PlannerService)
+        assert isinstance(dash, DashboardService)
+        assert isinstance(inv, InventoryService)
+        try:
+            # 1. Claude B1: Approval token MUST NOT survive a post-approval mixin edit AND MCP CANNOT edit a mixin
+            #    referenced by a live control-plane node in an open staged draft!
+            nic_mixin = prof.mixins_map()["mixin-10gbe-nic"]
+            await topo.create_draft(CreateDraftInput(draft_id="nic-brain", title="Attach NIC mixin to brain-1"))
+            brain = topo.committed.node_map()["brain-1"]
+            await topo.upsert_node(
+                UpsertNodeInput(
+                    draft_id="nic-brain",
+                    node=brain.model_copy(update={"mixins": [*brain.mixins, "mixin-10gbe-nic"]}),
+                )
+            )
+            plan_before = await planner.simulate(SimulateInput(draft_id="nic-brain"))
+            assert plan_before.blocked is False
+            receipt = await rt.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": "nic-brain", "expected_topology_hash": plan_before.topology_hash},
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            assert isinstance(receipt, ApprovalReceipt)
+            token = receipt.approval_token
+
+            # 1a. MCP full_operator trying to rewrite mixin-10gbe-nic while open draft attaches it to brain-1 -> 403!
+            mcp_full = FleetMcpServer(rt, tier="full_operator", actor="agent-r9")
+            with pytest.raises(ActionError) as mcp_draft_guard:
+                await mcp_full.call_tool(
+                    "profiles__upsert_mixin",
+                    {
+                        "mixin": nic_mixin.model_copy(
+                            update={"values": {"hardware": {"nics": [{"id": "sfp0", "speed_mbps": 1000}]}}}
+                        ).model_dump(mode="json")
+                    },
+                )
+            assert mcp_draft_guard.value.status == 403
+            assert "draft nic-brain" in mcp_draft_guard.value.message
+
+            # 1b. Concurrent draft creation during upsert_mixin triggers drafts-hash CAS (409)!
+            orig_put = rt.db.put_profile_or_mixin_atomic
+
+            async def _put_after_concurrent_draft(*args: object, **kwargs: object) -> int:
+                await topo.create_draft(CreateDraftInput(draft_id="concurrent-draft", title="Concurrent"))
+                return await orig_put(*args, **kwargs)  # type: ignore[arg-type]
+
+            with monkeypatch.context() as mp:
+                mp.setattr(rt.db, "put_profile_or_mixin_atomic", _put_after_concurrent_draft)
+                with pytest.raises(ActionError) as drafts_cas_err:
+                    await prof.upsert_mixin(
+                        UpsertMixinInput(
+                            mixin=HardwareMixin(
+                                id="mixin-cas-check",
+                                title="CAS Check",
+                                applies_to=["linux_host"],
+                                values={"timezone": "UTC"},
+                            )
+                        )
+                    )
+            assert drafts_cas_err.value.status == 409
+            assert "staged drafts changed concurrently" in drafts_cas_err.value.message
+
+            # 1c. Even an interactive operator rewriting mixin-10gbe-nic invalidates the pre-edit approval token (409)!
+            await prof.upsert_mixin(
+                UpsertMixinInput(
+                    mixin=nic_mixin.model_copy(
+                        update={"values": {"hardware": {"nics": [{"id": "sfp0", "speed_mbps": 2500}]}}}
+                    )
+                )
+            )
+            plan_after = await planner.simulate(SimulateInput(draft_id="nic-brain"))
+            assert plan_after.plan_id != plan_before.plan_id
+            with pytest.raises(ActionError) as stale_approval:
+                await rt.invoke(
+                    "planner",
+                    "apply",
+                    {
+                        "draft_id": "nic-brain",
+                        "expected_topology_hash": plan_before.topology_hash,
+                        "approval_token": token,
+                    },
+                    actor="operator",
+                    channel="cli",
+                    tier="full_operator",
+                )
+            assert stale_approval.value.status == 409
+            await topo.delete_draft(DraftRef(draft_id="nic-brain"))
+            await topo.delete_draft(DraftRef(draft_id="concurrent-draft"))
+
+            # 2. Neon B2: Uppercase HTTPS:// hub_url canonicalizes to lowercase and refuses all-zero pin (422)
+            await prof.update_config(
+                ProfilesConfig(hub_url="HTTPS://Fleet.Home.Arpa/", hub_cert_sha256="0" * 64, enrollment_ttl_s=3600)
+            )
+            assert prof.config.hub_url == "https://fleet.home.arpa"
+            with pytest.raises(ActionError) as upper_pin_err:
+                await prof.build_usb_bundle(
+                    BuildUsbBundleInput(
+                        node_id="truenas-r1-c2",
+                        bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+                    )
+                )
+            assert upper_pin_err.value.status == 422
+
+            # 3. Claude B3: /api/enroll redeem_enrollment_token returns strictly allowlisted resolved values
+            await prof.update_config(
+                ProfilesConfig(hub_url="https://fleet.home.arpa", hub_cert_sha256=DUMMY_SHA, enrollment_ttl_s=3600)
+            )
+            await prof.upsert_mixin(
+                UpsertMixinInput(
+                    mixin=HardwareMixin(
+                        id="mixin-extra-meta",
+                        title="Extra Meta",
+                        applies_to=["truenas_blade"],
+                        values={"unlisted_internal_meta": "must-not-leave-hub"},
+                    )
+                )
+            )
+            await topo.create_draft(CreateDraftInput(draft_id="blade-meta", title="Attach meta mixin"))
+            blade2 = topo.committed.node_map()["truenas-r1-c2"]
+            await topo.upsert_node(
+                UpsertNodeInput(
+                    draft_id="blade-meta",
+                    node=blade2.model_copy(update={"mixins": [*blade2.mixins, "mixin-extra-meta"]}),
+                )
+            )
+            await topo.commit_draft("blade-meta")
+            built = await prof.build_usb_bundle(
+                BuildUsbBundleInput(
+                    node_id="truenas-r1-c2",
+                    bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+                )
+            )
+            enr_doc = json.loads(built.files["enrollment.json"])
+            redeemed = await prof.redeem_enrollment_token(
+                RedeemEnrollmentInput(node_id="truenas-r1-c2", one_time_token=enr_doc["one_time_token"])
+            )
+            assert "unlisted_internal_meta" not in redeemed.resolved.values
+
+            # 4. Grok B1 + Claude NB5: Inventory import disambiguates colliding `host-*` edge IDs and scrubs secrets
+            scan_root = tmp_path / "forge-scan"
+            proj_dir = scan_root / "pc"
+            proj_dir.mkdir(parents=True)
+            (proj_dir / "forge.project.toml").write_text(
+                '[project]\nid = "pc"\nname = "PC ghp_1234567890abcdefghijklmnop"\n\n'
+                '[[services]]\nid = "sillytavern"\nlabel = "Extra Silly"\n'
+                'open = "/?token=supersecret"\n[services.port]\npolicy = "pinned"\nport = 9199\n'
+                '[services.ready]\nkind = "http"\npath = "/health?auth=secret123"\n',
+                encoding="utf-8",
+            )
+            await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(scan_root)]))
+            scanned = await inv.scan(NoInput())
+            assert len(scanned.discovered_services) == 1
+            disc = scanned.discovered_services[0]
+            assert "ghp_" not in disc.label
+            assert "supersecret" not in disc.launch_url
+            assert disc.health_path is None
+
+            imp_draft = await inv.import_to_draft(ImportDiscoveredInput(draft_id="imp-collide"))
+            host_edges = [
+                e
+                for e in imp_draft.graph.edges
+                if e.target_node == "pc-sillytavern" and e.data.kind == "hosts_workload"
+            ]
+            assert len(host_edges) == 1 and host_edges[0].id != "host-pc-sillytavern"
+            imp_plan = await planner.simulate(SimulateInput(draft_id="imp-collide"))
+            assert not any(d.code == "CONTROL_PLANE_STRANDED" for d in imp_plan.diagnostics)
+            await topo.delete_draft(DraftRef(draft_id="imp-collide"))
+
+            # 5. Grok B2: Authelia card ignores decommissioned Pi-hole local_domain and uses live Pi-hole domain
+            await topo.create_draft(CreateDraftInput(draft_id="swap-pihole", title="Swap Pi-hole"))
+            old_pi = topo.committed.node_map()["pihole-1"]
+            await topo.upsert_node(
+                UpsertNodeInput(draft_id="swap-pihole", node=old_pi.model_copy(update={"lifecycle": "decommissioned"}))
+            )
+            await topo.upsert_node(
+                UpsertNodeInput(
+                    draft_id="swap-pihole",
+                    node=FleetNode(
+                        id="pihole-2",
+                        label="Pi-hole New",
+                        lifecycle="live",
+                        config=PiholeDnsConfig(
+                            host_node_id="pihole-host",
+                            management_ip="192.168.2.33",
+                            local_domain="lab.example",
+                            web_port=8080,
+                        ),
+                    ),
+                )
+            )
+            await topo.commit_draft("swap-pihole")
+            cards_after_swap = {c.node_id: c for c in (await dash.refresh(NoInput())).cards}
+            assert cards_after_swap["authelia-1"].launch_url == "https://auth.lab.example"
+
+            # 6. API create-draft cannot spoof source="inventory_import"
+            api_draft = await rt.invoke(
+                "topology",
+                "create-draft",
+                {"draft_id": "api-src-check", "title": "API Source", "source": "inventory_import"},
+                actor="local",
+                channel="api",
+                tier="full_operator",
+            )
+            assert getattr(api_draft, "source", None) == "ui"
+        finally:
+            await rt.stop()
+
+    asyncio.run(verify_r9())

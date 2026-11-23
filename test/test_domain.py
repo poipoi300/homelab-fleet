@@ -2149,6 +2149,69 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
     assert spki_ok.returncode == 0, spki_ok.stderr
     assert "ENROLL_OK" in spki_ok.stdout
 
+    # 6. Reissued leaf with a brand-new keypair signed by intermediate CA succeeds under intermediate pin
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "reissued.key"),
+            "-out",
+            str(work / "reissued.csr"),
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(work / "reissued.csr"),
+            "-CA",
+            str(work / "inter.crt"),
+            "-CAkey",
+            str(work / "inter.key"),
+            "-CAcreateserial",
+            "-out",
+            str(work / "reissued.crt"),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext_cfg),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    reissued_chain = work / "reissued-chain.pem"
+    reissued_chain.write_text(
+        (work / "reissued.crt").read_text(encoding="utf-8") + (work / "inter.crt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    reissued_inter_ok = _run_probe(reissued_chain, work / "reissued.key", inter_spki_sha)
+    assert reissued_inter_ok.returncode == 0, reissued_inter_ok.stderr
+    assert "ENROLL_OK" in reissued_inter_ok.stdout
+    # Old leaf SPKI pin MUST reject the reissued new-key leaf
+    old_leaf_pub = subprocess.run(
+        ["openssl", "x509", "-in", str(work / "inter-leaf.crt"), "-pubkey", "-noout"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    old_leaf_spki_sha = hashlib.sha256(
+        subprocess.run(
+            ["openssl", "pkey", "-pubin", "-outform", "DER"], input=old_leaf_pub, check=True, capture_output=True
+        ).stdout
+    ).hexdigest()
+    reissued_old_leaf = _run_probe(reissued_chain, work / "reissued.key", old_leaf_spki_sha)
+    assert reissued_old_leaf.returncode != 0
+    assert "ENROLL_OK" not in reissued_old_leaf.stdout
+
 
 def test_round8_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: pytest.TempPathFactory) -> None:
     """Verify PHC/TrueNAS/CLI/raw-key scanners, hardware allowlist, trailing-dot HTTP routes, and /proc/mounts."""
@@ -2284,3 +2347,110 @@ def test_round8_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp
         text=True,
     ).stdout
     assert awk_out == "/mnt/ci data\ttab\\dir\n"
+
+
+def test_round9_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
+    """Verify R9 fixes: profile/mixin text scan, yescrypt/md5/WG keys, SSH comments, draft override sync, URL/DNS."""
+    from homelab_fleet.domain.provisioning import validate_hub_url
+    from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, redact_sensitive
+    from homelab_fleet.domain.topology import SecretRef
+
+    raw_wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
+    yescrypt = "$y$j9T$AbCdEfGhIjKlMnOpQrStUv$1234567890abcdefghijklmnopqrstuvwxYZ0123456"
+    md5crypt = "$1$salt1234$abcdefghijklmnopqrstuv"
+
+    # 1. Profile & mixin title/description reject raw secrets
+    with pytest.raises(ValueError, match="raw secret material"):
+        NodeProfile(
+            id="bad-prof",
+            title="Profile",
+            node_kind="linux_host",
+            description="PAT ghp_1234567890abcdefghijklmnop",
+        )
+    with pytest.raises(ValueError, match="raw secret material"):
+        HardwareMixin(
+            id="bad-mixin",
+            title="ghp_1234567890abcdefghijklmnop",
+            applies_to=["linux_host"],
+        )
+    with pytest.raises(ValueError, match="raw secret material"):
+        HardwareMixin(
+            id="bad-mixin-desc",
+            title="Clean",
+            applies_to=["linux_host"],
+            description=f"[Interface]\nPrivateKey = {raw_wg_priv}",
+        )
+
+    # 2. Yescrypt, md5-crypt, standalone WG key (even under non-`key` field or SecretRef.ref), and SSH comments
+    for sample in (yescrypt, md5crypt, raw_wg_priv):
+        assert find_secret_violation(sample) is not None, f"missed {sample}"
+        assert redact_sensitive(sample) == "[REDACTED]"
+
+    with pytest.raises(ValueError, match="raw-base64-key"):
+        assert_no_inline_secrets({"wireguard": {"private": raw_wg_priv}}, "profile.values")
+    with pytest.raises(ValueError, match="never raw secret material"):
+        SecretRef(provider="env", ref=raw_wg_priv)
+    with pytest.raises(ValueError, match="password-hash"):
+        BundleRequest(
+            ssh_authorized_keys=[f"{DUMMY_PUBKEY} {yescrypt}"],
+            arcus_sha256=DUMMY_SHA,
+        )
+    with pytest.raises(ValueError, match="raw-base64-key"):
+        BundleRequest(
+            ssh_authorized_keys=[f"{DUMMY_PUBKEY} {raw_wg_priv}"],
+            arcus_sha256=DUMMY_SHA,
+        )
+    # Public key fields remain permitted
+    assert_no_inline_secrets({"wireguard_public_key": raw_wg_priv}, "enroll")
+    assert redact_sensitive({"wireguard_public_key": raw_wg_priv}) == {"wireguard_public_key": raw_wg_priv}
+
+    # 3. Draft explicit override/mixin mismatching typed node.config fields triggers PROFILE_CONFIG_MISMATCH
+    base = default_topology()
+    brain = base.node_map()["brain-1"]
+    overridden_brain = brain.model_copy(update={"overrides": {"os_family": "debian", "ssh_port": 2222}})
+    override_draft = Draft(
+        draft_id="override-mismatch",
+        title="Mismatched draft overrides",
+        base_revision=base.revision,
+        source="ui",
+        created_at=1.0,
+        graph=TopologyGraph(
+            racks=base.racks,
+            nodes=[overridden_brain if n.id == "brain-1" else n for n in base.nodes],
+            edges=base.edges,
+        ),
+    )
+    override_plan = build_plan(base, override_draft, profiles=default_profiles(), mixins=default_mixins())
+    assert override_plan.blocked is True
+    mismatch_msgs = [d.message for d in override_plan.diagnostics if d.code == "PROFILE_CONFIG_MISMATCH"]
+    assert any("os_family" in msg for msg in mismatch_msgs)
+    assert any("ssh_port" in msg for msg in mismatch_msgs)
+
+    # Editing typed brain-1.config.ssh_port = 2222 without a conflicting override/mixin stays allowed
+    assert isinstance(brain.config, LinuxHostConfig)
+    edited_brain = brain.model_copy(update={"config": brain.config.model_copy(update={"ssh_port": 2222})})
+    typed_edit_plan = build_plan(
+        base,
+        Draft(
+            draft_id="typed-ssh-edit",
+            title="Typed SSH port change",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[edited_brain if n.id == "brain-1" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert not any(d.code == "PROFILE_CONFIG_MISMATCH" for d in typed_edit_plan.diagnostics)
+
+    # 4. Canonical lowercase hub_url and RFC 1123 DnsRecordEdgeData.fqdn
+    assert validate_hub_url("HTTPS://Fleet.Home.Arpa/") == "https://fleet.home.arpa"
+    assert validate_hub_url("HTTP://127.0.0.1:8780/") == "http://127.0.0.1:8780"
+    assert DnsRecordEdgeData(fqdn="App.Home.Arpa.").fqdn == "app.home.arpa"
+    with pytest.raises(ValueError, match="RFC 1123"):
+        DnsRecordEdgeData(fqdn="bad fqdn/slash")

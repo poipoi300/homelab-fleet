@@ -291,6 +291,7 @@ def _mount_action(
 
 async def _stream(websocket: WebSocket, runtime: Runtime) -> None:
     await websocket.accept()
+    await runtime.sync_external_changes()
     runtime.states.flush()
     async with runtime.states.subscribe() as patches, runtime.bus.subscribe() as events:
         await websocket.send_text(HelloMessage(states=runtime.states.snapshots()).model_dump_json())
@@ -329,6 +330,7 @@ async def _stream(websocket: WebSocket, runtime: Runtime) -> None:
                             group.cancel_scope.cancel()
                             return
                         if isinstance(message, dict) and message.get("kind") == "resync":
+                            await runtime.sync_external_changes()
                             runtime.states.flush()
                             hello = HelloMessage(states=runtime.states.snapshots())
                             await websocket.send_text(hello.model_dump_json())

@@ -14,6 +14,7 @@ from typing import Any, Literal
 import psutil
 from pydantic import BaseModel, JsonValue
 
+from homelab_fleet.domain.secrets import find_secret_violation, redact_sensitive
 from homelab_fleet.domain.topology import (
     NODE_SOCKETS,
     AppServiceConfig,
@@ -270,23 +271,34 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
                 open_path = str(svc.get("open") or "/")
                 if not open_path.startswith("/"):
                     open_path = f"/{open_path}"
+                if find_secret_violation(open_path) is not None:
+                    open_path = "/"
                 ready = svc.get("ready")
                 health_path = (
                     str(ready["path"])
                     if isinstance(ready, dict) and ready.get("kind") == "http" and isinstance(ready.get("path"), str)
                     else None
                 )
+                if health_path is not None and find_secret_violation(health_path) is not None:
+                    health_path = None
+                raw_label = f"{project_name}: {svc.get('label') or svc['id']}"
+                safe_label_val = redact_sensitive(raw_label)
+                safe_label = safe_label_val if isinstance(safe_label_val, str) else suggested
+                raw_url = f"http://{host}:{port}{open_path}"
+                safe_url = f"http://127.0.0.1:{port}/" if find_secret_violation(raw_url) is not None else raw_url
+                safe_proj_val = redact_sensitive(project_id)
+                safe_proj_id = safe_proj_val if isinstance(safe_proj_val, str) else suggested
                 discovered.append(
                     DiscoveredService(
                         suggested_id=suggested,
-                        label=f"{project_name}: {svc.get('label') or svc['id']}",
+                        label=safe_label,
                         host_node_id=host_node_id,
                         category="Dev & Forge",
                         runtime="forge_project",
                         port=port,
-                        launch_url=f"http://{host}:{port}{open_path}",
+                        launch_url=safe_url,
                         health_path=health_path,
-                        forge_project_id=project_id,
+                        forge_project_id=safe_proj_id,
                         source_path=str(manifest_path),
                     )
                 )

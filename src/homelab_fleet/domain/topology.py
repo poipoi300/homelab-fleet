@@ -731,9 +731,9 @@ class DnsRecordEdgeData(BaseModel):
     @field_validator("fqdn")
     @classmethod
     def _check_fqdn(cls, value: str) -> str:
-        cleaned = validate_no_control_chars(value, "dns_record.fqdn")
+        cleaned = validate_no_control_chars(value, "dns_record.fqdn").strip().rstrip(".")
         assert_no_inline_secrets(cleaned, "dns_record.fqdn")
-        return cleaned
+        return validate_hostname(cleaned)
 
     @field_validator("target_ip")
     @classmethod

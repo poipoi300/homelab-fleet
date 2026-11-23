@@ -264,6 +264,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         self,
         *,
         expected_revision: int,
+        expected_profile_version: int | None = None,
         next_graph: TopologyGraph,
         label: str,
     ) -> TopologyGraph:
@@ -272,6 +273,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         try:
             await self.runtime.db.commit_topology_atomic(
                 expected_revision=expected_revision,
+                expected_profile_version=expected_profile_version,
                 next_graph_json=committed_graph.model_dump_json(),
                 draft_id=None,
                 now=time.time(),
@@ -301,7 +303,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                 effective_source = "mcp"
             elif ctx.channel == "cli":
                 effective_source = "cli"
-            elif ctx.channel == "api" and request.source != "inventory_import":
+            elif ctx.channel == "api":
                 effective_source = "ui"
         try:
             draft = Draft(

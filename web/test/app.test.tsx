@@ -1999,5 +1999,32 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     );
     expect((screen.getByLabelText("Ssh port") as HTMLInputElement).required).toBe(true);
     expect((screen.getByLabelText("Optional port") as HTMLInputElement).required).toBe(false);
+    cleanup();
+
+    // 6. ArrayFieldControl cleans dropped invalid integer and number tokens out of the input on blur
+    const onArrayChange = mock(() => {});
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            vlans: { type: "array", items: { type: "integer" } },
+            weights: { type: "array", items: { type: "number" } },
+          },
+        }}
+        value={{ vlans: [1, 10, 20], weights: [1.5] }}
+        onChange={onArrayChange}
+      />,
+    );
+    const vlanInput = screen.getByLabelText("Vlans") as HTMLInputElement;
+    fireEvent.change(vlanInput, { target: { value: "1, INVALID, 10, 20" } });
+    fireEvent.blur(vlanInput);
+    expect(vlanInput.value).toBe("1, 10, 20");
+    expect(onArrayChange).toHaveBeenCalledWith({ vlans: [1, 10, 20], weights: [1.5] });
+    const weightInput = screen.getByLabelText("Weights") as HTMLInputElement;
+    fireEvent.change(weightInput, { target: { value: "1.5, nope, 2.5" } });
+    fireEvent.blur(weightInput);
+    expect(weightInput.value).toBe("1.5, 2.5");
+    expect(onArrayChange).toHaveBeenCalledWith({ vlans: [1, 10, 20], weights: [1.5, 2.5] });
   });
 });

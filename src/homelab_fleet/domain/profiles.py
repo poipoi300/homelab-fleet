@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from homelab_fleet.domain.secrets import assert_no_inline_secrets
-from homelab_fleet.domain.topology import NodeKind, validate_slug
+from homelab_fleet.domain.topology import NodeKind, validate_no_control_chars, validate_slug
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
@@ -36,6 +36,12 @@ class NodeProfile(BaseModel):
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "profile.id")
 
+    @field_validator("title", "description")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        assert_no_inline_secrets(value, "profile")
+        return validate_no_control_chars(value, "profile")
+
     @field_validator("values")
     @classmethod
     def _check_values(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -58,6 +64,12 @@ class HardwareMixin(BaseModel):
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "mixin.id")
+
+    @field_validator("title", "description")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        assert_no_inline_secrets(value, "mixin")
+        return validate_no_control_chars(value, "mixin")
 
     @field_validator("values")
     @classmethod

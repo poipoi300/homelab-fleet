@@ -72,6 +72,7 @@ const server = Bun.serve<Upstream>({
       const target = new URL("/api/events", api);
       target.protocol = api.protocol === "https:" ? "wss:" : "ws:";
       const upstream = new WebSocket(target);
+      upstream.binaryType = "arraybuffer";
       socket.data.upstream = upstream;
       upstream.onopen = () => {
         for (const message of socket.data.pending) upstream.send(message);
@@ -80,6 +81,10 @@ const server = Bun.serve<Upstream>({
       upstream.onmessage = (event) => {
         if (event.data instanceof ArrayBuffer) {
           socket.send(new Uint8Array(event.data));
+        } else if (ArrayBuffer.isView(event.data)) {
+          socket.send(
+            new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength),
+          );
         } else {
           socket.send(String(event.data));
         }
