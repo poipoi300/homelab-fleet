@@ -178,7 +178,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
     def _validate_stored_graph(raw: JsonValue) -> TopologyGraph:
         if isinstance(raw, dict):
             sv = raw.get("schema_version", 1)
-            if sv != 1:
+            if isinstance(sv, bool) or sv != 1:
                 raise RuntimeError(f"unsupported topology schema_version {sv!r}; supported version is 1")
         try:
             return TopologyGraph.model_validate(raw)
@@ -191,7 +191,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             graph_dict = raw.get("graph")
             if isinstance(graph_dict, dict):
                 sv = graph_dict.get("schema_version", 1)
-                if sv != 1:
+                if isinstance(sv, bool) or sv != 1:
                     raise RuntimeError(f"unsupported draft topology schema_version {sv!r}; supported version is 1")
         try:
             return Draft.model_validate(raw)

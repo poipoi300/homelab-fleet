@@ -37,6 +37,7 @@ import {
 import { NodeCanvasView } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
+import { RackMapView } from "@/views/RackMapView";
 import { SettingsView } from "@/views/SettingsView";
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -3208,5 +3209,216 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       });
     });
     await waitFor(() => expect(ipField.value).toBe("192.168.2.42"));
+  });
+
+  test("App deduplicates mount metadata fetches, ProfilesView picks nodes per profile with distinct tones, and decommissioned badges use neutral tone", async () => {
+    // 1. Metadata fetch deduplication when WS onopen races initial mount fetch
+    let servicesFetchCount = 0;
+    let resolveServices: ((resp: Response) => void) | null = null;
+    let wsDedup: {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((ev: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      send: (data: string) => void;
+      close: () => void;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsDedup {
+      static readonly OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = () => {};
+      close = () => {};
+      constructor(_url: string) {
+        wsDedup = this;
+      }
+    } as unknown as typeof WebSocket;
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        servicesFetchCount += 1;
+        return await new Promise<Response>((resolve) => {
+          resolveServices = resolve;
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsDedup).not.toBeNull());
+    act(() => {
+      wsDedup?.onopen?.();
+    });
+    expect(servicesFetchCount).toBe(1);
+    await act(async () => {
+      resolveServices?.(new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 }));
+      await Bun.sleep(10);
+    });
+    cleanup();
+
+    // 2. ProfilesView selects among multiple nodes sharing one profile and renders distinct provenance tones
+    const resolvedCalls: Array<{ profileId: string; nodeId: string | null }> = [];
+    const twoBlades: FleetNode[] = [
+      {
+        id: "truenas-r1-c1",
+        label: "Blade R1-C1",
+        lifecycle: "live",
+        control_plane_role: "workload",
+        profile_id: "blade-truenas-scale",
+        mixins: ["mixin-quiet-fans"],
+        overrides: {},
+        params: { row: 1, col: 1 },
+        rack_placement: null,
+        canvas_pos: { x: 0, y: 0 },
+        tags: [],
+        config: {
+          kind: "truenas_blade",
+          hostname: "truenas-r1-c1",
+          custom_hostname: false,
+          management_ip: "192.168.2.4",
+          api_url: "https://192.168.2.4",
+          bmc_node_id: null,
+          zfs_pools: ["tank"],
+          api_secret: null,
+        },
+      },
+      {
+        id: "truenas-r1-c2",
+        label: "Blade R1-C2",
+        lifecycle: "planned",
+        control_plane_role: "workload",
+        profile_id: "blade-truenas-scale",
+        mixins: ["mixin-quiet-fans"],
+        overrides: {},
+        params: { row: 1, col: 2 },
+        rack_placement: null,
+        canvas_pos: { x: 0, y: 0 },
+        tags: [],
+        config: {
+          kind: "truenas_blade",
+          hostname: "truenas-r1-c2",
+          custom_hostname: false,
+          management_ip: "192.168.2.6",
+          api_url: "https://192.168.2.6",
+          bmc_node_id: null,
+          zfs_pools: ["tank"],
+          api_secret: null,
+        },
+      },
+    ];
+    render(
+      <ProfilesView
+        profiles={[
+          {
+            id: "blade-truenas-scale",
+            title: "TrueNAS SCALE Blade",
+            node_kind: "truenas_blade",
+            extends: null,
+            description: "Blade profile",
+            values: { zfs_pools: ["tank"] },
+          },
+        ]}
+        mixins={[]}
+        nodes={twoBlades}
+        onResolveProfile={async (profileId, node) => {
+          resolvedCalls.push({ profileId, nodeId: node?.id ?? null });
+          return {
+            profile_id: profileId,
+            node_kind: "truenas_blade",
+            chain: [profileId],
+            applied_mixins: ["mixin-quiet-fans"],
+            values: {
+              custom_hostname: false,
+              hostname: node?.id ?? "truenas-r1-c1",
+              zfs_pools: ["tank"],
+              hardware: { fan_policy: "quiet" },
+            },
+            provenance: [
+              { path: "custom_hostname", layer_kind: "default", source_id: "schema" },
+              { path: "hostname", layer_kind: "profile", source_id: "blade-truenas-scale" },
+              { path: "hardware.fan_policy", layer_kind: "mixin", source_id: "mixin-quiet-fans" },
+              { path: "zfs_pools", layer_kind: "override", source_id: node?.id ?? "truenas-r1-c1" },
+            ],
+          };
+        }}
+      />,
+    );
+    const nodeSelect = screen.getByLabelText("Node for blade-truenas-scale provenance");
+    fireEvent.change(nodeSelect, { target: { value: "truenas-r1-c2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect provenance" }));
+    await waitFor(() => expect(resolvedCalls[0]?.nodeId).toBe("truenas-r1-c2"));
+    expect(screen.getByText(/\(truenas-r1-c2\)/)).toBeTruthy();
+    expect(screen.getByText("default:schema").parentElement?.className).toContain(
+      "--fleet-neutral",
+    );
+    expect(screen.getByText("profile:blade-truenas-scale").parentElement?.className).toContain(
+      "--fleet-info",
+    );
+    expect(screen.getByText("mixin:mixin-quiet-fans").parentElement?.className).toContain(
+      "--fleet-good",
+    );
+    expect(screen.getByText("override:truenas-r1-c2").parentElement?.className).toContain(
+      "--fleet-warn",
+    );
+    cleanup();
+
+    // 3. Decommissioned U-unit and canvas inspector badges use neutral tone
+    render(
+      <RackMapView
+        snapshot={{
+          racks: [
+            {
+              rack: {
+                id: "rack-main",
+                name: "Home Rack 1",
+                total_u: 12,
+                chassis_id: null,
+                blade_rows: 0,
+                blade_cols: 0,
+              },
+              u_units: [
+                {
+                  node_id: "old-host",
+                  label: "Old Host",
+                  kind: "linux_host",
+                  u_start: 2,
+                  u_height: 1,
+                  lifecycle: "decommissioned",
+                  management_ip: "192.168.2.99",
+                },
+              ],
+              blade_cells: [],
+              switch_ports: [],
+            },
+          ],
+          off_rack_nodes: [],
+        }}
+      />,
+    );
+    expect(
+      screen
+        .getAllByText("decommissioned")
+        .some((el) => el.parentElement?.className.includes("--fleet-neutral")),
+    ).toBe(true);
+    cleanup();
+
+    const firstBlade = twoBlades[0];
+    expect(firstBlade).toBeDefined();
+    if (!firstBlade) return;
+    render(
+      <NodeCanvasView
+        nodes={[{ ...firstBlade, id: "retired-blade", lifecycle: "decommissioned" }]}
+        edges={[]}
+        drafts={[]}
+        drivers={[]}
+      />,
+    );
+    expect(
+      screen
+        .getAllByText("decommissioned")
+        .some((el) => el.parentElement?.className.includes("--fleet-neutral")),
+    ).toBe(true);
   });
 });

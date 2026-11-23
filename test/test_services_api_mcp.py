@@ -3684,3 +3684,185 @@ async def test_mcp_cannot_override_t3_manual_only_without_approval(tmp_path: Pat
         assert err.value.status == 403
     finally:
         await rt.stop()
+
+
+def test_all_registered_service_configs_and_observations_reject_inline_secrets(tmp_path: Path) -> None:
+    """No registered Service.Config model or NodeObservation can accept, persist, or broadcast plaintext secrets."""
+    from pydantic import ValidationError
+
+    from homelab_fleet.drivers.base import NodeObservation
+
+    app = build_app(
+        paths=DataPaths(tmp_path / "cfg-secrets"),
+        static_dir=Path("/nonexistent"),
+        allowed_hosts=("127.0.0.1", "fleet.home.arpa"),
+        trusted_proxies=("127.0.0.1",),
+        allow_local_operator=False,
+    )
+    admin_headers = {
+        "Host": "fleet.home.arpa",
+        "X-Forwarded-Proto": "https",
+        "Remote-User": "alice",
+        "Remote-Groups": "admins",
+    }
+    reader_headers = {
+        "Host": "fleet.home.arpa",
+        "X-Forwarded-Proto": "https",
+        "Remote-User": "bob",
+    }
+    secret_str = "password=hunter2Sup3rS3cret"
+    aws_key = "AKIAABCDEFGHIJKLMNOP"
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        # Reject secret in InventoryConfig local_host_node_id and forge_scan_roots with zero echo
+        for bad_cfg in (
+            {"local_host_node_id": secret_str, "forge_scan_roots": []},
+            {"local_host_node_id": "workstation-1", "forge_scan_roots": [f"/srv?token={aws_key}", aws_key]},
+        ):
+            resp = client.put("/api/services/inventory/config", headers=admin_headers, json=bad_cfg)
+            assert resp.status_code == 422
+            assert "hunter2Sup3rS3cret" not in resp.text
+            assert aws_key not in resp.text
+
+        # Read-only viewer GET /config and WebSocket hello remain completely clean
+        cfg_resp = client.get("/api/services/inventory/config", headers=reader_headers)
+        assert cfg_resp.status_code == 200
+        assert cfg_resp.json()["local_host_node_id"] == "workstation-1"
+        assert cfg_resp.json()["forge_scan_roots"] == []
+
+        with client.websocket_connect("/api/events", headers=reader_headers) as ws:
+            hello = json.dumps(ws.receive_json())
+            assert "hunter2Sup3rS3cret" not in hello
+            assert aws_key not in hello
+
+        # Loop over every registered service and verify string/list[str] config fields reject inline secrets
+        for desc in client.get("/api/services", headers=admin_headers).json():
+            props = desc.get("config_schema", {}).get("properties", {})
+            current_cfg = client.get(f"/api/services/{desc['id']}/config", headers=admin_headers).json()
+            for field_name, field_schema in props.items():
+                payload = dict(current_cfg)
+                if field_schema.get("type") == "string":
+                    payload[field_name] = f"https://fleet.home.arpa?password={aws_key}"
+                elif field_schema.get("type") == "array" and field_schema.get("items", {}).get("type") == "string":
+                    payload[field_name] = [f"/tmp/{secret_str}"]
+                else:
+                    continue
+                res = client.put(f"/api/services/{desc['id']}/config", headers=admin_headers, json=payload)
+                assert res.status_code == 422, f"{desc['id']}.{field_name} accepted inline secret"
+                assert aws_key not in res.text and "hunter2Sup3rS3cret" not in res.text
+
+    # NodeObservation validates node_id slug and rejects inline secrets in detail/metrics
+    with pytest.raises(ValidationError):
+        NodeObservation(node_id=secret_str, status="online", observed_at=1.0)
+    with pytest.raises(ValidationError):
+        NodeObservation(node_id="workstation-1", status="online", observed_at=1.0, detail=secret_str)
+
+
+async def test_service_load_config_rejects_tainted_db_row_and_falls_back(tmp_path: Path) -> None:
+    """Defense-in-depth: base Service.load_config and update_config reject secrets even without model validators."""
+    from pydantic import BaseModel
+
+    from homelab_fleet.core.service import Service
+
+    class _PlainConfig(BaseModel):
+        note: str = "clean"
+
+    class _PlainState(BaseModel):
+        ok: bool = True
+
+    class _PlainService(Service[_PlainConfig, _PlainState]):
+        id = "plain"
+        title = "Plain"
+        description = "Test service without custom config validator."
+        Config = _PlainConfig
+        State = _PlainState
+
+    rt = build_runtime(DataPaths(tmp_path / "tainted-cfg"))
+    await rt.start()
+    try:
+        inv = rt.services["inventory"]
+        assert isinstance(inv, InventoryService)
+        await rt.db.kv_put(
+            "config",
+            "inventory",
+            {"local_host_node_id": "workstation-1", "forge_scan_roots": ["/srv/password=TopSecret123"]},
+        )
+        assert await inv.load_config(notify=False) is False
+        assert inv.config.forge_scan_roots == []
+
+        plain = _PlainService(rt)
+        with pytest.raises(ActionError) as err:
+            await plain.update_config(_PlainConfig(note="password=BaseGuardSecret123"))
+        assert err.value.status == 422
+        assert "BaseGuardSecret123" not in err.value.message
+
+        await rt.db.kv_put("config", "plain", {"note": "password=BaseGuardSecret123"})
+        assert await plain.load_config(notify=False) is False
+        assert plain.config.note == "clean"
+    finally:
+        await rt.stop()
+
+
+def test_inventory_scan_recovers_from_unreadable_directories_and_invalid_manifest_schemas(tmp_path: Path) -> None:
+    """Mode 000/0111 directories and malformed manifests emit scan_warnings without aborting sibling discovery."""
+    scan_root = tmp_path / "scan-root"
+    good_dir = scan_root / "good"
+    locked_000 = scan_root / "locked-000"
+    locked_0111 = scan_root / "locked-0111"
+    missing_id_dir = scan_root / "missing-id"
+    bad_services_dir = scan_root / "bad-services"
+    for folder in (good_dir, locked_000, locked_0111, missing_id_dir, bad_services_dir):
+        folder.mkdir(parents=True)
+
+    (good_dir / "forge.project.toml").write_text(
+        'schema = 1\n[project]\nid = "goodapp"\nname = "Good App"\n'
+        '[[services]]\nid = "web"\nlabel = "Web"\nport = { policy = "pinned", port = 9933 }\n',
+        encoding="utf-8",
+    )
+    (missing_id_dir / "forge.project.toml").write_text("[project]\nname = 'No ID'\n", encoding="utf-8")
+    (bad_services_dir / "forge.project.toml").write_text(
+        'services = "not-a-list"\n[project]\nid = "badsvc"\n', encoding="utf-8"
+    )
+
+    locked_000.chmod(0o000)
+    locked_0111.chmod(0o111)
+    try:
+        app = build_app(paths=DataPaths(tmp_path / "inv-perm"), static_dir=Path("/nonexistent"))
+        with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+            cfg = client.put(
+                "/api/services/inventory/config",
+                json={"local_host_node_id": "workstation-1", "forge_scan_roots": [str(scan_root)]},
+            )
+            assert cfg.status_code == 200
+            scan_resp = client.post("/api/services/inventory/actions/scan", json={})
+            assert scan_resp.status_code == 200
+            body = scan_resp.json()
+            assert [svc["suggested_id"] for svc in body["discovered_services"]] == ["goodapp-web"]
+            warnings = body["scan_warnings"]
+            assert any("locked-000" in w and "PermissionError" in w for w in warnings)
+            assert any("locked-0111" in w and "PermissionError" in w for w in warnings)
+            assert any("missing string project.id" in w for w in warnings)
+            assert any("non-list services" in w for w in warnings)
+    finally:
+        locked_000.chmod(0o755)
+        locked_0111.chmod(0o755)
+
+
+def test_origin_guard_requires_direct_origin_host_match_and_bool_schema_version_fails(tmp_path: Path) -> None:
+    """Direct requests reject cross-allowed-host Origin/Host mismatch, and boolean schema_version is rejected."""
+    app = build_app(
+        paths=DataPaths(tmp_path / "direct-origin"),
+        static_dir=Path("/nonexistent"),
+        allowed_hosts=("127.0.0.1", "fleet.home.arpa"),
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        # Cross-allowed-host Origin against direct Host: 127.0.0.1:8780 -> 403
+        mismatch = client.get("/api/services", headers={"Origin": "http://fleet.home.arpa:8780"})
+        assert mismatch.status_code == 403
+        # Matching direct Origin -> 200
+        matched = client.get("/api/services", headers={"Origin": "http://127.0.0.1:8780"})
+        assert matched.status_code == 200
+
+    with pytest.raises(RuntimeError, match="unsupported topology schema_version"):
+        TopologyService._validate_stored_graph({"schema_version": True, "revision": 1, "racks": [], "nodes": []})
+    with pytest.raises(RuntimeError, match="unsupported draft topology schema_version"):
+        TopologyService._validate_stored_draft({"graph": {"schema_version": True}})

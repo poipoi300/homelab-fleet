@@ -3,8 +3,8 @@
 API-first homelab and fleet control plane for managing machines, racks, network topology, hosted apps, layered profiles, unattended USB provisioning, and MCP-driven agent automation from one interface.
 
 - **Default dashboard:** calm service card grid with live status badges and direct links to every service across your machines (SillyTavern, Bitwarden, Pi-hole, TrueNAS SCALE, `forge` projects, and more).
-- **Expandable operator sidebar (collapsed by default):** physical rack map (`truenas-r{row}-c{col}` bays + UniFi switch faceplate), ComfyUI + Packet Tracer-inspired layered node canvas, `fleet plan` preflight simulator with control-plane reachability safety, inventory discovery, layered profiles with provenance & USB provisioning bundle builder, and schema-driven settings.
-- **API & MCP native:** every UI panel and action runs through the same self-describing FastAPI service registry and policy-gated MCP server.
+- **Expandable operator sidebar (collapsed by default):** Dashboard, physical Rack Map (`truenas-r{row}-c{col}` bays + UniFi switch faceplate), ComfyUI + Packet Tracer-inspired layered Node Canvas, `fleet plan` preflight simulator with control-plane reachability safety, layered Profiles & USB provisioning bundle builder with field provenance, and schema-driven Settings.
+- **API & MCP native:** every UI panel and action—plus read-only host/forge inventory discovery and the live audit log—runs through the same self-describing FastAPI service registry and policy-gated MCP server.
 
 See [docs/SPEC.md](docs/SPEC.md) for the full specification and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and design decisions.
 

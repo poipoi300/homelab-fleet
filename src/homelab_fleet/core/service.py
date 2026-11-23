@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, get_type_hints
 from pydantic import BaseModel, ValidationError
 
 from homelab_fleet.core.events import Event
-from homelab_fleet.domain.secrets import format_validation_error
+from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error, scrub_secrets_in_text
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
@@ -112,9 +112,17 @@ class Service[ConfigT: BaseModel, StateT: BaseModel]:
             return False
         try:
             loaded = self.Config.model_validate(stored)
+            assert_no_inline_secrets(loaded.model_dump(mode="json"), f"{self.id}.config")
         except ValidationError as error:
             self.runtime.log.warning(
                 "config for %s invalid, falling back to defaults: %s", self.id, format_validation_error(error)
+            )
+            return False
+        except ValueError as error:
+            self.runtime.log.warning(
+                "config for %s rejected, falling back to defaults: %s",
+                self.id,
+                scrub_secrets_in_text(str(error)),
             )
             return False
         if loaded == self.config:
@@ -135,9 +143,14 @@ class Service[ConfigT: BaseModel, StateT: BaseModel]:
         """React to a validated config update."""
 
     async def update_config(self, config: ConfigT) -> ConfigT:
+        dumped = config.model_dump(mode="json")
+        try:
+            assert_no_inline_secrets(dumped, f"{self.id}.config")
+        except ValueError as error:
+            raise ActionError(scrub_secrets_in_text(str(error)), status=422) from error
         previous = self.config
         self.config = config
-        await self.runtime.db.kv_put("config", self.id, config.model_dump(mode="json"))
+        await self.runtime.db.kv_put("config", self.id, dumped)
         await self.on_config_changed(previous)
         if config != previous:
             self.runtime.notify_config_updated(self.id)

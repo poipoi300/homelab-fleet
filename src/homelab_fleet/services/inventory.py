@@ -8,10 +8,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
-from homelab_fleet.domain.secrets import format_validation_error
+from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     CanvasPosition,
@@ -21,6 +21,7 @@ from homelab_fleet.domain.topology import (
     TopologyEdge,
     TopologyGraph,
     bounded_slug,
+    validate_no_control_chars,
     validate_slug,
 )
 from homelab_fleet.domain.ui import ui
@@ -48,6 +49,26 @@ class InventoryConfig(BaseModel):
             help="Directories scanned read-only for forge.project.toml services.",
         ),
     )
+
+    @field_validator("local_host_node_id")
+    @classmethod
+    def _check_local_host_node_id(cls, value: str) -> str:
+        return validate_slug(value, "local_host_node_id")
+
+    @field_validator("forge_scan_roots")
+    @classmethod
+    def _check_forge_scan_roots(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for idx, raw in enumerate(values):
+            item = validate_no_control_chars(raw, f"forge_scan_roots[{idx}]")
+            assert_no_inline_secrets(item, f"inventory.forge_scan_roots[{idx}]")
+            cleaned.append(item)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _check_no_secrets(self) -> InventoryConfig:
+        assert_no_inline_secrets(self.model_dump(mode="python"), "inventory.config")
+        return self
 
 
 class InventoryState(BaseModel):

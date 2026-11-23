@@ -264,6 +264,19 @@ _SAFE_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
         "slog_device",
     }
 )
+_SAFE_TRUENAS_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "hostname",
+        "management_ip",
+        "timezone",
+        "zfs_pools",
+        "custom_hostname",
+        "hardware",
+        "api_url",
+        "bmc_node_id",
+        "slog_device",
+    }
+)
 _ZFS_POOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 _TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}$")
 _DEV_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9/_.-]{1,64}$")
@@ -385,9 +398,12 @@ def _allowlisted_resolved_dump(
     effective_values: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Emit only strictly validated provisioning/hardware profile fields into USB `profile.resolved.json`."""
+    allowed_keys = (
+        _SAFE_TRUENAS_BUNDLE_PROFILE_KEYS if resolved.node_kind == "truenas_blade" else _SAFE_BUNDLE_PROFILE_KEYS
+    )
     safe_values: dict[str, object] = {}
     for key, val in resolved.values.items():
-        if key not in _SAFE_BUNDLE_PROFILE_KEYS:
+        if key not in allowed_keys:
             continue
         ok, sanitized = _sanitize_bundle_profile_value(key, val)
         if ok:
@@ -395,7 +411,7 @@ def _allowlisted_resolved_dump(
     synced_keys: set[str] = set()
     if effective_values:
         for key, eff_val in effective_values.items():
-            if key not in _SAFE_BUNDLE_PROFILE_KEYS:
+            if key not in allowed_keys:
                 continue
             ok, sanitized = _sanitize_bundle_profile_value(key, eff_val)
             if ok and safe_values.get(key) != sanitized:
@@ -821,12 +837,9 @@ def build_usb_bundle(
             'test -f "$ENROLLMENT_FILE"\n'
             "TLS_DIR=$(mktemp -d)\n"
             "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
-            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
-            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
-            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
-            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
             "SSH_KEYS=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
             'print("\\n".join(s.get("ssh_authorized_keys", [])))\' "$SEED_FILE")\n'
+            'ADMIN_UID=""\n'
             'if [[ -n "$SSH_KEYS" ]]; then\n'
             '  ADMIN_UID=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\' '
             "| python3 -c 'import json,sys; rows=json.load(sys.stdin); "
@@ -835,6 +848,12 @@ def build_usb_bundle(
             '    echo "Failed to resolve TrueNAS admin user for SSH key installation" >&2\n'
             "    exit 1\n"
             "  fi\n"
+            "fi\n"
+            "NET_PAYLOAD=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); "
+            'print(json.dumps({"hostname": s["hostname"], "ipv4gateway": s["gateway_ip"], '
+            '"nameserver1": s["dns_ip"]}))\' "$SEED_FILE")\n'
+            'midclt call network.configuration.update "$NET_PAYLOAD" >/dev/null\n'
+            'if [[ -n "$SSH_KEYS" ]]; then\n'
             "  SSH_PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({\"sshpubkey\": sys.argv[1]}))' "
             '"$SSH_KEYS")\n'
             '  midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'

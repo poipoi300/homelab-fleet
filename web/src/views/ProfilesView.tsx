@@ -82,6 +82,8 @@ export function ProfilesView({
   );
   const profileNodes = nodes.filter((node) => node.profile_id !== null);
   const [selectedNodeId, setSelectedNodeId] = useState<string>(profileNodes[0]?.id ?? "");
+  const [inspectNodeByProfile, setInspectNodeByProfile] = useState<Record<string, string>>({});
+  const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
 
   const selectedNode = profileNodes.find((node) => node.id === selectedNodeId) ?? profileNodes[0];
   const bundleFiles = bundle ? Object.keys(bundle.files) : [];
@@ -119,36 +121,64 @@ export function ProfilesView({
             Base Profiles ({profiles.length})
           </h2>
           <ul className="mt-3 divide-y divide-[var(--fleet-border)]">
-            {profiles.map((profile) => (
-              <li key={profile.id} className="py-3 text-xs first:pt-0 last:pb-0">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--fleet-text)]">{profile.title}</span>
-                  <code className="font-mono text-[var(--fleet-muted)]">{profile.node_kind}</code>
-                </div>
-                {profile.extends ? (
-                  <p className="mt-0.5 font-mono text-[var(--fleet-accent)]">
-                    extends {profile.extends}
-                  </p>
-                ) : null}
-                <p className="mt-1 text-[var(--fleet-muted)]">{profile.description}</p>
-                {onResolveProfile ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActionError(null);
-                      const matchingNode =
-                        profileNodes.find((node) => node.profile_id === profile.id) ?? null;
-                      void onResolveProfile(profile.id, matchingNode)
-                        .then(setResolved)
-                        .catch((err: unknown) => setActionError(String(err)));
-                    }}
-                    className="mt-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
-                  >
-                    Inspect provenance
-                  </button>
-                ) : null}
-              </li>
-            ))}
+            {profiles.map((profile) => {
+              const matchingNodes = profileNodes.filter((node) => node.profile_id === profile.id);
+              const chosenId = inspectNodeByProfile[profile.id] ?? matchingNodes[0]?.id ?? "";
+              const chosenNode =
+                matchingNodes.find((node) => node.id === chosenId) ?? matchingNodes[0] ?? null;
+              return (
+                <li key={profile.id} className="py-3 text-xs first:pt-0 last:pb-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--fleet-text)]">{profile.title}</span>
+                    <code className="font-mono text-[var(--fleet-muted)]">{profile.node_kind}</code>
+                  </div>
+                  {profile.extends ? (
+                    <p className="mt-0.5 font-mono text-[var(--fleet-accent)]">
+                      extends {profile.extends}
+                    </p>
+                  ) : null}
+                  <p className="mt-1 text-[var(--fleet-muted)]">{profile.description}</p>
+                  {onResolveProfile ? (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {matchingNodes.length > 1 ? (
+                        <select
+                          aria-label={`Node for ${profile.id} provenance`}
+                          value={chosenNode?.id ?? ""}
+                          onChange={(event) =>
+                            setInspectNodeByProfile((prev) => ({
+                              ...prev,
+                              [profile.id]: event.target.value,
+                            }))
+                          }
+                          className="rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
+                        >
+                          {matchingNodes.map((node) => (
+                            <option key={node.id} value={node.id}>
+                              {node.id}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionError(null);
+                          void onResolveProfile(profile.id, chosenNode)
+                            .then((result) => {
+                              setResolved(result);
+                              setInspectedNodeId(chosenNode?.id ?? null);
+                            })
+                            .catch((err: unknown) => setActionError(String(err)));
+                        }}
+                        className="rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                      >
+                        Inspect provenance
+                      </button>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
           </ul>
         </div>
 
@@ -177,6 +207,11 @@ export function ProfilesView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="min-w-0 break-all text-sm font-semibold text-[var(--fleet-text)]">
               Field Provenance: <code className="font-mono">{resolved.profile_id}</code>
+              {inspectedNodeId ? (
+                <span className="ml-1.5 font-normal text-[var(--fleet-muted)]">
+                  ({inspectedNodeId})
+                </span>
+              ) : null}
             </h2>
             <span className="min-w-0 break-words font-mono text-xs text-[var(--fleet-muted)]">
               chain: {resolved.chain.join(" -> ")}
@@ -202,7 +237,15 @@ export function ProfilesView({
                   </div>
                   <StatusBadge
                     label={`${entry.layer_kind}:${entry.source_id}`}
-                    tone={entry.layer_kind === "override" ? "warn" : "info"}
+                    tone={
+                      entry.layer_kind === "override"
+                        ? "warn"
+                        : entry.layer_kind === "mixin"
+                          ? "good"
+                          : entry.layer_kind === "default"
+                            ? "neutral"
+                            : "info"
+                    }
                   />
                 </li>
               );

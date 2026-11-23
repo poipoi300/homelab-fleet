@@ -3031,16 +3031,18 @@ def test_truenas_register_blade_fails_loudly_when_admin_ssh_lookup_fails(tmp_pat
     reg_script = bundle.files["bootstrap/register-blade.sh"]
     assert "|| true" not in reg_script
 
-    # Live execution with stub midclt where user.query returns [] -> must exit 1 and NOT call curl
+    # Live execution with stub midclt where user.query returns [] -> must exit 1 BEFORE network update or curl
     bundle_dir = tmp_path / "bundle"
     (bundle_dir / "bootstrap").mkdir(parents=True)
     for rel, content in bundle.files.items():
         (bundle_dir / rel).write_text(content, encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    net_marker = tmp_path / "net-called"
     midclt_stub = bin_dir / "midclt"
     midclt_stub.write_text(
-        '#!/usr/bin/env bash\nif [[ "$2" == "user.query" ]]; then echo "[]"; exit 0; fi\nexit 0\n',
+        f'#!/usr/bin/env bash\nif [[ "$2" == "user.query" ]]; then echo "[]"; exit 0; fi\n'
+        f'if [[ "$2" == "network.configuration.update" ]]; then touch "{net_marker}"; fi\nexit 0\n',
         encoding="utf-8",
     )
     midclt_stub.chmod(0o755)
@@ -3057,4 +3059,152 @@ def test_truenas_register_blade_fails_loudly_when_admin_ssh_lookup_fails(tmp_pat
     )
     assert res.returncode != 0
     assert "Failed to resolve TrueNAS admin user" in res.stderr
+    assert not net_marker.exists()
     assert not curl_marker.exists()
+
+
+def test_secret_scanner_covers_html_entities_localized_keywords_chpasswd_and_query_params() -> None:
+    """HTML entities, localized keywords, chpasswd here-strings, ?key=/?sig=, and prose secrets are blocked."""
+    from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, scrub_secrets_in_text
+
+    secret_samples = (
+        "password&#61;Hunter2Secret",
+        "password&#x3d;Hunter2Secret",
+        "password&equals;Hunter2Secret",
+        "password&colon;Hunter2Secret",
+        "the password is Hunter2Secret",
+        "chpasswd <<< 'root:Hunter2Secret'",
+        "https://api.example/v1?key=Hunter2Secret",
+        "https://api.example/v1?foo=1&sig=Hunter2Secret",
+        "senha=Segredo123",
+        "\u043f\u0430\u0440\u043e\u043b\u044c=Secret123",
+        "wachtwoord=Geheim123",
+        "parola=Segreto123",
+        "has\u0142o=Tajne123",
+        "l\u00f6senord=Hemligt123",
+        "\u30d1\u30b9\u30ef\u30fc\u30c9: Secret123",
+        "\u5bc6\u7801=Secret123",
+        "salasana=Salainen123",
+    )
+    for sample in secret_samples:
+        assert find_secret_violation(sample) is not None, f"ingress missed {sample!r}"
+        scrubbed = scrub_secrets_in_text(sample)
+        assert scrubbed != sample and "[REDACTED]" in scrubbed, f"egress missed {sample!r}"
+
+    for key in (
+        "\u043f\u0430\u0440\u043e\u043b\u044c",
+        "\u30d1\u30b9\u30ef\u30fc\u30c9",
+        "\u5bc6\u7801",
+        "has\u0142o",
+        "l\u00f6senord",
+        "senha",
+        "wachtwoord",
+        "salasana",
+    ):
+        with pytest.raises(ValueError, match="inline secret"):
+            assert_no_inline_secrets({key: "plain-value"}, "cfg")
+
+    # Benign English error/doc sentences must NOT trigger false positives on ingress or egress scrubbing
+    for benign in (
+        "password is required for SSH fallback",
+        "approval token is expired",
+        "secret is stored in Bitwarden",
+        "passphrase is optional",
+    ):
+        assert find_secret_violation(benign) is None, f"false positive on {benign!r}"
+        assert scrub_secrets_in_text(benign) == benign, f"egress corrupted benign text {benign!r}"
+
+
+def test_truenas_appliance_guardrail_blocks_mutable_os_keys_everywhere() -> None:
+    """TrueNAS SCALE blades forbid apt/arcus/mutable-OS keys across profiles, mixins, overrides, and bundles."""
+    from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, ProfileError, ResolvedProfile
+    from homelab_fleet.domain.provisioning import allowlisted_resolved_profile
+    from homelab_fleet.domain.topology import TrueNasBladeConfig
+
+    with pytest.raises(ValidationError, match="mutable-OS"):
+        NodeProfile(
+            id="bad-truenas-prof",
+            title="Bad TrueNAS Profile",
+            node_kind="truenas_blade",
+            values={"packages": ["nginx"], "arcus_profile": "server-worker"},
+        )
+
+    with pytest.raises(ValidationError, match="mutable-OS"):
+        HardwareMixin(
+            id="bad-truenas-mixin",
+            title="Bad TrueNAS Mixin",
+            applies_to=["truenas_blade"],
+            values={"os_family": "ubuntu"},
+        )
+
+    base_blade = default_topology().node_map()["truenas-r1-c2"]
+    assert isinstance(base_blade.config, TrueNasBladeConfig)
+    with pytest.raises(ValidationError, match="mutable-OS"):
+        FleetNode.model_validate(
+            {
+                **base_blade.model_dump(mode="json"),
+                "overrides": {"packages": ["nginx"], "arcus_profile": "server-worker", "ssh_user": "root"},
+            }
+        )
+
+    with pytest.raises(ProfileError, match="mutable-OS"):
+        resolve_profile(
+            "blade-truenas-scale",
+            default_profiles(),
+            default_mixins(),
+            overrides={"packages": ["nginx"], "os_family": "ubuntu"},
+            params=base_blade.params,
+            expected_kind="truenas_blade",
+        )
+
+    # Defense-in-depth bundle allowlist strips mutable-OS keys even from a manually constructed ResolvedProfile
+    manual_resolved = ResolvedProfile(
+        profile_id="blade-truenas-scale",
+        node_kind="truenas_blade",
+        chain=["blade-truenas-scale"],
+        applied_mixins=[],
+        values={
+            "hostname": "truenas-r1-c2",
+            "management_ip": "192.168.2.6",
+            "packages": ["nginx"],
+            "arcus_profile": "server-worker",
+            "os_family": "ubuntu",
+            "ssh_user": "root",
+        },
+        provenance=[],
+    )
+    filtered = allowlisted_resolved_profile(manual_resolved)
+    assert set(filtered.values) == {"hostname", "management_ip"}
+
+
+def test_topology_graph_rejects_boolean_schema_version_and_planner_emits_key_level_config_diffs() -> None:
+    """TopologyGraph rejects JSON boolean schema_version and planner emits pinpointed config.<key> diffs."""
+    with pytest.raises(ValidationError, match="boolean"):
+        TopologyGraph.model_validate({"schema_version": True, "revision": 1, "racks": [], "nodes": [], "edges": []})
+
+    base = default_topology()
+    sw = base.node_map()["unifi-sw-1"]
+    assert isinstance(sw.config, UniFiSwitchConfig)
+    edited_sw = sw.model_copy(update={"config": sw.config.model_copy(update={"vlans": [1, 10, 20, 30]})})
+    plan = build_plan(
+        base,
+        Draft(
+            draft_id="vlan-30",
+            title="Add VLAN 30",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[edited_sw if n.id == "unifi-sw-1" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    sw_steps = [step for phase in plan.phases for step in phase.steps if step.node_id == "unifi-sw-1"]
+    assert len(sw_steps) == 1
+    assert [(c.field, c.before, c.after) for c in sw_steps[0].changes] == [
+        ("config.vlans", [1, 10, 20], [1, 10, 20, 30])
+    ]

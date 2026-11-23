@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from homelab_fleet.domain.secrets import assert_no_inline_secrets
-from homelab_fleet.domain.topology import NodeKind, SocketSpec
+from homelab_fleet.domain.topology import NodeKind, SocketSpec, validate_slug
 from homelab_fleet.domain.ui import ui
 
 HealthStatus = Literal["online", "degraded", "offline", "planned", "unknown"]
@@ -45,6 +45,16 @@ class NodeObservation(BaseModel):
     detail: str = ""
     listening_ports: list[int] = Field(default_factory=list)
     metrics: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("node_id")
+    @classmethod
+    def _check_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_observation.node_id")
+
+    @model_validator(mode="after")
+    def _check_no_secrets(self) -> NodeObservation:
+        assert_no_inline_secrets(self.model_dump(mode="python"), "node_observation")
+        return self
 
 
 class DiscoveredService(BaseModel):

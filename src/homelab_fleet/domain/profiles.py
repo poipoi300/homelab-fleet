@@ -7,10 +7,15 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from homelab_fleet.domain.secrets import assert_no_inline_secrets
-from homelab_fleet.domain.topology import NodeKind, validate_no_control_chars, validate_slug
+from homelab_fleet.domain.topology import (
+    TRUENAS_FORBIDDEN_PROFILE_KEYS,
+    NodeKind,
+    validate_no_control_chars,
+    validate_slug,
+)
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
@@ -48,6 +53,14 @@ class NodeProfile(BaseModel):
         assert_no_inline_secrets(value, "profile.values")
         return value
 
+    @model_validator(mode="after")
+    def _check_truenas_appliance_keys(self) -> NodeProfile:
+        if self.node_kind == "truenas_blade":
+            forbidden = sorted(set(self.values) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
+            if forbidden:
+                raise ValueError("TrueNAS SCALE profiles forbid mutable-OS keys: " + ", ".join(forbidden))
+        return self
+
 
 class HardwareMixin(BaseModel):
     """Ordered hardware or role overlay applied on top of a base profile."""
@@ -76,6 +89,14 @@ class HardwareMixin(BaseModel):
     def _check_values(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
         assert_no_inline_secrets(value, "mixin.values")
         return value
+
+    @model_validator(mode="after")
+    def _check_truenas_appliance_keys(self) -> HardwareMixin:
+        if "truenas_blade" in self.applies_to:
+            forbidden = sorted(set(self.values) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
+            if forbidden:
+                raise ValueError("mixins targeting TrueNAS SCALE forbid mutable-OS keys: " + ", ".join(forbidden))
+        return self
 
 
 class ProvenanceEntry(BaseModel):
@@ -284,6 +305,13 @@ def resolve_profile(
     if overrides:
         assert_no_inline_secrets(dict(overrides), "overrides")
         merged = _merge_dicts(merged, dict(overrides), "", "override", node_id, provenance)
+
+    if root_kind == "truenas_blade":
+        forbidden = sorted(set(merged) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
+        if forbidden:
+            raise ProfileError(
+                "TrueNAS SCALE is an immutable appliance and forbids mutable-OS keys: " + ", ".join(forbidden)
+            )
 
     if params:
         assert_no_inline_secrets(dict(params), "params")

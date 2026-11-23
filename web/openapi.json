@@ -131,7 +131,11 @@
             "title": "Forge Project Id",
             "x-ui": {
               "format": "code",
-              "group": "Forge"
+              "group": "Forge",
+              "visible_if": {
+                "equals": "forge_project",
+                "field": "runtime"
+              }
             }
           },
           "health_path": {
@@ -473,7 +477,14 @@
                 "type": "null"
               }
             ],
-            "title": "Justification"
+            "title": "Justification",
+            "x-ui": {
+              "help": "Required rationale when bypassing Authelia SSO.",
+              "visible_if": {
+                "equals": "bypass",
+                "field": "policy"
+              }
+            }
           },
           "kind": {
             "const": "auth_policy",

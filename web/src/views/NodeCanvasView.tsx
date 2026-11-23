@@ -486,7 +486,13 @@ export function NodeCanvasView({
                 </div>
                 <StatusBadge
                   label={selected.lifecycle}
-                  tone={selected.lifecycle === "live" ? "good" : "info"}
+                  tone={
+                    selected.lifecycle === "live"
+                      ? "good"
+                      : selected.lifecycle === "planned"
+                        ? "info"
+                        : "neutral"
+                  }
                 />
               </div>
               {selectedDriver ? (

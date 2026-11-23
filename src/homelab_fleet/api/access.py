@@ -321,10 +321,16 @@ class OriginGuard:
                 expected_scheme, expected_port = _request_effective_scheme_and_port(
                     scope, headers, self.trusted_proxies
                 )
+                effective_host: str | None = proxied_host
+                if effective_host is None:
+                    raw_host = headers.get("host", "").strip()
+                    if raw_host:
+                        parsed_host_hdr = _parse_host_header(raw_host)
+                        effective_host = parsed_host_hdr[0] if parsed_host_hdr is not None else ""
                 host_ok = (
                     parsed is not None
                     and parsed[1] in self.allowed_hosts
-                    and (proxied_host is None or parsed[1] == proxied_host)
+                    and (effective_host is None or parsed[1] == effective_host)
                 )
                 if (
                     parsed is None

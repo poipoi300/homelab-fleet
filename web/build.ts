@@ -7,6 +7,9 @@ const result = await Bun.build({
   entrypoints: ["./src/index.html"],
   outdir: "./dist",
   plugins: [tailwind],
+  define: {
+    "process.env.NODE_ENV": '"production"',
+  },
   minify: true,
   sourcemap: "linked",
   target: "browser",

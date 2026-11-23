@@ -101,7 +101,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -209,7 +213,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -1943,7 +1954,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -2051,7 +2066,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -3806,7 +3828,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -3914,7 +3940,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -5665,7 +5698,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -5773,7 +5810,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -7496,7 +7540,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -7604,7 +7652,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -9231,7 +9286,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -9655,7 +9717,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -9763,7 +9829,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -11478,7 +11551,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -12803,7 +12880,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -12911,7 +12992,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",
@@ -14675,7 +14763,11 @@
               "title": "Forge Project Id",
               "x-ui": {
                 "format": "code",
-                "group": "Forge"
+                "group": "Forge",
+                "visible_if": {
+                  "equals": "forge_project",
+                  "field": "runtime"
+                }
               }
             },
             "health_path": {
@@ -14783,7 +14875,14 @@
                 }
               ],
               "default": null,
-              "title": "Justification"
+              "title": "Justification",
+              "x-ui": {
+                "help": "Required rationale when bypassing Authelia SSO.",
+                "visible_if": {
+                  "equals": "bypass",
+                  "field": "policy"
+                }
+              }
             },
             "kind": {
               "const": "auth_policy",
@@ -19929,7 +20028,11 @@
                   "title": "Forge Project Id",
                   "x-ui": {
                     "format": "code",
-                    "group": "Forge"
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "health_path": {
@@ -20037,7 +20140,14 @@
                     }
                   ],
                   "default": null,
-                  "title": "Justification"
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
                 },
                 "kind": {
                   "const": "auth_policy",

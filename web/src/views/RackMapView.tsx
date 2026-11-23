@@ -52,7 +52,13 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                     </div>
                     <StatusBadge
                       label={unit.lifecycle}
-                      tone={unit.lifecycle === "live" ? "good" : "info"}
+                      tone={
+                        unit.lifecycle === "live"
+                          ? "good"
+                          : unit.lifecycle === "planned"
+                            ? "info"
+                            : "neutral"
+                      }
                     />
                   </li>
                 ))}

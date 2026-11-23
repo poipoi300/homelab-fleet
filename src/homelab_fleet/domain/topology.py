@@ -511,7 +511,14 @@ class AppServiceConfig(BaseModel):
     health_path: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Health"))
     controllable: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
     enabled: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
-    forge_project_id: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Forge"))
+    forge_project_id: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="code",
+            group="Forge",
+            visible_if={"field": "runtime", "equals": "forge_project"},
+        ),
+    )
 
     @field_validator("launch_url")
     @classmethod
@@ -632,6 +639,19 @@ class BladeBayPlacement(BaseModel):
 RackPlacement = Annotated[UUnitPlacement | BladeBayPlacement, Field(discriminator="kind")]
 
 
+TRUENAS_FORBIDDEN_PROFILE_KEYS: frozenset[str] = frozenset(
+    {
+        "packages",
+        "arcus_profile",
+        "os_family",
+        "ssh_user",
+        "ssh_port",
+        "keep_lightweight",
+        "docker_compose_stack",
+    }
+)
+
+
 class FleetNode(BaseModel):
     """One modeled node in the homelab fleet graph."""
 
@@ -696,6 +716,13 @@ class FleetNode(BaseModel):
     @model_validator(mode="after")
     def _check_node_no_secrets(self) -> FleetNode:
         assert_no_inline_secrets(self.model_dump(mode="python"), "node")
+        if self.kind == "truenas_blade":
+            forbidden = sorted(set(self.overrides) & TRUENAS_FORBIDDEN_PROFILE_KEYS)
+            if forbidden:
+                raise ValueError(
+                    "TrueNAS SCALE is an immutable appliance and forbids mutable-OS override keys: "
+                    f"{', '.join(forbidden)}"
+                )
         return self
 
 
@@ -772,7 +799,13 @@ class AuthPolicyEdgeData(BaseModel):
     kind: Literal["auth_policy"] = "auth_policy"
     domain_pattern: str = Field(min_length=1)
     policy: Literal["bypass", "one_factor", "two_factor", "deny"] = "two_factor"
-    justification: str | None = None
+    justification: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            visible_if={"field": "policy", "equals": "bypass"},
+            help="Required rationale when bypassing Authelia SSO.",
+        ),
+    )
 
     @field_validator("domain_pattern")
     @classmethod
@@ -997,6 +1030,13 @@ class TopologyGraph(BaseModel):
     racks: list[RackDefinition] = Field(default_factory=list)
     nodes: list[FleetNode] = Field(default_factory=list)
     edges: list[TopologyEdge] = Field(default_factory=list)
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _reject_bool_schema_version(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("schema_version must be integer 1, not a boolean")
+        return value
 
     @model_validator(mode="after")
     def _validate_graph_invariants(self) -> TopologyGraph:

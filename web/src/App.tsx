@@ -192,9 +192,11 @@ export function App({
     let attempt = 0;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let activeSocket: WebSocket | null = null;
+    let metadataInFlight: Promise<void> | null = null;
 
     const loadMetadata = () => {
-      void fetchDescriptors()
+      if (metadataInFlight) return;
+      metadataInFlight = fetchDescriptors()
         .then(async (list) => {
           if (closed) return;
           setDescriptors(list);
@@ -208,6 +210,9 @@ export function App({
         })
         .catch((err: unknown) => {
           if (!closed) setError(String(err));
+        })
+        .finally(() => {
+          metadataInFlight = null;
         });
     };
 

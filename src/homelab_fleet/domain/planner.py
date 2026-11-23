@@ -830,11 +830,30 @@ def _redact(value: JsonValue) -> JsonValue:
 def _diff_nodes(before: FleetNode, after: FleetNode) -> list[FieldChange]:
     b_dump = before.model_dump(mode="json")
     a_dump = after.model_dump(mode="json")
-    return [
-        FieldChange(field=key, before=_redact(b_dump.get(key)), after=_redact(a_dump.get(key)))
-        for key in sorted(set(b_dump) | set(a_dump))
-        if b_dump.get(key) != a_dump.get(key)
-    ]
+    changes: list[FieldChange] = []
+    for key in sorted(set(b_dump) | set(a_dump)):
+        b_val = b_dump.get(key)
+        a_val = a_dump.get(key)
+        if b_val == a_val:
+            continue
+        if (
+            key == "config"
+            and isinstance(b_val, dict)
+            and isinstance(a_val, dict)
+            and b_val.get("kind") == a_val.get("kind")
+        ):
+            changes.extend(
+                FieldChange(
+                    field=f"config.{sub_key}",
+                    before=_redact(b_val.get(sub_key)),
+                    after=_redact(a_val.get(sub_key)),
+                )
+                for sub_key in sorted(set(b_val) | set(a_val))
+                if b_val.get(sub_key) != a_val.get(sub_key)
+            )
+            continue
+        changes.append(FieldChange(field=key, before=_redact(b_val), after=_redact(a_val)))
+    return changes
 
 
 def _is_pure_controllable_toggle(
@@ -849,12 +868,7 @@ def _is_pure_controllable_toggle(
         return False
     if not (before.config.controllable and after.config.controllable):
         return False
-    if len(changes) != 1 or changes[0].field != "config":
-        return False
-    before_cfg = before.config.model_dump(mode="json")
-    after_cfg = after.config.model_dump(mode="json")
-    diff_keys = {key for key in set(before_cfg) | set(after_cfg) if before_cfg.get(key) != after_cfg.get(key)}
-    return diff_keys == {"enabled"}
+    return len(changes) == 1 and changes[0].field == "config.enabled"
 
 
 def _classify_single(node: FleetNode, operation: StepOperation, cut_vertices: set[str]) -> RiskLevel:
@@ -1225,13 +1239,9 @@ def build_plan(
             and isinstance(after.config, AppServiceConfig)
             and before.config.enabled != after.config.enabled
             and len(changes) == 1
-            and changes[0].field == "config"
+            and changes[0].field == "config.enabled"
         ):
-            before_cfg = before.config.model_dump(mode="json")
-            after_cfg = after.config.model_dump(mode="json")
-            diff_keys = {k for k in set(before_cfg) | set(after_cfg) if before_cfg.get(k) != after_cfg.get(k)}
-            if diff_keys == {"enabled"}:
-                operation = "start" if after.config.enabled else "stop"
+            operation = "start" if after.config.enabled else "stop"
         steps_by_node[node_id] = _step_for(
             before, after, operation, changes, cut_set, risk_floor=edge_risk_floor.get(node_id)
         )

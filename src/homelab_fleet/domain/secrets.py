@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import re
 import unicodedata
 from typing import Any
@@ -96,11 +97,13 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|docker\s+login\b[^\r\n]*?(?:-p|--password)(?:\s+|=)\S+"
             r"|htpasswd\b[^\r\n]*?-[a-zA-Z]*b[a-zA-Z]*\s+(?:\S+\s+){1,2}\S+"
             r"|(?:echo|printf)\b[^\r\n]*?:[^\s|'\"]+[^\r\n]*\|\s*(?:sudo\s+)?chpasswd\b"
+            r"|(?:sudo\s+)?chpasswd\b[^\r\n]*<<<[^\r\n]*:[^\s'\"]+"
+            r"|(?:sudo\s+)?chpasswd\b[^\r\n]*<<[^\r\n]*\r?\n[^\r\n]*:[^\s]+"
             r"|snmp(?:walk|get|set|bulkwalk)\b[^\r\n]*?-c\s*\S+"
             r")"
         ),
     ),
-    ("url-auth-param", re.compile(r"(?i)[?&#]auth=[^\s&#\"']+")),
+    ("url-auth-param", re.compile(r"(?i)[?&#](?:auth|key|sig)=[^\s&#\"']+")),
     (
         "url-encoded-secret",
         re.compile(
@@ -119,21 +122,102 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;#])\\?[\"']?("
-            r"[a-z0-9_.-]*?(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|private[_-]?key|"
+            r"(?im)(?:^|[\s{,&?;#/])\\?[\"']?("
+            r"[a-z0-9_.-]*?(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|senha|parola|"
+            r"wachtwoord|haslo|hasło|losenord|lösenord|salasana|private[_-]?key|"
             r"priv[_-]?key|preshared[_-]?key|psk|api[_-]?key|auth[_-]?key|wifi[_-]?key|totp(?:[_-]?seed)?|"
             r"mfa[_-]?seed|recovery[_-]?(?:codes?|key)|luks[_-]?key|unlock[_-]?key|mot[_-]?de[_-]?passe|kennwort|"
             r"signing[_-]?key|encryption[_-]?key|hmac[_-]?key|cookie|snmp[_-]?community|"
             r"tokens?|secret|credentials?|bearer|master[_-]?key|webpassword)"
             r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
+            r"|(?:пароль|пapoль|パスワード|密码)"
             r")\\?[\"']?"
             r"\s*[:=]\s*\\?[\"']?([^\s\"',}&;#\\]+)",
+        ),
+    ),
+    (
+        "inline-prose-secret",
+        re.compile(
+            r"(?i)\b(?:password|passwort|passwd|passphrase|passcode|secret|api[_ -]?key|auth[_ -]?key|"
+            r"senha|parola|wachtwoord|haslo|hasło|losenord|lösenord|salasana)\s+is\s+"
+            r"(?:[:=]\s*)?[\"'`]?([^\s\"'`.,;!?]{4,})",
         ),
     ),
 )
 
 _NON_SECRET_ASSIGNMENT_LITERALS: frozenset[str] = frozenset(
     {"!", "*", "!!", "[REDACTED]", "{", "[", "null", "None", "true", "false", "True", "False"}
+)
+_PROSE_NON_SECRET_WORDS: frozenset[str] = frozenset(
+    {
+        "required",
+        "missing",
+        "invalid",
+        "expired",
+        "revoked",
+        "consumed",
+        "empty",
+        "blank",
+        "none",
+        "null",
+        "unset",
+        "redacted",
+        "stored",
+        "managed",
+        "bound",
+        "never",
+        "always",
+        "disabled",
+        "enabled",
+        "locked",
+        "hidden",
+        "masked",
+        "hashed",
+        "encrypted",
+        "used",
+        "valid",
+        "verified",
+        "checked",
+        "needed",
+        "optional",
+        "recommended",
+        "forbidden",
+        "rejected",
+        "blocked",
+        "prohibited",
+        "only",
+        "from",
+        "with",
+        "without",
+        "already",
+        "still",
+        "unknown",
+        "different",
+        "same",
+        "resolved",
+        "configured",
+        "present",
+        "absent",
+        "allowed",
+        "denied",
+        "supported",
+        "unsupported",
+        "passed",
+        "failed",
+        "read",
+        "written",
+        "generated",
+        "rotated",
+        "removed",
+        "cleared",
+        "synced",
+        "scanned",
+        "printed",
+        "echoed",
+        "leaked",
+        "scrubbed",
+        "[redacted]",
+    }
 )
 
 _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
@@ -144,6 +228,12 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "passcode",
     "pincode",
     "contrasena",
+    "senha",
+    "parola",
+    "wachtwoord",
+    "haslo",
+    "losenord",
+    "salasana",
     "secret",
     "privatekey",
     "privkey",
@@ -173,6 +263,7 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "motdepasse",
     "kennwort",
 )
+_NON_ASCII_SENSITIVE_KEYWORDS: tuple[str, ...] = ("пароль", "パスワード", "密码", "hasło", "lösenord")
 
 _SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "mdp", "community"})
 _PUBLIC_OR_META_KEY_SEGMENTS: frozenset[str] = frozenset(
@@ -267,6 +358,8 @@ _CONFUSABLE_MAP = str.maketrans(
         "\u03a4": "T",
         "\u03c7": "x",  # Greek chi
         "\u03a7": "X",
+        "\u0142": "l",  # Polish slashed l
+        "\u0141": "L",
     }
 )
 
@@ -293,6 +386,9 @@ def _key_segments(key: str) -> tuple[str, ...]:
 
 def is_sensitive_key(key: str) -> bool:
     """Return True when a field/dict key name denotes a credential or secret (case/camelCase/hyphen-insensitive)."""
+    raw_lower = key.lower()
+    if any(marker in raw_lower for marker in _NON_ASCII_SENSITIVE_KEYWORDS):
+        return True
     norm = _normalize_key(key)
     if not norm or norm in _SAFE_TOKEN_META_KEYS:
         return False
@@ -375,6 +471,10 @@ def _find_secret_in_single_form(
                     or (key_name == "NOPASSWD" and val == "ALL")
                 ):
                     continue
+            if label == "inline-prose-secret":
+                val = match.group(1)
+                if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+                    continue
             return label
     return None
 
@@ -426,6 +526,15 @@ def _scrub_single_form(text: str) -> str:
                 return match.group(0).replace(val, "[REDACTED]")
 
             cleaned = pattern.sub(_sub_assign, cleaned)
+        elif label == "inline-prose-secret":
+
+            def _sub_prose(match: re.Match[str]) -> str:
+                val = match.group(1)
+                if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+                    return match.group(0)
+                return match.group(0).replace(val, "[REDACTED]")
+
+            cleaned = pattern.sub(_sub_prose, cleaned)
         elif label == "basic-auth-header":
             cleaned = pattern.sub(
                 lambda m: "[REDACTED]" if _looks_like_basic_auth_payload(m.group(1)) else m.group(0),
@@ -446,10 +555,11 @@ def _scrub_single_form(text: str) -> str:
 
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_HTML_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#x[0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
 
 
 def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """Decode repr escape sequences and fold Unicode/invisible chars while mapping each char to its original span."""
+    """Decode repr escapes, HTML entities, and Unicode/invisible chars while mapping each char to its original span."""
     chars: list[str] = []
     spans: list[tuple[int, int]] = []
     n = len(text)
@@ -475,6 +585,14 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
                 cp = int(text[i + 2 : i + 10], 16)
                 decoded = chr(cp) if cp < 0x110000 else None
                 orig_end = i + 10
+        elif ch == "&":
+            entity_match = _HTML_ENTITY_RE.match(text, i)
+            if entity_match is not None:
+                raw_entity = entity_match.group(0)
+                unescaped = html.unescape(raw_entity)
+                if unescaped != raw_entity:
+                    decoded = unescaped
+                    orig_end = entity_match.end()
         if decoded is None:
             decoded = ch
         folded = " " if len(decoded) == 1 and ord(decoded) < 0x20 else _fold_unicode(decoded)
@@ -505,6 +623,11 @@ def _scrub_shadow_spans(text: str) -> str:
                 if val in _NON_SECRET_ASSIGNMENT_LITERALS or (key_name == "NOPASSWD" and val == "ALL"):
                     continue
                 s_start, s_end = match.span(2)
+            elif label == "inline-prose-secret":
+                val = match.group(1)
+                if val in _NON_SECRET_ASSIGNMENT_LITERALS or val.lower() in _PROSE_NON_SECRET_WORDS:
+                    continue
+                s_start, s_end = match.span(1)
             else:
                 s_start, s_end = match.span()
             if s_start < s_end and s_end <= len(spans):

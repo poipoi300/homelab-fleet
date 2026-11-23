@@ -239,6 +239,22 @@ def _format_url_host(raw_host: str) -> str:
     return host
 
 
+def _scandir_subdirs(current: Path, *, skip_dirs: frozenset[str], warnings: list[str] | None) -> list[Path]:
+    """Return sorted non-symlink subdirectories of `current`, warning instead of raising on OSError."""
+    try:
+        with os.scandir(current) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError as error:
+        if warnings is not None:
+            warnings.append(f"skipped unreadable directory {_sanitize_source_path(current)}: {type(error).__name__}")
+        return []
+    return [
+        Path(entry.path)
+        for entry in entries
+        if entry.name not in skip_dirs and not entry.is_symlink() and entry.is_dir(follow_symlinks=False)
+    ]
+
+
 def _walk_forge_manifests(
     root: Path,
     *,
@@ -255,8 +271,16 @@ def _walk_forge_manifests(
     while queue:
         current, depth = queue.pop(0)
         manifest = current / "forge.project.toml"
-        if manifest.is_file() and not manifest.is_symlink():
-            real_manifest = manifest.resolve()
+        try:
+            is_manifest = manifest.is_file() and not manifest.is_symlink()
+            real_manifest = manifest.resolve() if is_manifest else None
+        except OSError as error:
+            if warnings is not None:
+                warnings.append(
+                    f"skipped unreadable directory {_sanitize_source_path(current)}: {type(error).__name__}"
+                )
+            continue
+        if real_manifest is not None:
             rel_parts = (
                 real_manifest.relative_to(resolved_root).parts[:-1]
                 if real_manifest.is_relative_to(resolved_root)
@@ -268,20 +292,23 @@ def _walk_forge_manifests(
 
         if depth >= max_depth:
             if warnings is not None:
-                for entry in sorted(os.scandir(current), key=lambda e: e.name):
-                    if entry.name in skip_dirs or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                for child_dir in _scandir_subdirs(current, skip_dirs=skip_dirs, warnings=warnings):
+                    deeper_manifest = child_dir / "forge.project.toml"
+                    try:
+                        has_deeper = deeper_manifest.is_file() and not deeper_manifest.is_symlink()
+                    except OSError as error:
+                        warnings.append(
+                            f"skipped unreadable directory {_sanitize_source_path(child_dir)}: {type(error).__name__}"
+                        )
                         continue
-                    deeper_manifest = Path(entry.path) / "forge.project.toml"
-                    if deeper_manifest.is_file() and not deeper_manifest.is_symlink():
+                    if has_deeper:
                         warnings.append(
                             f"skipped manifest beyond max depth {max_depth}: {_sanitize_source_path(deeper_manifest)}"
                         )
             continue
-        for entry in sorted(os.scandir(current), key=lambda e: e.name):
-            if entry.name in skip_dirs:
-                continue
-            if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                queue.append((Path(entry.path), depth + 1))
+        queue.extend(
+            (child_dir, depth + 1) for child_dir in _scandir_subdirs(current, skip_dirs=skip_dirs, warnings=warnings)
+        )
     return found
 
 
@@ -298,7 +325,13 @@ def discover_forge_projects(
     skip_dirs = frozenset({".git", ".venv", "venv", "node_modules", "dist", "build", "target", "__pycache__"})
 
     for root in roots:
-        if not root.is_dir():
+        try:
+            is_dir = root.is_dir()
+        except OSError as error:
+            if warnings is not None:
+                warnings.append(f"skipped unreadable root {_sanitize_source_path(root)}: {type(error).__name__}")
+            continue
+        if not is_dir:
             continue
         for manifest_path in _walk_forge_manifests(root, skip_dirs=skip_dirs, max_depth=3, warnings=warnings):
             real_manifest = manifest_path.resolve()
@@ -316,12 +349,22 @@ def discover_forge_projects(
                 continue
             project = data.get("project")
             if not isinstance(project, dict) or not isinstance(project.get("id"), str):
+                if warnings is not None:
+                    warnings.append(
+                        f"skipped manifest missing string project.id: {_sanitize_source_path(manifest_path)}"
+                    )
                 continue
             project_id = project["id"]
             safe_proj_part = _safe_id_part(project_id)
             project_name = str(project.get("name") or safe_proj_part)
             services = data.get("services")
+            if services is None:
+                continue
             if not isinstance(services, list):
+                if warnings is not None:
+                    warnings.append(
+                        f"skipped manifest with non-list services section: {_sanitize_source_path(manifest_path)}"
+                    )
                 continue
             for svc in services:
                 if not isinstance(svc, dict) or not isinstance(svc.get("id"), str):
