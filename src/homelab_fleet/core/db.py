@@ -403,6 +403,43 @@ class Database:
                 await self._connection.execute("ROLLBACK")
                 raise
 
+    async def consume_approval_atomic(
+        self,
+        *,
+        approval_token_hash: str,
+        approval_plan_id: str,
+        approval_topology_hash: str,
+        forbid_actor_norm: str | None = None,
+        now: float,
+    ) -> None:
+        """Atomically burn a single-use approval token inside BEGIN IMMEDIATE before live driver execution."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                where_clauses = [
+                    "token_hash = ?",
+                    "consumed_at IS NULL",
+                    "expires_at >= ?",
+                    "plan_id = ?",
+                    "topology_hash = ?",
+                ]
+                params: list[Any] = [now, approval_token_hash, now, approval_plan_id, approval_topology_hash]
+                if forbid_actor_norm is not None:
+                    where_clauses.append("lower(trim(issued_by)) != ?")
+                    params.append(forbid_actor_norm)
+                cursor = await self._connection.execute(
+                    f"UPDATE approval_tokens SET consumed_at = ? WHERE {' AND '.join(where_clauses)}",
+                    params,
+                )
+                if int(cursor.rowcount) != 1:
+                    raise ApprovalConsumedError(
+                        "approval token is expired, consumed, same-actor, or does not match plan"
+                    )
+                await self._connection.execute("COMMIT")
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
+
     async def commit_topology_atomic(
         self,
         *,

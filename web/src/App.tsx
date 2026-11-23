@@ -17,11 +17,14 @@ import {
   type ApprovalReceipt,
   type AuditState,
   applyStreamMessage,
+  type CloneBladeResult,
   callServiceAction,
   type DashboardState,
+  type Done,
   type Draft,
   type DriverDescriptor,
   type ExecutionPlan,
+  type ExecutionRun,
   type FleetNode,
   type FleetRackSnapshot,
   type FleetStates,
@@ -38,6 +41,7 @@ import {
   type TopologyState,
   updateServiceConfig,
 } from "./api/client";
+import type { JsonSchema } from "./schema/schema";
 import { AuditView } from "./views/AuditView";
 import { DashboardView } from "./views/DashboardView";
 import { NodeCanvasView } from "./views/NodeCanvasView";
@@ -479,8 +483,15 @@ export function App({
       staleDraftIds.push(draft.draft_id);
     }
   }
-  const driversState = (states.drivers?.state ?? {}) as { drivers?: DriverDescriptor[] };
-  const plannerState = (states.planner?.state ?? {}) as { last_plan?: ExecutionPlan | null };
+  const driversState = (states.drivers?.state ?? {}) as {
+    drivers?: DriverDescriptor[];
+    edge_schemas?: Record<string, JsonSchema>;
+  };
+  const plannerState = (states.planner?.state ?? {}) as {
+    last_plan?: ExecutionPlan | null;
+    active_run?: ExecutionRun | null;
+    recent_runs?: ExecutionRun[];
+  };
   const profilesState = (states.profiles?.state ?? {}) as {
     profiles?: NodeProfile[];
     mixins?: HardwareMixin[];
@@ -616,15 +627,33 @@ export function App({
                   enabled,
                 }).catch((err: unknown) => setError(String(err)));
               }}
+              onProbeFleet={async () => {
+                setError(null);
+                await callServiceAction("inventory", "probe-fleet", {});
+              }}
             />
           ) : null}
-          {activeView === "rack" ? <RackMapView snapshot={rackState} /> : null}
+          {activeView === "rack" ? (
+            <RackMapView
+              snapshot={rackState}
+              onCloneBlade={async (sourceNodeId) => {
+                setError(null);
+                const draftId = `clone-${sourceNodeId}-${Date.now().toString(36).slice(-5)}`;
+                return await callServiceAction<CloneBladeResult>("profiles", "clone-blade", {
+                  draft_id: draftId,
+                  source_node_id: sourceNodeId,
+                });
+              }}
+              onOpenPlan={() => setActiveView("plan")}
+            />
+          ) : null}
           {activeView === "canvas" ? (
             <NodeCanvasView
               nodes={topologyState.committed?.nodes ?? []}
               edges={topologyState.committed?.edges ?? []}
               drafts={displayDrafts}
               drivers={driversState.drivers ?? []}
+              edgeSchemas={driversState.edge_schemas ?? {}}
               onSaveNodeToDraft={async (draftId, node: FleetNode) => {
                 setError(null);
                 const seq = nextDraftMutationSeq(draftId);
@@ -668,9 +697,23 @@ export function App({
               drafts={displayDrafts}
               committedRevision={topologyState.committed?.revision}
               lastPlan={plannerState.last_plan ?? null}
+              activeRun={plannerState.active_run ?? null}
+              recentRuns={plannerState.recent_runs ?? []}
               plansByDraft={plansByDraft}
               staleDraftIds={staleDraftIds}
               receiptsByDraft={approvalReceipts}
+              onConfirmRun={async (runId) => {
+                setError(null);
+                return await callServiceAction<ApplyResult>("planner", "confirm-run", {
+                  run_id: runId,
+                });
+              }}
+              onRollbackRun={async (runId) => {
+                setError(null);
+                return await callServiceAction<ExecutionRun>("planner", "rollback-run", {
+                  run_id: runId,
+                });
+              }}
               onCreateDraft={async (draftId, title) => {
                 setError(null);
                 const seq = nextDraftMutationSeq(draftId);
@@ -764,6 +807,45 @@ export function App({
                     },
                   },
                 );
+              }}
+              onBuildUsb={async (
+                nodeId,
+                sshPublicKey,
+                hubUrl,
+                hubCertSha256,
+                arcusVersion,
+                arcusSha256,
+              ) => {
+                setError(null);
+                const bundlePayload: Record<string, unknown> = {
+                  ssh_authorized_keys: [sshPublicKey],
+                  hub_url: hubUrl,
+                };
+                if (arcusVersion?.trim()) {
+                  bundlePayload.arcus_version = arcusVersion.trim();
+                }
+                if (arcusSha256?.trim()) {
+                  bundlePayload.arcus_sha256 = arcusSha256.trim();
+                }
+                if (hubCertSha256.trim()) {
+                  bundlePayload.hub_cert_sha256 = hubCertSha256.trim();
+                }
+                return await callServiceAction<ProvisioningBundle>("profiles", "build-usb-bundle", {
+                  node_id: nodeId,
+                  bundle: bundlePayload,
+                });
+              }}
+              onRevokeEnrollment={async (tokenId) => {
+                setError(null);
+                return await callServiceAction<Done>("profiles", "revoke-enrollment", {
+                  token_id: tokenId,
+                });
+              }}
+              onResetEnrollment={async (nodeId) => {
+                setError(null);
+                return await callServiceAction<Done>("profiles", "reset-enrollment", {
+                  node_id: nodeId,
+                });
               }}
             />
           ) : null}

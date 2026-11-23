@@ -141,12 +141,18 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         self._rebuild(self._topology.committed)
 
     def _app_status(
-        self, host_node_id: str, port: int, lifecycle: str, enabled: bool
+        self, node_id: str, host_node_id: str, port: int, lifecycle: str, enabled: bool
     ) -> tuple[CardStatus, StatusSource]:
         if lifecycle == "planned":
             return "planned", "modeled"
         if not enabled:
             return "stopped", "modeled"
+        direct_obs = self._observations.get(node_id)
+        if direct_obs is not None:
+            if direct_obs.status == "online":
+                return "online", "observed"
+            if direct_obs.status in {"offline", "degraded"}:
+                return "degraded", "observed"
         obs = self._observations.get(host_node_id)
         if obs is not None:
             if obs.status in {"offline", "degraded"}:
@@ -175,7 +181,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             cfg = node.config
             if isinstance(cfg, AppServiceConfig):
                 host = nodes.get(cfg.host_node_id)
-                status, source = self._app_status(cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled)
+                status, source = self._app_status(node.id, cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -249,7 +255,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 )
             elif isinstance(cfg, AutheliaAuthConfig):
                 host = nodes.get(cfg.host_node_id)
-                status, source = self._app_status(cfg.host_node_id, cfg.port, node.lifecycle, True)
+                status, source = self._app_status(node.id, cfg.host_node_id, cfg.port, node.lifecycle, True)
                 auth_edge_pair = next(
                     (
                         (edge.data.hostname, src)

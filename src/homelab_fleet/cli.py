@@ -169,6 +169,37 @@ async def _run_apply(
         return 1
 
 
+async def _run_clone_blade(
+    draft_id: str,
+    source_node_id: str,
+    data_dir: Path | None,
+) -> int:
+    paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
+    runtime = build_runtime(paths)
+    try:
+        try:
+            await runtime.start()
+            actor = getpass.getuser()
+            result = await runtime.invoke(
+                "profiles",
+                "clone-blade",
+                {"draft_id": draft_id, "source_node_id": source_node_id},
+                actor=actor,
+                channel="cli",
+                tier="full_operator",
+            )
+            print(json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True))
+            return 0
+        finally:
+            await runtime.stop()
+    except ActionError as error:
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}", file=sys.stderr)
+        return 1
+    except _CLI_STORAGE_ERRORS as error:
+        print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
+        return 1
+
+
 async def _run_mcp(tier: CapabilityTier, actor: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
@@ -250,6 +281,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Reviewed 64-hex topology_hash from `homelab-fleet plan`.",
     )
 
+    clone_cmd = sub.add_parser("clone-blade", help="Clone a source TrueNAS blade into planned rack bays as a draft.")
+    clone_cmd.add_argument("--draft-id", required=True)
+    clone_cmd.add_argument("--source", default="truenas-r1-c1")
+
     mcp_cmd = sub.add_parser("mcp", help="Run the policy-gated MCP server on stdio.")
     mcp_cmd.add_argument(
         "--tier",
@@ -276,6 +311,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif token is None:
             token = os.environ.get("HOMELAB_FLEET_APPROVAL_TOKEN") or None
         return asyncio.run(_run_apply(args.draft_id, token, args.topology_hash, args.data_dir))
+    if args.command == "clone-blade":
+        return asyncio.run(_run_clone_blade(args.draft_id, args.source, args.data_dir))
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":

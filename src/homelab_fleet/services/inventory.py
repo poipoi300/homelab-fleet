@@ -27,6 +27,7 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import DiscoveredService, NodeObservation
 from homelab_fleet.drivers.catalog import discover_forge_projects, observe_local_host
+from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
@@ -47,6 +48,13 @@ class InventoryConfig(BaseModel):
         json_schema_extra=ui(
             widget="tags",
             help="Directories scanned read-only for forge.project.toml services.",
+        ),
+    )
+    enable_remote_probes: bool = Field(
+        default=False,
+        json_schema_extra=ui(
+            widget="toggle",
+            help="Probe live remote nodes (TrueNAS, Pi-hole, UniFi, IPMI, Caddy, WireGuard, apps) during scans.",
         ),
     )
 
@@ -73,6 +81,7 @@ class InventoryConfig(BaseModel):
 
 class InventoryState(BaseModel):
     local_observation: NodeObservation | None = None
+    node_observations: dict[str, NodeObservation] = Field(default_factory=dict)
     discovered_services: list[DiscoveredService] = Field(default_factory=list)
     scan_warnings: list[str] = Field(default_factory=list)
     last_scanned_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
@@ -100,9 +109,18 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     Config = InventoryConfig
     State = InventoryState
 
-    def __init__(self, runtime: Runtime, topology: TopologyService) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        topology: TopologyService,
+        *,
+        driver_registry: LiveDriverRegistry | None = None,
+        driver_context: DriverContext | None = None,
+    ) -> None:
         super().__init__(runtime)
         self._topology = topology
+        self._drivers = driver_registry
+        self._driver_ctx = driver_context or DriverContext()
         self._listeners: list[ObservationListener] = []
 
     def listen(self, callback: ObservationListener) -> None:
@@ -112,15 +130,49 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         for callback in self._listeners:
             callback(obs)
 
+    async def _probe_live_nodes(self) -> tuple[dict[str, NodeObservation], list[str], set[str]]:
+        if self._drivers is None:
+            return {}, [], set()
+        await self._topology.reload_from_db()
+        graph = self._topology.committed
+        valid_ids = {node.id for node in graph.nodes}
+        targets: list[tuple[str, asyncio.Task[NodeObservation]]] = []
+        for node in graph.nodes:
+            if node.lifecycle != "live" or node.id == self.config.local_host_node_id:
+                continue
+            driver = self._drivers.get(node.kind)
+            if driver is None:
+                continue
+            targets.append((node.id, asyncio.create_task(driver.observe(node, graph, self._driver_ctx))))
+        if not targets:
+            return {}, [], valid_ids
+        results = await asyncio.gather(*(task for _, task in targets), return_exceptions=True)
+        observed: dict[str, NodeObservation] = {}
+        warnings: list[str] = []
+        for (node_id, _task), item in zip(targets, results, strict=True):
+            if isinstance(item, NodeObservation):
+                observed[item.node_id] = item
+                self._notify(item)
+            elif isinstance(item, BaseException):
+                warnings.append(f"probe failed for {node_id}: {type(item).__name__}")
+        return observed, warnings, valid_ids
+
     @override
     async def start(self) -> None:
         obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
-        self.set_state(InventoryState(local_observation=obs, discovered_services=[], last_scanned_at=obs.observed_at))
+        self.set_state(
+            InventoryState(
+                local_observation=obs,
+                node_observations={obs.node_id: obs},
+                discovered_services=[],
+                last_scanned_at=obs.observed_at,
+            )
+        )
         self._notify(obs)
 
     @action(title="Scan local host & forge projects", min_tier="plan_only")
     async def scan(self, _request: NoInput) -> InventoryState:
-        """Observe local host telemetry and scan configured directories for forge.project.toml services."""
+        """Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots."""
         roots = [Path(raw).expanduser() for raw in self.config.forge_scan_roots]
         scan_warnings: list[str] = []
         obs, found = await asyncio.gather(
@@ -132,14 +184,42 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 warnings=scan_warnings,
             ),
         )
+        observations: dict[str, NodeObservation] = dict(self.state.node_observations)
+        observations[obs.node_id] = obs
+        if self.config.enable_remote_probes:
+            remote_obs, probe_warnings, valid_ids = await self._probe_live_nodes()
+            observations = {k: v for k, v in observations.items() if k in valid_ids or k == obs.node_id}
+            observations.update(remote_obs)
+            scan_warnings.extend(probe_warnings)
         state = InventoryState(
             local_observation=obs,
+            node_observations=observations,
             discovered_services=found,
             scan_warnings=scan_warnings,
             last_scanned_at=time.time(),
         )
         self.set_state(state)
         self._notify(obs)
+        return state
+
+    @action(title="Probe live fleet drivers", min_tier="plan_only")
+    async def probe_fleet(self, _request: NoInput) -> InventoryState:
+        """Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps)."""
+        remote, probe_warnings, valid_ids = await self._probe_live_nodes()
+        merged = {
+            k: v
+            for k, v in self.state.node_observations.items()
+            if not valid_ids or k in valid_ids or k == self.config.local_host_node_id
+        }
+        merged.update(remote)
+        state = self.state.model_copy(
+            update={
+                "node_observations": merged,
+                "scan_warnings": probe_warnings,
+                "last_scanned_at": time.time(),
+            }
+        )
+        self.set_state(state)
         return state
 
     @action(title="Import discovered services into draft", min_tier="plan_only")

@@ -1,27 +1,34 @@
-"""PlannerService: `fleet plan` simulator, human approval tokens, and safe draft apply."""
+"""PlannerService: `fleet plan` simulator, human approval tokens, live driver executor, and dead-man rollback."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import secrets
 import time
-from typing import TYPE_CHECKING, ClassVar, override
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from homelab_fleet.core.db import ApprovalConsumedError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
-from homelab_fleet.domain.planner import ExecutionPlan, build_plan
-from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier
+from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, build_plan
+from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier, scrub_secrets_in_text
 from homelab_fleet.domain.topology import Draft, TopologyGraph, validate_slug
 from homelab_fleet.domain.ui import ui
+from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, LiveDriverRegistry, StepOutcome
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
+
+ExecutionMode = Literal["desired_state_commit_only", "live_driver_apply"]
+RunStatus = Literal["running", "awaiting_dead_man_confirm", "completed", "rolled_back", "failed"]
 
 
 class PlannerConfig(BaseModel):
@@ -33,11 +40,61 @@ class PlannerConfig(BaseModel):
         le=3600,
         json_schema_extra=ui(widget="duration", help="Lifetime of human approval tokens for critical plans."),
     )
+    execution_mode: ExecutionMode = Field(
+        default="desired_state_commit_only",
+        json_schema_extra=ui(
+            widget="select",
+            help="desired_state_commit_only updates desired state; live_driver_apply executes steps against drivers.",
+        ),
+    )
+    dead_man_grace_s: int = Field(
+        default=120,
+        ge=1,
+        le=600,
+        json_schema_extra=ui(
+            widget="duration",
+            help=(
+                "Seconds to confirm operator reachability after control_plane_critical live changes "
+                "before auto-rollback."
+            ),
+        ),
+    )
+
+
+class ExecutionRun(BaseModel):
+    """Telemetry record for one live driver apply execution (including dead-man rollback state)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(json_schema_extra=ui(format="code"))
+    plan_id: str = Field(json_schema_extra=ui(format="code"))
+    draft_id: str
+    execution_mode: ExecutionMode
+    status: RunStatus = Field(
+        json_schema_extra=ui(
+            format="badge",
+            tones={
+                "running": "info",
+                "awaiting_dead_man_confirm": "warn",
+                "completed": "good",
+                "rolled_back": "warn",
+                "failed": "bad",
+            },
+        )
+    )
+    started_at: float = Field(json_schema_extra=ui(format="relative-time"))
+    finished_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
+    dead_man_deadline: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
+    dead_man_confirmed_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
+    step_results: list[StepOutcome] = Field(default_factory=list)
+    rollback_reason: str | None = None
 
 
 class PlannerState(BaseModel):
     last_plan: ExecutionPlan | None = None
     applied_count: int = 0
+    active_run: ExecutionRun | None = None
+    recent_runs: list[ExecutionRun] = Field(default_factory=list)
 
 
 class PlanApplied(Event):
@@ -51,6 +108,19 @@ class PlanApplied(Event):
 
     def severity(self) -> Severity:
         return "success"
+
+
+class PlanRolledBack(Event):
+    type: ClassVar[str] = "planner.rolled_back"
+    run_id: str
+    plan_id: str
+    reason: str
+
+    def title(self) -> str:
+        return f"Rolled back run {self.run_id} ({self.plan_id}): {self.reason}"
+
+    def severity(self) -> Severity:
+        return "warning"
 
 
 class SimulateInput(BaseModel):
@@ -122,6 +192,17 @@ class ApplyPlanInput(BaseModel):
         return validate_slug(value, "draft_id")
 
 
+class RunRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=6, max_length=63)
+
+    @field_validator("run_id")
+    @classmethod
+    def _check_run_id(cls, value: str) -> str:
+        return validate_slug(value, "run_id")
+
+
 class ApplyResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -130,27 +211,62 @@ class ApplyResult(BaseModel):
     executed_steps: int
     highest_risk: str
     execution_mode: str = "desired_state_commit_only"
+    run_id: str | None = None
+    status: Literal["completed", "awaiting_dead_man_confirm"] = "completed"
+    dead_man_deadline: float | None = None
+
+
+@dataclass
+class _PendingDeadManRun:
+    run: ExecutionRun
+    draft: Draft
+    plan: ExecutionPlan
+    before_graph: TopologyGraph
+    profile_version: int | None
+    token_hash: str | None
+    forbid_actor_norm: str | None
+    executed_pairs: list[tuple[PlanStep, ApplySnapshot]]
+    driver_ctx: DriverContext
+    timer_task: asyncio.Task[None] | None = None
 
 
 class PlannerService(Service[PlannerConfig, PlannerState]):
     id = "planner"
     title = "Plan & Apply"
-    description = "Preflight simulator, cut-vertex reachability checks, topological DAG, and gated apply."
+    description = "Preflight simulator, cut-vertex reachability checks, topological DAG, live execution, and rollback."
     Config = PlannerConfig
     State = PlannerState
-    events = (PlanApplied,)
+    events = (PlanApplied, PlanRolledBack)
 
     def __init__(
         self,
         runtime: Runtime,
         topology: TopologyService,
         profiles: ProfilesService | None = None,
+        *,
+        driver_registry: LiveDriverRegistry | None = None,
+        driver_context: DriverContext | None = None,
     ) -> None:
         super().__init__(runtime)
         self._topology = topology
         self._profiles = profiles
+        self._drivers = driver_registry
+        self._base_driver_ctx = driver_context or DriverContext()
         self._applied_count = 0
+        self._active_run: ExecutionRun | None = None
+        self._recent_runs: list[ExecutionRun] = []
+        self._pending_dead_man: _PendingDeadManRun | None = None
         self._apply_lock = asyncio.Lock()
+
+    def _publish_state(self, *, last_plan: ExecutionPlan | None) -> None:
+        self.set_state(
+            PlannerState(
+                last_plan=last_plan,
+                applied_count=self._applied_count,
+                active_run=self._active_run,
+                recent_runs=list(self._recent_runs[-20:]),
+            )
+        )
 
     def _on_topology_changed(self, committed: object) -> None:
         del committed
@@ -164,20 +280,32 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             or current_draft.base_revision != last.base_revision
             or self._topology.committed.revision != last.committed_revision
         ):
-            self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
+            self._publish_state(last_plan=None)
 
     def _on_profiles_changed(self) -> None:
         if self.state.last_plan is not None:
-            self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
+            self._publish_state(last_plan=None)
 
     @override
     async def start(self) -> None:
         self._topology.listen(self._on_topology_changed)
         if self._profiles is not None:
             self._profiles.listen(self._on_profiles_changed)
-        self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
+        self._publish_state(last_plan=None)
 
-    async def _build_plan_fresh(self, draft_id: str) -> tuple[Draft, ExecutionPlan, int | None]:
+    @override
+    async def stop(self) -> None:
+        pending = self._pending_dead_man
+        if pending is not None and pending.timer_task is not None:
+            pending.timer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending.timer_task
+        self._pending_dead_man = None
+        if self._active_run is not None:
+            self._active_run = None
+            self._publish_state(last_plan=self.state.last_plan)
+
+    async def _build_plan_fresh(self, draft_id: str) -> tuple[TopologyGraph, Draft, ExecutionPlan, int | None]:
         committed_raw, drafts_raw, profiles_raw, mixins_raw, snap_ver = await self.runtime.db.read_planning_snapshot()
         committed = (
             TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
@@ -199,13 +327,113 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             profiles=profiles_map,
             mixins=mixins_map,
         )
-        return draft, plan, profile_version
+        return committed, draft, plan, profile_version
+
+    async def _build_driver_context(self) -> DriverContext:
+        enrolled_rows = await self.runtime.db.kv_all("enrolled_nodes")
+        pubkeys: dict[str, str] = {}
+        for node_id, raw in enrolled_rows.items():
+            if isinstance(raw, dict):
+                pk = raw.get("wireguard_public_key")
+                if isinstance(pk, str) and pk:
+                    pubkeys[node_id] = pk
+        return DriverContext(
+            secrets=self._base_driver_ctx.secrets,
+            cmd=self._base_driver_ctx.cmd,
+            http_client_factory=self._base_driver_ctx.http_client_factory,
+            timeout_s=self._base_driver_ctx.timeout_s,
+            verify_tls=self._base_driver_ctx.verify_tls,
+            enrolled_wg_pubkeys=pubkeys,
+        )
+
+    async def _rollback_executed_steps(
+        self,
+        executed_pairs: list[tuple[PlanStep, ApplySnapshot]],
+        before_graph: TopologyGraph,
+        driver_ctx: DriverContext,
+    ) -> list[StepOutcome]:
+        rollback_results: list[StepOutcome] = []
+        if self._drivers is None:
+            return rollback_results
+        for step, snap in reversed(executed_pairs):
+            driver = self._drivers.get(snap.driver_kind)
+            if driver is None:
+                continue
+            try:
+                outcome = await driver.rollback_step(step, snap, before_graph, driver_ctx)
+                rollback_results.append(outcome)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                rollback_results.append(
+                    StepOutcome(
+                        step_id=step.step_id,
+                        node_id=step.node_id,
+                        status="failed",
+                        detail=f"rollback error: {scrub_secrets_in_text(str(error))}",
+                    )
+                )
+        return rollback_results
+
+    async def _dead_man_watchdog(self, run_id: str, grace_s: float) -> None:
+        try:
+            await asyncio.sleep(grace_s)
+        except asyncio.CancelledError:
+            return
+        async with self._apply_lock:
+            pending = self._pending_dead_man
+            if pending is None or pending.run.run_id != run_id:
+                return
+            await self._finalize_rollback_locked(
+                pending,
+                reason=f"dead-man rollback timer expired after {grace_s:.0f}s without operator confirmation",
+                actor="dead-man-daemon",
+            )
+
+    async def _finalize_rollback_locked(
+        self,
+        pending: _PendingDeadManRun,
+        *,
+        reason: str,
+        actor: str,
+    ) -> ExecutionRun:
+        if pending.timer_task is not None and pending.timer_task is not asyncio.current_task():
+            pending.timer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending.timer_task
+        rollback_outcomes = await self._rollback_executed_steps(
+            pending.executed_pairs,
+            pending.before_graph,
+            pending.driver_ctx,
+        )
+        finished = pending.run.model_copy(
+            update={
+                "status": "rolled_back",
+                "finished_at": time.time(),
+                "rollback_reason": scrub_secrets_in_text(reason),
+                "step_results": [*pending.run.step_results, *rollback_outcomes],
+            }
+        )
+        self._pending_dead_man = None
+        self._active_run = None
+        self._recent_runs.append(finished)
+        self._publish_state(last_plan=self.state.last_plan)
+        self.publish(PlanRolledBack(run_id=finished.run_id, plan_id=finished.plan_id, reason=reason))
+        await self.runtime.record_audit(
+            actor=actor,
+            channel="system" if actor == "dead-man-daemon" else "api",
+            tier="full_operator",
+            action="planner.rollback-run",
+            summary=f"Rolled back run {finished.run_id} ({finished.plan_id}): {reason}",
+            outcome="rolled_back",
+        )
+        return finished
 
     @action(title="Run preflight plan", query=True, min_tier="read_only")
     async def simulate(self, request: SimulateInput) -> ExecutionPlan:
         """Simulate `fleet plan` against a staged draft without mutating live infrastructure."""
-        _draft, plan, _profile_version = await self._build_plan_fresh(request.draft_id)
-        self.set_state(PlannerState(last_plan=plan, applied_count=self._applied_count))
+        _committed, _draft, plan, _profile_version = await self._build_plan_fresh(request.draft_id)
+        self._publish_state(last_plan=plan)
         return plan
 
     @staticmethod
@@ -237,7 +465,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             raise ActionError(
                 "human approval tokens must be minted interactively from UI or CLI, never MCP", status=403
             )
-        _draft, plan, _profile_version = await self._build_plan_fresh(request.draft_id)
+        _committed, _draft, plan, _profile_version = await self._build_plan_fresh(request.draft_id)
         self._assert_reviewed_plan(
             plan,
             expected_topology_hash=request.expected_topology_hash,
@@ -291,9 +519,16 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
 
     @action(title="Apply staged draft", confirm=True, min_tier="apply_safe")
     async def apply(self, request: ApplyPlanInput) -> ApplyResult:
-        """Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit."""
+        """Validate preflight invariants, verify reviewed hash and approval gates, and apply (or arm dead-man timer)."""
         async with self._apply_lock:
-            draft, plan, profile_version = await self._build_plan_fresh(request.draft_id)
+            if self._pending_dead_man is not None:
+                raise ActionError(
+                    f"live execution run {self._pending_dead_man.run.run_id!r} is awaiting dead-man confirmation; "
+                    "confirm or roll back before starting another apply",
+                    status=409,
+                )
+            committed_before, draft, plan, profile_version = await self._build_plan_fresh(request.draft_id)
+            before_graph = committed_before.model_copy(deep=True)
             self._assert_reviewed_plan(
                 plan,
                 expected_topology_hash=request.expected_topology_hash,
@@ -333,25 +568,300 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 if ctx is not None and ctx.channel == "mcp":
                     forbid_actor_norm = ctx.actor.strip().lower()
 
-            committed = await self._topology.commit_draft(
-                draft.draft_id,
-                expected_revision=plan.committed_revision,
-                expected_graph=draft.graph,
-                expected_topology_hash=plan.topology_hash,
-                expected_profile_version=profile_version,
-                approval_token_hash=token_hash,
-                approval_plan_id=plan.plan_id,
-                forbid_actor_norm=forbid_actor_norm,
-            )
+            if self.config.execution_mode == "desired_state_commit_only":
+                committed = await self._topology.commit_draft(
+                    draft.draft_id,
+                    expected_revision=plan.committed_revision,
+                    expected_graph=draft.graph,
+                    expected_topology_hash=plan.topology_hash,
+                    expected_profile_version=profile_version,
+                    approval_token_hash=token_hash,
+                    approval_plan_id=plan.plan_id,
+                    forbid_actor_norm=forbid_actor_norm,
+                )
+                steps = len(all_steps)
+                self._applied_count += 1
+                self._publish_state(last_plan=None)
+                self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=steps))
+                return ApplyResult(
+                    plan_id=plan.plan_id,
+                    new_revision=committed.revision,
+                    executed_steps=steps,
+                    highest_risk=plan.highest_risk,
+                    execution_mode="desired_state_commit_only",
+                )
 
-            steps = len(all_steps)
+            # Phase 2 live driver execution mode with pre-change snapshots and dead-man rollback
+            if self._drivers is None:
+                raise ActionError("live driver registry is not configured", status=503)
+            if token_hash is not None:
+                try:
+                    await self.runtime.db.consume_approval_atomic(
+                        approval_token_hash=token_hash,
+                        approval_plan_id=plan.plan_id,
+                        approval_topology_hash=plan.topology_hash,
+                        forbid_actor_norm=forbid_actor_norm,
+                        now=time.time(),
+                    )
+                except ApprovalConsumedError as error:
+                    raise ActionError(str(error), status=403) from error
+            run_id = f"run-{secrets.token_hex(6)}"
+            now = time.time()
+            driver_ctx = await self._build_driver_context()
+            step_results: list[StepOutcome] = []
+            executed_pairs: list[tuple[PlanStep, ApplySnapshot]] = []
+            self._active_run = ExecutionRun(
+                run_id=run_id,
+                plan_id=plan.plan_id,
+                draft_id=draft.draft_id,
+                execution_mode="live_driver_apply",
+                status="running",
+                started_at=now,
+                step_results=[],
+            )
+            self._publish_state(last_plan=self.state.last_plan)
+
+            before_nodes = before_graph.node_map()
+            after_nodes = draft.graph.node_map()
+            for step in all_steps:
+                if step.node_kind == "rack":
+                    step_results.append(
+                        StepOutcome(
+                            step_id=step.step_id,
+                            node_id=step.node_id,
+                            status="skipped",
+                            detail="Desired-state only step for rack",
+                        )
+                    )
+                    continue
+                driver = self._drivers.get(step.node_kind)
+                if driver is None or not driver.supports_apply:
+                    step_results.append(
+                        StepOutcome(
+                            step_id=step.step_id,
+                            node_id=step.node_id,
+                            status="skipped",
+                            detail=f"Desired-state only step for {step.node_kind}",
+                        )
+                    )
+                    continue
+                before_node = before_nodes.get(step.node_id)
+                after_node = after_nodes.get(step.node_id)
+                should_snapshot = (
+                    before_node is not None
+                    and before_node.lifecycle == "live"
+                    and (after_node is None or after_node.lifecycle != "planned")
+                )
+                try:
+                    snap = (
+                        await driver.snapshot(before_node, before_graph, driver_ctx)
+                        if should_snapshot and before_node is not None
+                        else ApplySnapshot(node_id=step.node_id, driver_kind=step.node_kind)
+                    )
+                    outcome = await driver.apply_step(step, before_graph, draft.graph, driver_ctx)
+                    step_results.append(outcome)
+                    if outcome.status == "ok":
+                        executed_pairs.append((step, snap))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    err_msg = scrub_secrets_in_text(str(error))
+                    step_results.append(
+                        StepOutcome(step_id=step.step_id, node_id=step.node_id, status="failed", detail=err_msg)
+                    )
+                    rb_outcomes = await self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx)
+                    failed_run = ExecutionRun(
+                        run_id=run_id,
+                        plan_id=plan.plan_id,
+                        draft_id=draft.draft_id,
+                        execution_mode="live_driver_apply",
+                        status="rolled_back",
+                        started_at=now,
+                        finished_at=time.time(),
+                        step_results=[*step_results, *rb_outcomes],
+                        rollback_reason=f"step {step.step_id} failed: {err_msg}",
+                    )
+                    self._active_run = None
+                    self._recent_runs.append(failed_run)
+                    self._publish_state(last_plan=self.state.last_plan)
+                    self.publish(
+                        PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason=f"step {step.step_id} failed")
+                    )
+                    raise ActionError(
+                        f"live apply failed at {step.step_id} and rolled back {len(executed_pairs)} prior step(s): "
+                        f"{err_msg}",
+                        status=502,
+                    ) from error
+
+            needs_dead_man = any(
+                step.rollback is not None and step.rollback.strategy == "deadman_revert" for step in all_steps
+            )
+            if needs_dead_man:
+                grace_s = float(self.config.dead_man_grace_s)
+                deadline = time.time() + grace_s
+                armed_run = ExecutionRun(
+                    run_id=run_id,
+                    plan_id=plan.plan_id,
+                    draft_id=draft.draft_id,
+                    execution_mode="live_driver_apply",
+                    status="awaiting_dead_man_confirm",
+                    started_at=now,
+                    dead_man_deadline=deadline,
+                    step_results=step_results,
+                )
+                pending = _PendingDeadManRun(
+                    run=armed_run,
+                    draft=draft,
+                    plan=plan,
+                    before_graph=before_graph,
+                    profile_version=profile_version,
+                    token_hash=None,
+                    forbid_actor_norm=None,
+                    executed_pairs=executed_pairs,
+                    driver_ctx=driver_ctx,
+                )
+                pending.timer_task = asyncio.create_task(self._dead_man_watchdog(run_id, grace_s))
+                self._pending_dead_man = pending
+                self._active_run = armed_run
+                self._publish_state(last_plan=self.state.last_plan)
+                return ApplyResult(
+                    plan_id=plan.plan_id,
+                    new_revision=plan.committed_revision,
+                    executed_steps=len(step_results),
+                    highest_risk=plan.highest_risk,
+                    execution_mode="live_driver_apply",
+                    run_id=run_id,
+                    status="awaiting_dead_man_confirm",
+                    dead_man_deadline=deadline,
+                )
+
+            try:
+                committed = await self._topology.commit_draft(
+                    draft.draft_id,
+                    expected_revision=plan.committed_revision,
+                    expected_graph=draft.graph,
+                    expected_topology_hash=plan.topology_hash,
+                    expected_profile_version=profile_version,
+                )
+            except ActionError as error:
+                rb_outcomes = await self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx)
+                failed_run = ExecutionRun(
+                    run_id=run_id,
+                    plan_id=plan.plan_id,
+                    draft_id=draft.draft_id,
+                    execution_mode="live_driver_apply",
+                    status="rolled_back",
+                    started_at=now,
+                    finished_at=time.time(),
+                    step_results=[*step_results, *rb_outcomes],
+                    rollback_reason=f"commit conflict: {scrub_secrets_in_text(error.message)}",
+                )
+                self._active_run = None
+                self._recent_runs.append(failed_run)
+                self._publish_state(last_plan=self.state.last_plan)
+                self.publish(PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason="commit conflict"))
+                raise
+            done_run = ExecutionRun(
+                run_id=run_id,
+                plan_id=plan.plan_id,
+                draft_id=draft.draft_id,
+                execution_mode="live_driver_apply",
+                status="completed",
+                started_at=now,
+                finished_at=time.time(),
+                step_results=step_results,
+            )
             self._applied_count += 1
-            # Clear last_plan after apply so reusing the same draft_id never resurrects an applied plan.
-            self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
-            self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=steps))
+            self._active_run = None
+            self._recent_runs.append(done_run)
+            self._publish_state(last_plan=None)
+            self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=len(step_results)))
             return ApplyResult(
                 plan_id=plan.plan_id,
                 new_revision=committed.revision,
-                executed_steps=steps,
+                executed_steps=len(step_results),
                 highest_risk=plan.highest_risk,
+                execution_mode="live_driver_apply",
+                run_id=run_id,
+                status="completed",
+            )
+
+    @action(title="Confirm dead-man run & commit", confirm=True, min_tier="full_operator", interactive_only=True)
+    async def confirm_run(self, request: RunRef) -> ApplyResult:
+        """Confirm operator reachability after a control_plane_critical live apply, disarming auto-rollback."""
+        async with self._apply_lock:
+            pending = self._pending_dead_man
+            if pending is None or pending.run.run_id != request.run_id:
+                raise ActionError(f"no armed dead-man run matching {request.run_id!r}", status=404)
+            if pending.timer_task is not None:
+                pending.timer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending.timer_task
+            try:
+                committed = await self._topology.commit_draft(
+                    pending.draft.draft_id,
+                    expected_revision=pending.plan.committed_revision,
+                    expected_graph=pending.draft.graph,
+                    expected_topology_hash=pending.plan.topology_hash,
+                    expected_profile_version=pending.profile_version,
+                    approval_token_hash=pending.token_hash,
+                    approval_plan_id=pending.plan.plan_id,
+                    forbid_actor_norm=pending.forbid_actor_norm,
+                )
+            except ActionError as error:
+                await self._finalize_rollback_locked(
+                    pending,
+                    reason=f"commit failed during confirmation: {scrub_secrets_in_text(error.message)}",
+                    actor="dead-man-daemon",
+                )
+                raise
+            confirmed_at = time.time()
+            completed = pending.run.model_copy(
+                update={
+                    "status": "completed",
+                    "finished_at": confirmed_at,
+                    "dead_man_confirmed_at": confirmed_at,
+                }
+            )
+            self._pending_dead_man = None
+            self._active_run = None
+            self._applied_count += 1
+            self._recent_runs.append(completed)
+            self._publish_state(last_plan=None)
+            self.publish(
+                PlanApplied(
+                    plan_id=pending.plan.plan_id,
+                    revision=committed.revision,
+                    steps=len(completed.step_results),
+                )
+            )
+            return ApplyResult(
+                plan_id=pending.plan.plan_id,
+                new_revision=committed.revision,
+                executed_steps=len(completed.step_results),
+                highest_risk=pending.plan.highest_risk,
+                execution_mode="live_driver_apply",
+                run_id=completed.run_id,
+                status="completed",
+            )
+
+    @action(
+        title="Roll back armed dead-man run",
+        danger=True,
+        confirm=True,
+        min_tier="full_operator",
+        interactive_only=True,
+    )
+    async def rollback_run(self, request: RunRef) -> ExecutionRun:
+        """Immediately execute reverse-order driver rollbacks for an armed dead-man run."""
+        async with self._apply_lock:
+            pending = self._pending_dead_man
+            if pending is None or pending.run.run_id != request.run_id:
+                raise ActionError(f"no armed dead-man run matching {request.run_id!r}", status=404)
+            ctx = current_invocation()
+            actor = ctx.actor if ctx is not None else "operator"
+            return await self._finalize_rollback_locked(
+                pending,
+                reason="operator requested manual rollback",
+                actor=actor,
             )

@@ -587,6 +587,9 @@ describe("WebSocket sync, concurrent saves, and workflow resilience", () => {
           highest_risk: "low",
           plan_id: "plan-low-1",
           execution_mode: "desired_state_commit_only",
+          run_id: null,
+          status: "completed",
+          dead_man_deadline: null,
         })}
       />,
     );
@@ -1336,6 +1339,9 @@ describe("WebSocket sync, concurrent saves, and workflow resilience", () => {
           executed_steps: 1,
           highest_risk: "high",
           execution_mode: "desired_state_commit_only",
+          run_id: null,
+          status: "completed",
+          dead_man_deadline: null,
         })}
       />,
     );

@@ -1,4 +1,4 @@
-import { ExternalLink, Power, Search } from "lucide-react";
+import { ExternalLink, Power, RefreshCw, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { type ServiceCard, safeHttpUrl } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
@@ -16,13 +16,18 @@ export function DashboardView({
   cards,
   categories,
   onToggle,
+  onProbeFleet,
 }: {
   cards: ServiceCard[];
   categories: string[];
   onToggle: (nodeId: string, enabled: boolean) => void;
+  onProbeFleet?: () => Promise<void>;
 }) {
   const [query, setQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
+  const [probing, setProbing] = useState(false);
+  const [probeStatus, setProbeStatus] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -50,21 +55,62 @@ export function DashboardView({
             plan tools.
           </p>
         </div>
-        <label className="relative flex items-center">
-          <Search
-            aria-hidden
-            className="pointer-events-none absolute left-2.5 h-4 w-4 text-[var(--fleet-muted)]"
-          />
-          <input
-            type="search"
-            aria-label="Filter services"
-            placeholder="Filter services..."
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            className="w-64 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] py-1.5 pr-3 pl-8 text-sm text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
-          />
-        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="relative flex items-center">
+            <Search
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 h-4 w-4 text-[var(--fleet-muted)]"
+            />
+            <input
+              type="search"
+              aria-label="Filter services"
+              placeholder="Filter services..."
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              className="w-60 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] py-1.5 pr-3 pl-8 text-sm text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+            />
+          </label>
+          {onProbeFleet ? (
+            <button
+              type="button"
+              disabled={probing}
+              onClick={() => {
+                setProbeError(null);
+                setProbeStatus(null);
+                setProbing(true);
+                void onProbeFleet()
+                  .then(() => setProbeStatus("Live fleet observations refreshed."))
+                  .catch((err: unknown) => setProbeError(String(err)))
+                  .finally(() => setProbing(false));
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-3 py-1.5 text-xs font-medium text-[var(--fleet-text)] transition-colors duration-150 hover:border-slate-400 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:border-zinc-600"
+            >
+              <RefreshCw
+                aria-hidden
+                className={probing ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
+              />
+              <span>{probing ? "Probing..." : "Probe fleet"}</span>
+            </button>
+          ) : null}
+        </div>
       </div>
+
+      {probeError ? (
+        <div
+          role="alert"
+          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
+        >
+          {probeError}
+        </div>
+      ) : null}
+      {probeStatus ? (
+        <div
+          role="status"
+          className="rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs text-[var(--fleet-good-text)]"
+        >
+          {probeStatus}
+        </div>
+      ) : null}
 
       <fieldset className="m-0 flex flex-wrap gap-2 border-0 p-0" aria-label="Service categories">
         {["all", ...categories].map((category) => {

@@ -17944,6 +17944,110 @@
       {
         "confirm": false,
         "danger": false,
+        "description": "Clone a source TrueNAS blade's profile, mixins, and ZFS layout into target rack bays as a staged draft.",
+        "id": "clone-blade",
+        "input_schema": {
+          "$defs": {
+            "BladeBayTarget": {
+              "additionalProperties": false,
+              "properties": {
+                "col": {
+                  "maximum": 8,
+                  "minimum": 1,
+                  "title": "Col",
+                  "type": "integer"
+                },
+                "row": {
+                  "maximum": 8,
+                  "minimum": 1,
+                  "title": "Row",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "row",
+                "col"
+              ],
+              "title": "BladeBayTarget",
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "properties": {
+            "draft_id": {
+              "maxLength": 63,
+              "title": "Draft Id",
+              "type": "string",
+              "x-ui": {
+                "placeholder": "clone-truenas-blades"
+              }
+            },
+            "source_node_id": {
+              "default": "truenas-r1-c1",
+              "maxLength": 63,
+              "title": "Source Node Id",
+              "type": "string",
+              "x-ui": {
+                "bind": "node"
+              }
+            },
+            "target_bays": {
+              "items": {
+                "$ref": "#/$defs/BladeBayTarget"
+              },
+              "title": "Target Bays",
+              "type": "array",
+              "x-ui": {
+                "help": "Target (row, col) bays; empty clones into all other bays in the chassis."
+              }
+            }
+          },
+          "required": [
+            "draft_id"
+          ],
+          "title": "CloneBladeInput",
+          "type": "object"
+        },
+        "interactive_only": false,
+        "min_tier": "plan_only",
+        "output_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "cloned_node_ids": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Cloned Node Ids",
+              "type": "array"
+            },
+            "draft_id": {
+              "title": "Draft Id",
+              "type": "string"
+            },
+            "source_node_id": {
+              "title": "Source Node Id",
+              "type": "string"
+            },
+            "topology_hash": {
+              "title": "Topology Hash",
+              "type": "string"
+            }
+          },
+          "required": [
+            "draft_id",
+            "source_node_id",
+            "cloned_node_ids",
+            "topology_hash"
+          ],
+          "title": "CloneBladeResult",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Clone TrueNAS blade to planned bays"
+      },
+      {
+        "confirm": false,
+        "danger": false,
         "description": "Render a dry-run USB provisioning bundle with a synthetic preview ticket (mints no token).",
         "id": "preview-usb-bundle",
         "input_schema": {
@@ -18840,7 +18944,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit.",
+        "description": "Validate preflight invariants, verify reviewed hash and approval gates, and apply (or arm dead-man timer).",
         "id": "apply",
         "input_schema": {
           "additionalProperties": false,
@@ -18909,6 +19013,18 @@
         "output_schema": {
           "additionalProperties": false,
           "properties": {
+            "dead_man_deadline": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dead Man Deadline"
+            },
             "executed_steps": {
               "title": "Executed Steps",
               "type": "integer"
@@ -18929,6 +19045,27 @@
             "plan_id": {
               "title": "Plan Id",
               "type": "string"
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Id"
+            },
+            "status": {
+              "default": "completed",
+              "enum": [
+                "completed",
+                "awaiting_dead_man_confirm"
+              ],
+              "title": "Status",
+              "type": "string"
             }
           },
           "required": [
@@ -18942,6 +19079,99 @@
         },
         "query": false,
         "title": "Apply staged draft"
+      },
+      {
+        "confirm": true,
+        "danger": false,
+        "description": "Confirm operator reachability after a control_plane_critical live apply, disarming auto-rollback.",
+        "id": "confirm-run",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "run_id": {
+              "maxLength": 63,
+              "minLength": 6,
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id"
+          ],
+          "title": "RunRef",
+          "type": "object"
+        },
+        "interactive_only": true,
+        "min_tier": "full_operator",
+        "output_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "dead_man_deadline": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dead Man Deadline"
+            },
+            "executed_steps": {
+              "title": "Executed Steps",
+              "type": "integer"
+            },
+            "execution_mode": {
+              "default": "desired_state_commit_only",
+              "title": "Execution Mode",
+              "type": "string"
+            },
+            "highest_risk": {
+              "title": "Highest Risk",
+              "type": "string"
+            },
+            "new_revision": {
+              "title": "New Revision",
+              "type": "integer"
+            },
+            "plan_id": {
+              "title": "Plan Id",
+              "type": "string"
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Run Id"
+            },
+            "status": {
+              "default": "completed",
+              "enum": [
+                "completed",
+                "awaiting_dead_man_confirm"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "plan_id",
+            "new_revision",
+            "executed_steps",
+            "highest_risk"
+          ],
+          "title": "ApplyResult",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Confirm dead-man run & commit"
       },
       {
         "confirm": true,
@@ -19031,6 +19261,216 @@
         },
         "query": false,
         "title": "Approve critical plan"
+      },
+      {
+        "confirm": true,
+        "danger": true,
+        "description": "Immediately execute reverse-order driver rollbacks for an armed dead-man run.",
+        "id": "rollback-run",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "run_id": {
+              "maxLength": 63,
+              "minLength": 6,
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id"
+          ],
+          "title": "RunRef",
+          "type": "object"
+        },
+        "interactive_only": true,
+        "min_tier": "full_operator",
+        "output_schema": {
+          "$defs": {
+            "StepOutcome": {
+              "additionalProperties": false,
+              "description": "Result of executing or rolling back one planned step through a live driver.",
+              "properties": {
+                "changes": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Changes",
+                  "type": "array"
+                },
+                "detail": {
+                  "title": "Detail",
+                  "type": "string"
+                },
+                "duration_ms": {
+                  "default": 0,
+                  "title": "Duration Ms",
+                  "type": "integer"
+                },
+                "node_id": {
+                  "title": "Node Id",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "ok",
+                    "skipped",
+                    "failed",
+                    "rolled_back"
+                  ],
+                  "title": "Status",
+                  "type": "string"
+                },
+                "step_id": {
+                  "title": "Step Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step_id",
+                "node_id",
+                "status",
+                "detail"
+              ],
+              "title": "StepOutcome",
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Telemetry record for one live driver apply execution (including dead-man rollback state).",
+          "properties": {
+            "dead_man_confirmed_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dead Man Confirmed At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "dead_man_deadline": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dead Man Deadline",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "draft_id": {
+              "title": "Draft Id",
+              "type": "string"
+            },
+            "execution_mode": {
+              "enum": [
+                "desired_state_commit_only",
+                "live_driver_apply"
+              ],
+              "title": "Execution Mode",
+              "type": "string"
+            },
+            "finished_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Finished At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "plan_id": {
+              "title": "Plan Id",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "rollback_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Rollback Reason"
+            },
+            "run_id": {
+              "title": "Run Id",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "started_at": {
+              "title": "Started At",
+              "type": "number",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "status": {
+              "enum": [
+                "running",
+                "awaiting_dead_man_confirm",
+                "completed",
+                "rolled_back",
+                "failed"
+              ],
+              "title": "Status",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "awaiting_dead_man_confirm": "warn",
+                  "completed": "good",
+                  "failed": "bad",
+                  "rolled_back": "warn",
+                  "running": "info"
+                }
+              }
+            },
+            "step_results": {
+              "items": {
+                "$ref": "#/$defs/StepOutcome"
+              },
+              "title": "Step Results",
+              "type": "array"
+            }
+          },
+          "required": [
+            "run_id",
+            "plan_id",
+            "draft_id",
+            "execution_mode",
+            "status",
+            "started_at"
+          ],
+          "title": "ExecutionRun",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Roll back armed dead-man run"
       },
       {
         "confirm": false,
@@ -19481,12 +19921,36 @@
             "help": "Lifetime of human approval tokens for critical plans.",
             "widget": "duration"
           }
+        },
+        "dead_man_grace_s": {
+          "default": 120,
+          "maximum": 600,
+          "minimum": 1,
+          "title": "Dead Man Grace S",
+          "type": "integer",
+          "x-ui": {
+            "help": "Seconds to confirm operator reachability after control_plane_critical live changes before auto-rollback.",
+            "widget": "duration"
+          }
+        },
+        "execution_mode": {
+          "default": "desired_state_commit_only",
+          "enum": [
+            "desired_state_commit_only",
+            "live_driver_apply"
+          ],
+          "title": "Execution Mode",
+          "type": "string",
+          "x-ui": {
+            "help": "desired_state_commit_only updates desired state; live_driver_apply executes steps against drivers.",
+            "widget": "select"
+          }
         }
       },
       "title": "PlannerConfig",
       "type": "object"
     },
-    "description": "Preflight simulator, cut-vertex reachability checks, topological DAG, and gated apply.",
+    "description": "Preflight simulator, cut-vertex reachability checks, topological DAG, live execution, and rollback.",
     "events": [
       {
         "schema": {
@@ -19525,6 +19989,44 @@
           "type": "object"
         },
         "type": "planner.applied"
+      },
+      {
+        "schema": {
+          "properties": {
+            "node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Node Id"
+            },
+            "plan_id": {
+              "title": "Plan Id",
+              "type": "string"
+            },
+            "reason": {
+              "title": "Reason",
+              "type": "string"
+            },
+            "run_id": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "plan_id",
+            "reason"
+          ],
+          "title": "PlanRolledBack",
+          "type": "object"
+        },
+        "type": "planner.rolled_back"
       }
     ],
     "id": "planner",
@@ -19650,6 +20152,140 @@
             "highest_risk"
           ],
           "title": "ExecutionPlan",
+          "type": "object"
+        },
+        "ExecutionRun": {
+          "additionalProperties": false,
+          "description": "Telemetry record for one live driver apply execution (including dead-man rollback state).",
+          "properties": {
+            "dead_man_confirmed_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dead Man Confirmed At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "dead_man_deadline": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Dead Man Deadline",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "draft_id": {
+              "title": "Draft Id",
+              "type": "string"
+            },
+            "execution_mode": {
+              "enum": [
+                "desired_state_commit_only",
+                "live_driver_apply"
+              ],
+              "title": "Execution Mode",
+              "type": "string"
+            },
+            "finished_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Finished At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "plan_id": {
+              "title": "Plan Id",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "rollback_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Rollback Reason"
+            },
+            "run_id": {
+              "title": "Run Id",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "started_at": {
+              "title": "Started At",
+              "type": "number",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "status": {
+              "enum": [
+                "running",
+                "awaiting_dead_man_confirm",
+                "completed",
+                "rolled_back",
+                "failed"
+              ],
+              "title": "Status",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "awaiting_dead_man_confirm": "warn",
+                  "completed": "good",
+                  "failed": "bad",
+                  "rolled_back": "warn",
+                  "running": "info"
+                }
+              }
+            },
+            "step_results": {
+              "items": {
+                "$ref": "#/$defs/StepOutcome"
+              },
+              "title": "Step Results",
+              "type": "array"
+            }
+          },
+          "required": [
+            "run_id",
+            "plan_id",
+            "draft_id",
+            "execution_mode",
+            "status",
+            "started_at"
+          ],
+          "title": "ExecutionRun",
           "type": "object"
         },
         "FieldChange": {
@@ -19902,6 +20538,54 @@
           "title": "RollbackSpec",
           "type": "object"
         },
+        "StepOutcome": {
+          "additionalProperties": false,
+          "description": "Result of executing or rolling back one planned step through a live driver.",
+          "properties": {
+            "changes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Changes",
+              "type": "array"
+            },
+            "detail": {
+              "title": "Detail",
+              "type": "string"
+            },
+            "duration_ms": {
+              "default": 0,
+              "title": "Duration Ms",
+              "type": "integer"
+            },
+            "node_id": {
+              "title": "Node Id",
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "ok",
+                "skipped",
+                "failed",
+                "rolled_back"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "step_id": {
+              "title": "Step Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step_id",
+            "node_id",
+            "status",
+            "detail"
+          ],
+          "title": "StepOutcome",
+          "type": "object"
+        },
         "VerificationSpec": {
           "additionalProperties": false,
           "properties": {
@@ -19937,6 +20621,17 @@
         }
       },
       "properties": {
+        "active_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutionRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "applied_count": {
           "default": 0,
           "title": "Applied Count",
@@ -19952,6 +20647,13 @@
             }
           ],
           "default": null
+        },
+        "recent_runs": {
+          "items": {
+            "$ref": "#/$defs/ExecutionRun"
+          },
+          "title": "Recent Runs",
+          "type": "array"
         }
       },
       "title": "PlannerState",
@@ -21825,7 +22527,224 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Observe local host telemetry and scan configured directories for forge.project.toml services.",
+        "description": "Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps).",
+        "id": "probe-fleet",
+        "input_schema": {
+          "description": "Empty action input model.",
+          "properties": {},
+          "title": "NoInput",
+          "type": "object"
+        },
+        "interactive_only": false,
+        "min_tier": "plan_only",
+        "output_schema": {
+          "$defs": {
+            "DiscoveredService": {
+              "additionalProperties": false,
+              "description": "One app or service found during read-only inventory discovery.",
+              "properties": {
+                "category": {
+                  "title": "Category",
+                  "type": "string"
+                },
+                "forge_project_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Forge Project Id"
+                },
+                "health_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Health Path"
+                },
+                "host_node_id": {
+                  "title": "Host Node Id",
+                  "type": "string"
+                },
+                "label": {
+                  "title": "Label",
+                  "type": "string"
+                },
+                "launch_url": {
+                  "title": "Launch Url",
+                  "type": "string"
+                },
+                "port": {
+                  "title": "Port",
+                  "type": "integer"
+                },
+                "runtime": {
+                  "enum": [
+                    "forge_project",
+                    "external"
+                  ],
+                  "title": "Runtime",
+                  "type": "string"
+                },
+                "source_path": {
+                  "title": "Source Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "path"
+                  }
+                },
+                "suggested_id": {
+                  "title": "Suggested Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "suggested_id",
+                "label",
+                "host_node_id",
+                "category",
+                "runtime",
+                "port",
+                "launch_url",
+                "source_path"
+              ],
+              "title": "DiscoveredService",
+              "type": "object"
+            },
+            "JsonValue": {},
+            "NodeObservation": {
+              "additionalProperties": false,
+              "description": "Latest observed live state for one fleet node.",
+              "properties": {
+                "detail": {
+                  "default": "",
+                  "title": "Detail",
+                  "type": "string"
+                },
+                "listening_ports": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "title": "Listening Ports",
+                  "type": "array"
+                },
+                "metrics": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/JsonValue"
+                  },
+                  "title": "Metrics",
+                  "type": "object"
+                },
+                "node_id": {
+                  "title": "Node Id",
+                  "type": "string"
+                },
+                "observed_at": {
+                  "title": "Observed At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "online",
+                    "degraded",
+                    "offline",
+                    "planned",
+                    "unknown"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "degraded": "warn",
+                      "offline": "bad",
+                      "online": "good",
+                      "planned": "info",
+                      "unknown": "neutral"
+                    }
+                  }
+                }
+              },
+              "required": [
+                "node_id",
+                "status",
+                "observed_at"
+              ],
+              "title": "NodeObservation",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "discovered_services": {
+              "items": {
+                "$ref": "#/$defs/DiscoveredService"
+              },
+              "title": "Discovered Services",
+              "type": "array"
+            },
+            "last_scanned_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Scanned At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "local_observation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NodeObservation"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "node_observations": {
+              "additionalProperties": {
+                "$ref": "#/$defs/NodeObservation"
+              },
+              "title": "Node Observations",
+              "type": "object"
+            },
+            "scan_warnings": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Scan Warnings",
+              "type": "array"
+            }
+          },
+          "title": "InventoryState",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Probe live fleet drivers"
+      },
+      {
+        "confirm": false,
+        "danger": false,
+        "description": "Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots.",
         "id": "scan",
         "input_schema": {
           "description": "Empty action input model.",
@@ -22018,6 +22937,13 @@
               ],
               "default": null
             },
+            "node_observations": {
+              "additionalProperties": {
+                "$ref": "#/$defs/NodeObservation"
+              },
+              "title": "Node Observations",
+              "type": "object"
+            },
             "scan_warnings": {
               "items": {
                 "type": "string"
@@ -22036,6 +22962,15 @@
     "config_schema": {
       "additionalProperties": false,
       "properties": {
+        "enable_remote_probes": {
+          "default": false,
+          "title": "Enable Remote Probes",
+          "type": "boolean",
+          "x-ui": {
+            "help": "Probe live remote nodes (TrueNAS, Pi-hole, UniFi, IPMI, Caddy, WireGuard, apps) during scans.",
+            "widget": "toggle"
+          }
+        },
         "forge_scan_roots": {
           "items": {
             "type": "string"
@@ -22246,6 +23181,13 @@
           ],
           "default": null
         },
+        "node_observations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NodeObservation"
+          },
+          "title": "Node Observations",
+          "type": "object"
+        },
         "scan_warnings": {
           "items": {
             "type": "string"
@@ -22264,7 +23206,7 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Return every registered driver descriptor with its config JSON Schema and sockets.",
+        "description": "Return every registered driver descriptor with its config JSON Schema, sockets, and edge schemas.",
         "id": "catalog",
         "input_schema": {
           "description": "Empty action input model.",
@@ -22426,6 +23368,28 @@
               },
               "title": "Drivers",
               "type": "array"
+            },
+            "edge_schemas": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              "propertyNames": {
+                "enum": [
+                  "ethernet",
+                  "manages_bmc",
+                  "dns_record",
+                  "http_upstream",
+                  "auth_policy",
+                  "wireguard_peer",
+                  "hosts_workload",
+                  "depends_on"
+                ]
+              },
+              "title": "Edge Schemas",
+              "type": "object"
             }
           },
           "title": "DriversState",
@@ -22596,6 +23560,28 @@
           },
           "title": "Drivers",
           "type": "array"
+        },
+        "edge_schemas": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          "propertyNames": {
+            "enum": [
+              "ethernet",
+              "manages_bmc",
+              "dns_record",
+              "http_upstream",
+              "auth_policy",
+              "wireguard_peer",
+              "hosts_workload",
+              "depends_on"
+            ]
+          },
+          "title": "Edge Schemas",
+          "type": "object"
         }
       },
       "title": "DriversState",

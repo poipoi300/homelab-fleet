@@ -1,5 +1,12 @@
-import { useState } from "react";
-import type { ApplyResult, ApprovalReceipt, Draft, ExecutionPlan } from "@/api/client";
+import { useEffect, useState } from "react";
+import type {
+  ApplyResult,
+  ApprovalReceipt,
+  Draft,
+  ExecutionPlan,
+  ExecutionRun,
+  StepOutcome,
+} from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 import type { Tone } from "@/schema/schema";
 
@@ -10,10 +17,27 @@ const RISK_TONE: Record<ExecutionPlan["highest_risk"], Tone> = {
   control_plane_critical: "bad",
 };
 
+const RUN_STATUS_TONE: Record<ExecutionRun["status"], Tone> = {
+  running: "info",
+  awaiting_dead_man_confirm: "warn",
+  completed: "good",
+  rolled_back: "warn",
+  failed: "bad",
+};
+
+const STEP_STATUS_TONE: Record<StepOutcome["status"], Tone> = {
+  ok: "good",
+  skipped: "neutral",
+  rolled_back: "warn",
+  failed: "bad",
+};
+
 export function PlanView({
   drafts,
   committedRevision,
   lastPlan,
+  activeRun = null,
+  recentRuns = [],
   plansByDraft = {},
   staleDraftIds = [],
   receiptsByDraft,
@@ -21,10 +45,14 @@ export function PlanView({
   onSimulate,
   onMintApproval,
   onApply,
+  onConfirmRun,
+  onRollbackRun,
 }: {
   drafts: Draft[];
   committedRevision?: number;
   lastPlan: ExecutionPlan | null;
+  activeRun?: ExecutionRun | null;
+  recentRuns?: ExecutionRun[];
   plansByDraft?: Record<string, ExecutionPlan>;
   staleDraftIds?: string[];
   receiptsByDraft?: Record<string, ApprovalReceipt>;
@@ -41,6 +69,8 @@ export function PlanView({
     expectedPlanId: string,
     approvalToken?: string,
   ) => Promise<ApplyResult>;
+  onConfirmRun?: (runId: string) => Promise<ApplyResult>;
+  onRollbackRun?: (runId: string) => Promise<ExecutionRun>;
 }) {
   const [newDraftId, setNewDraftId] = useState("");
   const [newTitle, setNewTitle] = useState("");
@@ -50,6 +80,22 @@ export function PlanView({
   const [localReceipts, setLocalReceipts] = useState<Record<string, ApprovalReceipt>>({});
   const [applyBanner, setApplyBanner] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
+  const [runActionBusy, setRunActionBusy] = useState(false);
+  const [nowEpochS, setNowEpochS] = useState<number>(() => Date.now() / 1000);
+
+  useEffect(() => {
+    if (activeRun?.status !== "awaiting_dead_man_confirm") return;
+    setNowEpochS(Date.now() / 1000);
+    const timer = setInterval(() => {
+      setNowEpochS(Date.now() / 1000);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeRun]);
+
+  const deadManRemainingS =
+    activeRun?.dead_man_deadline != null
+      ? Math.max(0, Math.ceil(activeRun.dead_man_deadline - nowEpochS))
+      : null;
 
   const selectedDraft = selectedDraftId
     ? (drafts.find((draft) => draft.draft_id === selectedDraftId) ?? null)
@@ -159,6 +205,100 @@ export function PlanView({
         >
           {applyBanner}
         </div>
+      ) : null}
+
+      {activeRun ? (
+        <section
+          aria-label="Live execution run"
+          className={
+            activeRun.status === "awaiting_dead_man_confirm"
+              ? "flex flex-col gap-3 rounded-xl border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] p-4"
+              : "flex flex-col gap-3 rounded-xl border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] p-4"
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
+                Live Execution Run <code className="font-mono">{activeRun.run_id}</code>
+              </h2>
+              <p className="figures text-xs text-[var(--fleet-muted)]">
+                Plan <code className="font-mono">{activeRun.plan_id}</code> · mode{" "}
+                <code className="font-mono">{activeRun.execution_mode}</code>
+                {deadManRemainingS !== null
+                  ? ` · auto-rollback in ${deadManRemainingS}s unless confirmed`
+                  : ""}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge label={activeRun.status} tone={RUN_STATUS_TONE[activeRun.status]} />
+              {activeRun.status === "awaiting_dead_man_confirm" && onConfirmRun ? (
+                <button
+                  type="button"
+                  disabled={runActionBusy}
+                  onClick={() => {
+                    setPlanError(null);
+                    setRunActionBusy(true);
+                    void onConfirmRun(activeRun.run_id)
+                      .then((res) => {
+                        setApplyBanner(
+                          `Confirmed reachability for ${res.plan_id} -> revision ${res.new_revision} (run ${res.run_id}).`,
+                        );
+                      })
+                      .catch((err: unknown) => setPlanError(String(err)))
+                      .finally(() => setRunActionBusy(false));
+                  }}
+                  className="rounded-md bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Confirm Reachability &amp; Commit
+                </button>
+              ) : null}
+              {activeRun.status === "awaiting_dead_man_confirm" && onRollbackRun ? (
+                <button
+                  type="button"
+                  disabled={runActionBusy}
+                  onClick={() => {
+                    setPlanError(null);
+                    setRunActionBusy(true);
+                    void onRollbackRun(activeRun.run_id)
+                      .then((rolled) => {
+                        setApplyBanner(
+                          `Rolled back live run ${rolled.run_id} (${rolled.rollback_reason ?? "manual rollback"}).`,
+                        );
+                      })
+                      .catch((err: unknown) => setPlanError(String(err)))
+                      .finally(() => setRunActionBusy(false));
+                  }}
+                  className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-1 text-xs font-medium text-[var(--fleet-bad-text)] hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Rollback Now
+                </button>
+              ) : null}
+            </div>
+          </div>
+          {activeRun.step_results.length > 0 ? (
+            <ul className="divide-y divide-[var(--fleet-border)] rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-3">
+              {activeRun.step_results.map((step) => (
+                <li
+                  key={`${step.step_id}:${step.node_id}:${step.status}:${step.detail}`}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono font-medium text-[var(--fleet-text)]">
+                      {step.node_id}
+                    </span>
+                    <span className="ml-2 text-[var(--fleet-muted)]">{step.detail}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="figures font-mono text-[var(--fleet-muted)]">
+                      {step.duration_ms}ms
+                    </span>
+                    <StatusBadge label={step.status} tone={STEP_STATUS_TONE[step.status]} />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
       ) : null}
 
       <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
@@ -288,7 +428,9 @@ export function PlanView({
                         });
                         setSelectedDraftId(null);
                         setApplyBanner(
-                          `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`,
+                          result.status === "awaiting_dead_man_confirm"
+                            ? `Live apply ${result.plan_id} armed dead-man rollback (run ${result.run_id ?? "pending"}, ${result.executed_steps} steps). Confirm reachability before the timer expires.`
+                            : `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`,
                         );
                       })
                       .catch((err: unknown) => setPlanError(String(err)));
@@ -403,6 +545,33 @@ export function PlanView({
               </div>
             ))}
           </div>
+        </div>
+      ) : null}
+
+      {recentRuns.length > 0 ? (
+        <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+          <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
+            Recent Live Execution Runs ({recentRuns.length})
+          </h2>
+          <ul className="mt-3 divide-y divide-[var(--fleet-border)]">
+            {[...recentRuns].reverse().map((run) => (
+              <li
+                key={run.run_id}
+                className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono font-medium text-[var(--fleet-text)]">
+                    {run.run_id} · {run.plan_id}
+                  </div>
+                  <div className="text-[var(--fleet-muted)]">
+                    {run.step_results.length} step result(s)
+                    {run.rollback_reason ? ` · ${run.rollback_reason}` : ""}
+                  </div>
+                </div>
+                <StatusBadge label={run.status} tone={RUN_STATUS_TONE[run.status]} />
+              </li>
+            ))}
+          </ul>
         </div>
       ) : null}
     </section>

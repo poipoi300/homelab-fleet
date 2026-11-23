@@ -795,7 +795,8 @@ def _preflight(
     return diagnostics
 
 
-def _domain_matches(hostname: str, pattern: str) -> bool:
+def domain_matches(hostname: str, pattern: str) -> bool:
+    """Return True when `hostname` matches exact or leading-wildcard `pattern`."""
     host = hostname.lower()
     pat = pattern.lower()
     if pat == host:
@@ -806,12 +807,16 @@ def _domain_matches(hostname: str, pattern: str) -> bool:
     return False
 
 
-def _domain_specificity(pattern: str) -> tuple[int, int]:
+def domain_specificity(pattern: str) -> tuple[int, int, int]:
     """Rank Authelia pattern specificity: exact host > deeper wildcard > broader wildcard."""
     pat = pattern.strip().lower()
     if pat.startswith("*."):
-        return (1, len(pat.split(".")))
-    return (2, len(pat.split(".")))
+        return (1, len(pat.split(".")), len(pat))
+    return (2, len(pat.split(".")), len(pat))
+
+
+_domain_matches = domain_matches
+_domain_specificity = domain_specificity
 
 
 def _redact(value: JsonValue) -> JsonValue:

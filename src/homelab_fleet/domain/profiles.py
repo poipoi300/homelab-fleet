@@ -9,10 +9,22 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from homelab_fleet.domain.rack import management_ip_of
 from homelab_fleet.domain.secrets import assert_no_inline_secrets
 from homelab_fleet.domain.topology import (
+    BladeBayPlacement,
+    CanvasPosition,
+    EthernetEdgeData,
+    FleetNode,
+    IpmiBmcConfig,
+    ManagesBmcEdgeData,
     NodeKind,
+    TopologyEdge,
+    TopologyGraph,
+    TrueNasBladeConfig,
+    UniFiSwitchConfig,
     find_disallowed_truenas_keys,
+    validate_ip,
     validate_no_control_chars,
     validate_slug,
 )
@@ -326,3 +338,248 @@ def resolve_profile(
         values=resolved_values,
         provenance=sorted(provenance.values(), key=lambda entry: entry.path),
     )
+
+
+_BLADE_IDENTITY_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {"hostname", "custom_hostname", "management_ip", "api_url", "bmc_node_id"}
+)
+
+
+def plan_blade_clone_graph(
+    committed: TopologyGraph,
+    *,
+    source_node_id: str = "truenas-r1-c1",
+    target_bays: Sequence[tuple[int, int]] | None = None,
+) -> tuple[TopologyGraph, list[str]]:
+    """Clone a TrueNAS SCALE source blade's profile, mixins, ZFS pools, and hardware overrides into target rack bays."""
+    node_map = committed.node_map()
+    source = node_map.get(source_node_id)
+    if source is None or not isinstance(source.config, TrueNasBladeConfig):
+        raise ProfileError(f"clone source {source_node_id!r} must be an existing truenas_blade node")
+    if not isinstance(source.rack_placement, BladeBayPlacement):
+        raise ProfileError(f"clone source {source_node_id!r} must have a rack blade_bay placement")
+    rack = next((r for r in committed.racks if r.id == source.rack_placement.rack_id), None)
+    if rack is None:
+        raise ProfileError(f"source rack {source.rack_placement.rack_id!r} not found")
+
+    bays: list[tuple[int, int]] = (
+        list(dict.fromkeys(target_bays))
+        if target_bays
+        else [
+            (row, col)
+            for row in range(1, rack.blade_rows + 1)
+            for col in range(1, rack.blade_cols + 1)
+            if (row, col) != (source.rack_placement.row, source.rack_placement.col)
+        ]
+    )
+    if not bays:
+        raise ProfileError("no target blade bays specified for cloning")
+
+    nodes = [node.model_copy(deep=True) for node in committed.nodes]
+    edges = [edge.model_copy(deep=True) for edge in committed.edges]
+    by_id = {node.id: idx for idx, node in enumerate(nodes)}
+    by_bay: dict[tuple[str, int, int], int] = {
+        (node.rack_placement.chassis_id, node.rack_placement.row, node.rack_placement.col): idx
+        for idx, node in enumerate(nodes)
+        if isinstance(node.rack_placement, BladeBayPlacement)
+    }
+
+    used_ips: set[str] = {ip for node in nodes if (ip := management_ip_of(node)) is not None}
+    source_bmc = node_map.get(source.config.bmc_node_id) if source.config.bmc_node_id else None
+    source_bmc_cfg = source_bmc.config if source_bmc and isinstance(source_bmc.config, IpmiBmcConfig) else None
+    non_identity_overrides = {
+        k: copy.deepcopy(v) for k, v in source.overrides.items() if k not in _BLADE_IDENTITY_OVERRIDE_KEYS
+    }
+
+    switch_node = next((n for n in nodes if isinstance(n.config, UniFiSwitchConfig)), None)
+    used_ports: set[int] = {
+        edge.data.switch_port
+        for edge in edges
+        if switch_node is not None and edge.source_node == switch_node.id and isinstance(edge.data, EthernetEdgeData)
+    }
+
+    def _next_lan_ip(start_octet: int = 6) -> str:
+        for octet in range(start_octet, 250):
+            candidate = validate_ip(f"192.168.2.{octet}")
+            if candidate not in used_ips:
+                used_ips.add(candidate)
+                return candidate
+        raise ProfileError("no free 192.168.2.x IP addresses remaining for blade clone")
+
+    def _next_switch_port() -> int | None:
+        if switch_node is None or not isinstance(switch_node.config, UniFiSwitchConfig):
+            return None
+        for port in range(1, switch_node.config.port_count + 1):
+            if port not in used_ports:
+                used_ports.add(port)
+                return port
+        return None
+
+    cloned_ids: list[str] = []
+    for row, col in bays:
+        if not (1 <= row <= rack.blade_rows and 1 <= col <= rack.blade_cols):
+            raise ProfileError(
+                f"target bay (r{row}-c{col}) out of bounds for rack {rack.id!r} ({rack.blade_rows}x{rack.blade_cols})"
+            )
+        if (row, col) == (source.rack_placement.row, source.rack_placement.col):
+            raise ProfileError(f"cannot clone blade {source.id!r} onto its own bay (r{row}-c{col})")
+
+        expected_blade_id = f"truenas-r{row}-c{col}"
+        expected_bmc_id = f"{expected_blade_id}-ipmi"
+        existing_idx = by_bay.get((source.rack_placement.chassis_id, row, col))
+        if existing_idx is not None:
+            existing_blade = nodes[existing_idx]
+            if not isinstance(existing_blade.config, TrueNasBladeConfig):
+                raise ProfileError(
+                    f"bay r{row}-c{col} is occupied by non-blade node {existing_blade.id!r} ({existing_blade.kind})"
+                )
+            if existing_blade.lifecycle != "planned":
+                raise ProfileError(
+                    f"refusing to overwrite {existing_blade.lifecycle} blade {existing_blade.id!r} in bay r{row}-c{col}"
+                )
+            blade_ip = existing_blade.config.management_ip
+            bmc_id = existing_blade.config.bmc_node_id or expected_bmc_id
+            if bmc_id not in by_id:
+                bmc_ip = _next_lan_ip()
+                blade_y = existing_blade.canvas_pos.y
+                new_bmc = FleetNode(
+                    id=bmc_id,
+                    label=f"TrueNAS R{row}-C{col} IPMI",
+                    lifecycle="planned",
+                    control_plane_role="workload",
+                    canvas_pos=CanvasPosition(x=1020.0, y=blade_y),
+                    config=IpmiBmcConfig(
+                        management_ip=bmc_ip,
+                        protocol=source_bmc_cfg.protocol if source_bmc_cfg else "ipmi",
+                        target_node_id=existing_blade.id,
+                        fan_policy=source_bmc_cfg.fan_policy if source_bmc_cfg else "quiet",
+                        max_temp_c=source_bmc_cfg.max_temp_c if source_bmc_cfg else 78,
+                    ),
+                )
+                by_id[new_bmc.id] = len(nodes)
+                nodes.append(new_bmc)
+                edges.append(
+                    TopologyEdge(
+                        id=f"bmc-r{row}c{col}",
+                        source_node=bmc_id,
+                        source_socket="manages",
+                        target_node=existing_blade.id,
+                        target_socket="bmc",
+                        data=ManagesBmcEdgeData(channel="lanplus"),
+                    )
+                )
+            merged_overrides = {**existing_blade.overrides, **copy.deepcopy(non_identity_overrides)}
+            merged_params = {**existing_blade.params, "row": row, "col": col, "mgmt_ip": blade_ip}
+            updated_cfg = existing_blade.config.model_copy(
+                update={
+                    "zfs_pools": list(source.config.zfs_pools),
+                    "api_url": f"https://{blade_ip}",
+                    "bmc_node_id": bmc_id,
+                }
+            )
+            nodes[existing_idx] = existing_blade.model_copy(
+                update={
+                    "profile_id": source.profile_id,
+                    "mixins": list(source.mixins),
+                    "overrides": merged_overrides,
+                    "params": merged_params,
+                    "tags": list(source.tags),
+                    "config": updated_cfg,
+                }
+            )
+            cloned_ids.append(existing_blade.id)
+            continue
+
+        # Allocate a fresh planned blade + paired IPMI BMC + switch bindings for an unoccupied bay
+        blade_ip = _next_lan_ip()
+        bmc_ip = _next_lan_ip()
+        blade_y = 260.0 + ((row - 1) * rack.blade_cols + (col - 1)) * 220.0
+        new_blade = FleetNode(
+            id=expected_blade_id,
+            label=f"TrueNAS R{row}-C{col} (Planned Clone)",
+            lifecycle="planned",
+            control_plane_role="workload",
+            profile_id=source.profile_id,
+            mixins=list(source.mixins),
+            overrides=copy.deepcopy(non_identity_overrides),
+            params={"row": row, "col": col, "mgmt_ip": blade_ip},
+            rack_placement=BladeBayPlacement(
+                rack_id=source.rack_placement.rack_id,
+                chassis_id=source.rack_placement.chassis_id,
+                row=row,
+                col=col,
+            ),
+            canvas_pos=CanvasPosition(x=740.0, y=blade_y),
+            tags=list(source.tags),
+            config=TrueNasBladeConfig(
+                hostname=expected_blade_id,
+                custom_hostname=False,
+                management_ip=blade_ip,
+                api_url=f"https://{blade_ip}",
+                bmc_node_id=expected_bmc_id,
+                zfs_pools=list(source.config.zfs_pools),
+            ),
+        )
+        new_bmc = FleetNode(
+            id=expected_bmc_id,
+            label=f"TrueNAS R{row}-C{col} IPMI",
+            lifecycle="planned",
+            control_plane_role="workload",
+            canvas_pos=CanvasPosition(x=1020.0, y=blade_y),
+            config=IpmiBmcConfig(
+                management_ip=bmc_ip,
+                protocol=source_bmc_cfg.protocol if source_bmc_cfg else "ipmi",
+                target_node_id=expected_blade_id,
+                fan_policy=source_bmc_cfg.fan_policy if source_bmc_cfg else "quiet",
+                max_temp_c=source_bmc_cfg.max_temp_c if source_bmc_cfg else 78,
+            ),
+        )
+        by_id[new_blade.id] = len(nodes)
+        nodes.append(new_blade)
+        by_id[new_bmc.id] = len(nodes)
+        nodes.append(new_bmc)
+        edges.append(
+            TopologyEdge(
+                id=f"bmc-r{row}c{col}",
+                source_node=expected_bmc_id,
+                source_socket="manages",
+                target_node=expected_blade_id,
+                target_socket="bmc",
+                data=ManagesBmcEdgeData(channel="lanplus"),
+            )
+        )
+        if switch_node is not None:
+            blade_port = _next_switch_port()
+            if blade_port is not None:
+                edges.append(
+                    TopologyEdge(
+                        id=f"eth-sw-r{row}c{col}",
+                        source_node=switch_node.id,
+                        source_socket="ports",
+                        target_node=expected_blade_id,
+                        target_socket="nic",
+                        data=EthernetEdgeData(switch_port=blade_port, vlan_id=1, speed_mbps=10000),
+                    )
+                )
+            bmc_port = _next_switch_port()
+            if bmc_port is not None:
+                edges.append(
+                    TopologyEdge(
+                        id=f"eth-sw-r{row}c{col}-ipmi",
+                        source_node=switch_node.id,
+                        source_socket="ports",
+                        target_node=expected_bmc_id,
+                        target_socket="nic",
+                        data=EthernetEdgeData(switch_port=bmc_port, vlan_id=1, speed_mbps=1000),
+                    )
+                )
+        cloned_ids.append(new_blade.id)
+
+    cloned_graph = TopologyGraph(
+        schema_version=committed.schema_version,
+        revision=committed.revision,
+        racks=committed.racks,
+        nodes=nodes,
+        edges=edges,
+    )
+    return cloned_graph, cloned_ids

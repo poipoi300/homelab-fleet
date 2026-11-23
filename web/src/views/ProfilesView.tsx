@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type {
+  Done,
   FleetNode,
   HardwareMixin,
   NodeProfile,
@@ -66,20 +67,39 @@ export function ProfilesView({
   nodes = [],
   onResolveProfile,
   onPreviewUsb,
+  onBuildUsb,
+  onRevokeEnrollment,
+  onResetEnrollment,
 }: {
   profiles: NodeProfile[];
   mixins: HardwareMixin[];
   nodes?: FleetNode[];
   onResolveProfile?: (profileId: string, node: FleetNode | null) => Promise<ResolvedProfile>;
   onPreviewUsb?: (nodeId: string, sshPublicKey: string) => Promise<ProvisioningBundle>;
+  onBuildUsb?: (
+    nodeId: string,
+    sshPublicKey: string,
+    hubUrl: string,
+    hubCertSha256: string,
+    arcusVersion?: string,
+    arcusSha256?: string,
+  ) => Promise<ProvisioningBundle>;
+  onRevokeEnrollment?: (tokenId: string) => Promise<Done>;
+  onResetEnrollment?: (nodeId: string) => Promise<Done>;
 }) {
   const [resolved, setResolved] = useState<ResolvedProfile | null>(null);
   const [bundle, setBundle] = useState<ProvisioningBundle | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [sshKey, setSshKey] = useState(
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPreviewPlaceholderKeyOnlyForDryRun operator@homelab",
   );
+  const [hubUrl, setHubUrl] = useState("http://192.168.2.2:8780");
+  const [hubCertSha256, setHubCertSha256] = useState("");
+  const [arcusVersion, setArcusVersion] = useState("0.2.0");
+  const [arcusSha256, setArcusSha256] = useState("");
+  const [revokeTokenId, setRevokeTokenId] = useState("");
   const profileNodes = nodes.filter((node) => node.profile_id !== null);
   const [selectedNodeId, setSelectedNodeId] = useState<string>(profileNodes[0]?.id ?? "");
   const [inspectNodeByProfile, setInspectNodeByProfile] = useState<Record<string, string>>({});
@@ -112,6 +132,14 @@ export function ProfilesView({
           className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
         >
           {actionError}
+        </div>
+      ) : null}
+      {actionStatus ? (
+        <div
+          role="status"
+          className="rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs text-[var(--fleet-good-text)]"
+        >
+          {actionStatus}
         </div>
       ) : null}
 
@@ -290,6 +318,7 @@ export function ProfilesView({
               onClick={() => {
                 if (!selectedNode) return;
                 setActionError(null);
+                setActionStatus(null);
                 void onPreviewUsb(selectedNode.id, sshKey)
                   .then((nextBundle) => {
                     setBundle(nextBundle);
@@ -302,6 +331,145 @@ export function ProfilesView({
               Preview USB Bundle
             </button>
           </div>
+          {onBuildUsb || onRevokeEnrollment || onResetEnrollment ? (
+            <details className="mt-4 border-t border-[var(--fleet-border)] pt-3 text-xs">
+              <summary className="cursor-pointer font-medium text-[var(--fleet-text)]">
+                Live USB Enrollment Minting, Revocation &amp; Reinstall Reset
+              </summary>
+              <div className="mt-3 flex flex-col gap-3">
+                {onBuildUsb ? (
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="flex min-w-0 flex-1 flex-col gap-1 text-[var(--fleet-muted)]">
+                      <span>Hub URL</span>
+                      <input
+                        type="text"
+                        aria-label="USB enrollment hub URL"
+                        value={hubUrl}
+                        onChange={(event) => setHubUrl(event.target.value)}
+                        className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)]"
+                      />
+                    </label>
+                    <label className="flex min-w-0 flex-1 flex-col gap-1 text-[var(--fleet-muted)]">
+                      <span>Hub TLS Cert SHA-256 (required for HTTPS)</span>
+                      <input
+                        type="text"
+                        aria-label="USB hub TLS cert SHA-256"
+                        placeholder="64-hex SHA-256 fingerprint"
+                        value={hubCertSha256}
+                        onChange={(event) => setHubCertSha256(event.target.value)}
+                        className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+                      />
+                    </label>
+                    {selectedNode?.config.kind === "linux_host" ? (
+                      <>
+                        <label className="flex w-28 flex-col gap-1 text-[var(--fleet-muted)]">
+                          <span>arcus version</span>
+                          <input
+                            type="text"
+                            aria-label="USB arcus version"
+                            value={arcusVersion}
+                            onChange={(event) => setArcusVersion(event.target.value)}
+                            className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)]"
+                          />
+                        </label>
+                        <label className="flex min-w-0 flex-1 flex-col gap-1 text-[var(--fleet-muted)]">
+                          <span>arcus binary SHA-256 (64-hex)</span>
+                          <input
+                            type="text"
+                            aria-label="USB arcus SHA-256"
+                            placeholder="Pinned 64-hex arcus release SHA-256"
+                            value={arcusSha256}
+                            onChange={(event) => setArcusSha256(event.target.value)}
+                            className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+                          />
+                        </label>
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!selectedNode) return;
+                        setActionError(null);
+                        setActionStatus(null);
+                        void onBuildUsb(
+                          selectedNode.id,
+                          sshKey,
+                          hubUrl,
+                          hubCertSha256,
+                          selectedNode.config.kind === "linux_host" ? arcusVersion : undefined,
+                          selectedNode.config.kind === "linux_host" ? arcusSha256 : undefined,
+                        )
+                          .then((minted) => {
+                            setBundle(minted);
+                            setSelectedFile(null);
+                            setRevokeTokenId(minted.enrollment_token_id);
+                            setActionStatus(
+                              `Minted single-use USB enrollment bundle for ${minted.node_id} (token ${minted.enrollment_token_id}).`,
+                            );
+                          })
+                          .catch((err: unknown) => setActionError(String(err)));
+                      }}
+                      className="rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800"
+                    >
+                      Mint Live USB Bundle
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-end justify-between gap-2 border-t border-[var(--fleet-border)] pt-3">
+                  {onRevokeEnrollment ? (
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="flex flex-col gap-1 text-[var(--fleet-muted)]">
+                        <span>Enrollment token ID to revoke</span>
+                        <input
+                          type="text"
+                          aria-label="Enrollment token ID to revoke"
+                          placeholder="enr_..."
+                          value={revokeTokenId}
+                          onChange={(event) => setRevokeTokenId(event.target.value)}
+                          className="w-56 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={!revokeTokenId.trim()}
+                        onClick={() => {
+                          const targetToken = revokeTokenId.trim();
+                          if (!targetToken) return;
+                          setActionError(null);
+                          setActionStatus(null);
+                          void onRevokeEnrollment(targetToken)
+                            .then((res) => {
+                              setActionStatus(res.message);
+                              setRevokeTokenId("");
+                            })
+                            .catch((err: unknown) => setActionError(String(err)));
+                        }}
+                        className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-1.5 text-xs font-medium text-[var(--fleet-warn-text)] hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Revoke Token
+                      </button>
+                    </div>
+                  ) : null}
+                  {onResetEnrollment && selectedNode ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActionError(null);
+                        setActionStatus(null);
+                        void onResetEnrollment(selectedNode.id)
+                          .then((res) => setActionStatus(res.message))
+                          .catch((err: unknown) => setActionError(String(err)));
+                      }}
+                      className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-1.5 text-xs font-medium text-[var(--fleet-bad-text)] hover:brightness-95"
+                    >
+                      Reset Enrollment ({selectedNode.id})
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </details>
+          ) : null}
           {bundle ? (
             <div className="mt-4 flex flex-col gap-3 border-t border-[var(--fleet-border)] pt-4 text-xs">
               <div className="font-mono text-[var(--fleet-good-text)]">

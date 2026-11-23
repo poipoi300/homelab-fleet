@@ -22,6 +22,7 @@ from homelab_fleet.domain.profiles import (
     NodeProfile,
     ProfileError,
     ResolvedProfile,
+    plan_blade_clone_graph,
     resolve_profile,
 )
 from homelab_fleet.domain.provisioning import (
@@ -187,6 +188,43 @@ class ResetEnrollmentInput(BaseModel):
     @classmethod
     def _check_node_id(cls, value: str) -> str:
         return validate_slug(value, "node_id")
+
+
+class BladeBayTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    row: int = Field(ge=1, le=8)
+    col: int = Field(ge=1, le=8)
+
+
+class CloneBladeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str = Field(max_length=63, json_schema_extra=ui(placeholder="clone-truenas-blades"))
+    source_node_id: str = Field(default="truenas-r1-c1", max_length=63, json_schema_extra=ui(bind="node"))
+    target_bays: list[BladeBayTarget] = Field(
+        default_factory=list,
+        json_schema_extra=ui(help="Target (row, col) bays; empty clones into all other bays in the chassis."),
+    )
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
+
+    @field_validator("source_node_id")
+    @classmethod
+    def _check_source_node_id(cls, value: str) -> str:
+        return validate_slug(value, "source_node_id")
+
+
+class CloneBladeResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str
+    source_node_id: str
+    cloned_node_ids: list[str]
+    topology_hash: str
 
 
 class ProfilesService(Service[ProfilesConfig, ProfilesState]):
@@ -724,4 +762,41 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         return Done(
             ok=True,
             message=f"Reset enrollment for {request.node_id}: {status_note}, revoked {revoked} active token(s)",
+        )
+
+    @action(title="Clone TrueNAS blade to planned bays", min_tier="plan_only")
+    async def clone_blade(self, request: CloneBladeInput) -> CloneBladeResult:
+        """Clone a source TrueNAS blade's profile, mixins, and ZFS layout into target rack bays as a staged draft."""
+        await self._topology.reload_from_db()
+        committed = self._topology.committed
+        bays = [(bay.row, bay.col) for bay in request.target_bays] or None
+        try:
+            cloned_graph, cloned_ids = plan_blade_clone_graph(
+                committed,
+                source_node_id=request.source_node_id,
+                target_bays=bays,
+            )
+        except (ProfileError, ValueError) as error:
+            raise ActionError(str(error), status=422) from error
+        ctx = current_invocation()
+        source_channel = "ui"
+        if ctx is not None:
+            if ctx.channel == "mcp":
+                source_channel = "mcp"
+            elif ctx.channel == "cli":
+                source_channel = "cli"
+        draft = Draft(
+            draft_id=request.draft_id,
+            title=f"Clone {request.source_node_id} to {', '.join(cloned_ids)}",
+            base_revision=committed.revision,
+            source="mcp" if source_channel == "mcp" else "cli" if source_channel == "cli" else "ui",
+            created_at=time.time(),
+            graph=cloned_graph,
+        )
+        saved = await self._topology.save_draft(draft, create_only=True)
+        return CloneBladeResult(
+            draft_id=saved.draft_id,
+            source_node_id=request.source_node_id,
+            cloned_node_ids=cloned_ids,
+            topology_hash=saved.topology_hash,
         )

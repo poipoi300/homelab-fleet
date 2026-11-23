@@ -199,7 +199,7 @@ export interface paths {
         put?: never;
         /**
          * List driver catalog
-         * @description Return every registered driver descriptor with its config JSON Schema and sockets.
+         * @description Return every registered driver descriptor with its config JSON Schema, sockets, and edge schemas.
          */
         post: operations["drivers_catalog"];
         delete?: never;
@@ -263,6 +263,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/inventory/actions/probe-fleet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Probe live fleet drivers
+         * @description Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps).
+         */
+        post: operations["inventory_probe_fleet"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/inventory/actions/scan": {
         parameters: {
             query?: never;
@@ -274,7 +294,7 @@ export interface paths {
         put?: never;
         /**
          * Scan local host & forge projects
-         * @description Observe local host telemetry and scan configured directories for forge.project.toml services.
+         * @description Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots.
          */
         post: operations["inventory_scan"];
         delete?: never;
@@ -329,9 +349,29 @@ export interface paths {
         put?: never;
         /**
          * Apply staged draft
-         * @description Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit.
+         * @description Validate preflight invariants, verify reviewed hash and approval gates, and apply (or arm dead-man timer).
          */
         post: operations["planner_apply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/planner/actions/confirm-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm dead-man run & commit
+         * @description Confirm operator reachability after a control_plane_critical live apply, disarming auto-rollback.
+         */
+        post: operations["planner_confirm_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -352,6 +392,26 @@ export interface paths {
          * @description Mint a single-use human approval token bound to the draft's exact reviewed plan_id and topology_hash.
          */
         post: operations["planner_mint_approval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/planner/actions/rollback-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Roll back armed dead-man run
+         * @description Immediately execute reverse-order driver rollbacks for an armed dead-man run.
+         */
+        post: operations["planner_rollback_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -427,6 +487,26 @@ export interface paths {
          * @description Compile and verify a zero-secret USB bundle, then persist its hashed single-use token.
          */
         post: operations["profiles_build_usb_bundle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/profiles/actions/clone-blade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clone TrueNAS blade to planned bays
+         * @description Clone a source TrueNAS blade's profile, mixins, and ZFS layout into target rack bays as a staged draft.
+         */
+        post: operations["profiles_clone_blade"];
         delete?: never;
         options?: never;
         head?: never;
@@ -918,6 +998,8 @@ export interface components {
         };
         /** ApplyResult */
         ApplyResult: {
+            /** Dead Man Deadline */
+            dead_man_deadline: number | null;
             /** Executed Steps */
             executed_steps: number;
             /**
@@ -931,6 +1013,14 @@ export interface components {
             new_revision: number;
             /** Plan Id */
             plan_id: string;
+            /** Run Id */
+            run_id: string | null;
+            /**
+             * Status
+             * @default completed
+             * @enum {string}
+             */
+            status: "completed" | "awaiting_dead_man_confirm";
         };
         /** ApprovalReceipt */
         ApprovalReceipt: {
@@ -1069,6 +1159,13 @@ export interface components {
             /** Row */
             row: number;
         };
+        /** BladeBayTarget */
+        BladeBayTarget: {
+            /** Col */
+            col: number;
+            /** Row */
+            row: number;
+        };
         /** BuildUsbBundleInput */
         BuildUsbBundleInput: {
             bundle: components["schemas"]["BundleRequest"];
@@ -1154,6 +1251,29 @@ export interface components {
              * @default 0
              */
             y: number;
+        };
+        /** CloneBladeInput */
+        CloneBladeInput: {
+            /** Draft Id */
+            draft_id: string;
+            /**
+             * Source Node Id
+             * @default truenas-r1-c1
+             */
+            source_node_id: string;
+            /** Target Bays */
+            target_bays?: components["schemas"]["BladeBayTarget"][];
+        };
+        /** CloneBladeResult */
+        CloneBladeResult: {
+            /** Cloned Node Ids */
+            cloned_node_ids: string[];
+            /** Draft Id */
+            draft_id: string;
+            /** Source Node Id */
+            source_node_id: string;
+            /** Topology Hash */
+            topology_hash: string;
         };
         /** CreateDraftInput */
         CreateDraftInput: {
@@ -1382,6 +1502,12 @@ export interface components {
         DriversState: {
             /** Drivers */
             drivers: components["schemas"]["DriverDescriptor"][];
+            /** Edge Schemas */
+            edge_schemas: {
+                [key: string]: {
+                    [key: string]: components["schemas"]["JsonValue"];
+                };
+            };
         };
         /** DriversStateSnapshot */
         DriversStateSnapshot: {
@@ -1517,6 +1643,40 @@ export interface components {
             plan_id: string;
             /** Topology Hash */
             topology_hash: string;
+        };
+        /**
+         * ExecutionRun
+         * @description Telemetry record for one live driver apply execution (including dead-man rollback state).
+         */
+        ExecutionRun: {
+            /** Dead Man Confirmed At */
+            dead_man_confirmed_at: number | null;
+            /** Dead Man Deadline */
+            dead_man_deadline: number | null;
+            /** Draft Id */
+            draft_id: string;
+            /**
+             * Execution Mode
+             * @enum {string}
+             */
+            execution_mode: "desired_state_commit_only" | "live_driver_apply";
+            /** Finished At */
+            finished_at: number | null;
+            /** Plan Id */
+            plan_id: string;
+            /** Rollback Reason */
+            rollback_reason: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Started At */
+            started_at: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "awaiting_dead_man_confirm" | "completed" | "rolled_back" | "failed";
+            /** Step Results */
+            step_results: components["schemas"]["StepOutcome"][];
         };
         /** FieldChange */
         FieldChange: {
@@ -1699,6 +1859,11 @@ export interface components {
         };
         /** InventoryConfig */
         InventoryConfig: {
+            /**
+             * Enable Remote Probes
+             * @default false
+             */
+            enable_remote_probes: boolean;
             /** Forge Scan Roots */
             forge_scan_roots?: string[];
             /**
@@ -1714,6 +1879,10 @@ export interface components {
             /** Last Scanned At */
             last_scanned_at: number | null;
             local_observation: components["schemas"]["NodeObservation"] | null;
+            /** Node Observations */
+            node_observations: {
+                [key: string]: components["schemas"]["NodeObservation"];
+            };
             /** Scan Warnings */
             scan_warnings: string[];
         };
@@ -1942,15 +2111,29 @@ export interface components {
              * @default 900
              */
             approval_ttl_s: number;
+            /**
+             * Dead Man Grace S
+             * @default 120
+             */
+            dead_man_grace_s: number;
+            /**
+             * Execution Mode
+             * @default desired_state_commit_only
+             * @enum {string}
+             */
+            execution_mode: "desired_state_commit_only" | "live_driver_apply";
         };
         /** PlannerState */
         PlannerState: {
+            active_run: components["schemas"]["ExecutionRun"] | null;
             /**
              * Applied Count
              * @default 0
              */
             applied_count: number;
             last_plan: components["schemas"]["ExecutionPlan"] | null;
+            /** Recent Runs */
+            recent_runs: components["schemas"]["ExecutionRun"][];
         };
         /** PlannerStateSnapshot */
         PlannerStateSnapshot: {
@@ -2184,6 +2367,11 @@ export interface components {
              */
             strategy: "deadman_revert" | "restore_previous_config" | "reverse_toggle";
         };
+        /** RunRef */
+        RunRef: {
+            /** Run Id */
+            run_id: string;
+        };
         /**
          * SecretRef
          * @description Opaque pointer to a secret stored outside the fleet graph.
@@ -2336,6 +2524,30 @@ export interface components {
             state: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+        };
+        /**
+         * StepOutcome
+         * @description Result of executing or rolling back one planned step through a live driver.
+         */
+        StepOutcome: {
+            /** Changes */
+            changes: string[];
+            /** Detail */
+            detail: string;
+            /**
+             * Duration Ms
+             * @default 0
+             */
+            duration_ms: number;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "skipped" | "failed" | "rolled_back";
+            /** Step Id */
+            step_id: string;
         };
         /** SwitchPortBinding */
         SwitchPortBinding: {
@@ -3082,6 +3294,39 @@ export interface operations {
             };
         };
     };
+    inventory_probe_fleet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     inventory_scan: {
         parameters: {
             query?: never;
@@ -3221,6 +3466,39 @@ export interface operations {
             };
         };
     };
+    planner_confirm_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplyResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     planner_mint_approval: {
         parameters: {
             query?: never;
@@ -3241,6 +3519,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    planner_rollback_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunRef"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionRun"];
                 };
             };
             /** @description Validation Error */
@@ -3380,6 +3691,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProvisioningBundle"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    profiles_clone_blade: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloneBladeInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloneBladeResult"];
                 };
             };
             /** @description Validation Error */

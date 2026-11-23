@@ -287,6 +287,17 @@
       "ApplyResult": {
         "additionalProperties": false,
         "properties": {
+          "dead_man_deadline": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dead Man Deadline"
+          },
           "executed_steps": {
             "title": "Executed Steps",
             "type": "integer"
@@ -307,6 +318,26 @@
           "plan_id": {
             "title": "Plan Id",
             "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "status": {
+            "default": "completed",
+            "enum": [
+              "completed",
+              "awaiting_dead_man_confirm"
+            ],
+            "title": "Status",
+            "type": "string"
           }
         },
         "required": [
@@ -314,7 +345,10 @@
           "new_revision",
           "executed_steps",
           "highest_risk",
-          "execution_mode"
+          "execution_mode",
+          "run_id",
+          "status",
+          "dead_man_deadline"
         ],
         "title": "ApplyResult",
         "type": "object"
@@ -716,6 +750,29 @@
         "title": "BladeBayPlacement",
         "type": "object"
       },
+      "BladeBayTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "col": {
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Col",
+            "type": "integer"
+          },
+          "row": {
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Row",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "row",
+          "col"
+        ],
+        "title": "BladeBayTarget",
+        "type": "object"
+      },
       "BuildUsbBundleInput": {
         "additionalProperties": false,
         "properties": {
@@ -876,6 +933,75 @@
           }
         },
         "title": "CanvasPosition",
+        "type": "object"
+      },
+      "CloneBladeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "maxLength": 63,
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "placeholder": "clone-truenas-blades"
+            }
+          },
+          "source_node_id": {
+            "default": "truenas-r1-c1",
+            "maxLength": 63,
+            "title": "Source Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          },
+          "target_bays": {
+            "items": {
+              "$ref": "#/components/schemas/BladeBayTarget"
+            },
+            "title": "Target Bays",
+            "type": "array",
+            "x-ui": {
+              "help": "Target (row, col) bays; empty clones into all other bays in the chassis."
+            }
+          }
+        },
+        "required": [
+          "draft_id"
+        ],
+        "title": "CloneBladeInput",
+        "type": "object"
+      },
+      "CloneBladeResult": {
+        "additionalProperties": false,
+        "properties": {
+          "cloned_node_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cloned Node Ids",
+            "type": "array"
+          },
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "source_node_id": {
+            "title": "Source Node Id",
+            "type": "string"
+          },
+          "topology_hash": {
+            "title": "Topology Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id",
+          "source_node_id",
+          "cloned_node_ids",
+          "topology_hash"
+        ],
+        "title": "CloneBladeResult",
         "type": "object"
       },
       "CreateDraftInput": {
@@ -1439,10 +1565,33 @@
             },
             "title": "Drivers",
             "type": "array"
+          },
+          "edge_schemas": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              "type": "object"
+            },
+            "propertyNames": {
+              "enum": [
+                "ethernet",
+                "manages_bmc",
+                "dns_record",
+                "http_upstream",
+                "auth_policy",
+                "wireguard_peer",
+                "hosts_workload",
+                "depends_on"
+              ]
+            },
+            "title": "Edge Schemas",
+            "type": "object"
           }
         },
         "required": [
-          "drivers"
+          "drivers",
+          "edge_schemas"
         ],
         "title": "DriversState",
         "type": "object"
@@ -1781,6 +1930,141 @@
           "phases"
         ],
         "title": "ExecutionPlan",
+        "type": "object"
+      },
+      "ExecutionRun": {
+        "additionalProperties": false,
+        "description": "Telemetry record for one live driver apply execution (including dead-man rollback state).",
+        "properties": {
+          "dead_man_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dead Man Confirmed At",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "dead_man_deadline": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dead Man Deadline",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "execution_mode": {
+            "enum": [
+              "desired_state_commit_only",
+              "live_driver_apply"
+            ],
+            "title": "Execution Mode",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "rollback_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback Reason"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "number",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "status": {
+            "enum": [
+              "running",
+              "awaiting_dead_man_confirm",
+              "completed",
+              "rolled_back",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "awaiting_dead_man_confirm": "warn",
+                "completed": "good",
+                "failed": "bad",
+                "rolled_back": "warn",
+                "running": "info"
+              }
+            }
+          },
+          "step_results": {
+            "items": {
+              "$ref": "#/components/schemas/StepOutcome"
+            },
+            "title": "Step Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_id",
+          "plan_id",
+          "draft_id",
+          "execution_mode",
+          "status",
+          "started_at",
+          "finished_at",
+          "dead_man_deadline",
+          "dead_man_confirmed_at",
+          "step_results",
+          "rollback_reason"
+        ],
+        "title": "ExecutionRun",
         "type": "object"
       },
       "FieldChange": {
@@ -2308,6 +2592,15 @@
       "InventoryConfig": {
         "additionalProperties": false,
         "properties": {
+          "enable_remote_probes": {
+            "default": false,
+            "title": "Enable Remote Probes",
+            "type": "boolean",
+            "x-ui": {
+              "help": "Probe live remote nodes (TrueNAS, Pi-hole, UniFi, IPMI, Caddy, WireGuard, apps) during scans.",
+              "widget": "toggle"
+            }
+          },
           "forge_scan_roots": {
             "items": {
               "type": "string"
@@ -2365,6 +2658,13 @@
               }
             ]
           },
+          "node_observations": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NodeObservation"
+            },
+            "title": "Node Observations",
+            "type": "object"
+          },
           "scan_warnings": {
             "items": {
               "type": "string"
@@ -2375,6 +2675,7 @@
         },
         "required": [
           "local_observation",
+          "node_observations",
           "discovered_services",
           "scan_warnings",
           "last_scanned_at"
@@ -3028,6 +3329,30 @@
               "help": "Lifetime of human approval tokens for critical plans.",
               "widget": "duration"
             }
+          },
+          "dead_man_grace_s": {
+            "default": 120,
+            "maximum": 600.0,
+            "minimum": 1.0,
+            "title": "Dead Man Grace S",
+            "type": "integer",
+            "x-ui": {
+              "help": "Seconds to confirm operator reachability after control_plane_critical live changes before auto-rollback.",
+              "widget": "duration"
+            }
+          },
+          "execution_mode": {
+            "default": "desired_state_commit_only",
+            "enum": [
+              "desired_state_commit_only",
+              "live_driver_apply"
+            ],
+            "title": "Execution Mode",
+            "type": "string",
+            "x-ui": {
+              "help": "desired_state_commit_only updates desired state; live_driver_apply executes steps against drivers.",
+              "widget": "select"
+            }
           }
         },
         "title": "PlannerConfig",
@@ -3035,6 +3360,16 @@
       },
       "PlannerState": {
         "properties": {
+          "active_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "applied_count": {
             "default": 0,
             "title": "Applied Count",
@@ -3049,11 +3384,20 @@
                 "type": "null"
               }
             ]
+          },
+          "recent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/ExecutionRun"
+            },
+            "title": "Recent Runs",
+            "type": "array"
           }
         },
         "required": [
           "last_plan",
-          "applied_count"
+          "applied_count",
+          "active_run",
+          "recent_runs"
         ],
         "title": "PlannerState",
         "type": "object"
@@ -3687,6 +4031,22 @@
         "title": "RollbackSpec",
         "type": "object"
       },
+      "RunRef": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "maxLength": 63,
+            "minLength": 6,
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "RunRef",
+        "type": "object"
+      },
       "SecretRef": {
         "additionalProperties": false,
         "description": "Opaque pointer to a secret stored outside the fleet graph.",
@@ -4045,6 +4405,56 @@
           "state"
         ],
         "title": "StateSnapshot",
+        "type": "object"
+      },
+      "StepOutcome": {
+        "additionalProperties": false,
+        "description": "Result of executing or rolling back one planned step through a live driver.",
+        "properties": {
+          "changes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changes",
+            "type": "array"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "duration_ms": {
+            "default": 0,
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "skipped",
+              "failed",
+              "rolled_back"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "step_id": {
+            "title": "Step Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step_id",
+          "node_id",
+          "status",
+          "detail",
+          "duration_ms",
+          "changes"
+        ],
+        "title": "StepOutcome",
         "type": "object"
       },
       "SwitchPortBinding": {
@@ -5245,7 +5655,7 @@
     },
     "/api/services/drivers/actions/catalog": {
       "post": {
-        "description": "Return every registered driver descriptor with its config JSON Schema and sockets.",
+        "description": "Return every registered driver descriptor with its config JSON Schema, sockets, and edge schemas.",
         "operationId": "drivers_catalog",
         "requestBody": {
           "content": {
@@ -5408,9 +5818,51 @@
         ]
       }
     },
+    "/api/services/inventory/actions/probe-fleet": {
+      "post": {
+        "description": "Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps).",
+        "operationId": "inventory_probe_fleet",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InventoryState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Probe live fleet drivers",
+        "tags": [
+          "inventory"
+        ]
+      }
+    },
     "/api/services/inventory/actions/scan": {
       "post": {
-        "description": "Observe local host telemetry and scan configured directories for forge.project.toml services.",
+        "description": "Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots.",
         "operationId": "inventory_scan",
         "requestBody": {
           "content": {
@@ -5533,7 +5985,7 @@
     },
     "/api/services/planner/actions/apply": {
       "post": {
-        "description": "Validate preflight invariants, verify reviewed hash and approval gates, and atomically commit.",
+        "description": "Validate preflight invariants, verify reviewed hash and approval gates, and apply (or arm dead-man timer).",
         "operationId": "planner_apply",
         "requestBody": {
           "content": {
@@ -5568,6 +6020,48 @@
           }
         },
         "summary": "Apply staged draft",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/planner/actions/confirm-run": {
+      "post": {
+        "description": "Confirm operator reachability after a control_plane_critical live apply, disarming auto-rollback.",
+        "operationId": "planner_confirm_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm dead-man run & commit",
         "tags": [
           "planner"
         ]
@@ -5610,6 +6104,48 @@
           }
         },
         "summary": "Approve critical plan",
+        "tags": [
+          "planner"
+        ]
+      }
+    },
+    "/api/services/planner/actions/rollback-run": {
+      "post": {
+        "description": "Immediately execute reverse-order driver rollbacks for an armed dead-man run.",
+        "operationId": "planner_rollback_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunRef"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionRun"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Roll back armed dead-man run",
         "tags": [
           "planner"
         ]
@@ -5775,6 +6311,48 @@
           }
         },
         "summary": "Build USB provisioning bundle",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/clone-blade": {
+      "post": {
+        "description": "Clone a source TrueNAS blade's profile, mixins, and ZFS layout into target rack bays as a staged draft.",
+        "operationId": "profiles_clone_blade",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloneBladeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloneBladeResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clone TrueNAS blade to planned bays",
         "tags": [
           "profiles"
         ]

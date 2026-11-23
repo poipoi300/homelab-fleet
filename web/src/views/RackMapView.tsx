@@ -1,5 +1,5 @@
-import type { CSSProperties } from "react";
-import type { FleetRackSnapshot } from "@/api/client";
+import { type CSSProperties, useState } from "react";
+import type { CloneBladeResult, FleetRackSnapshot } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
 function compactPortTarget(nodeId: string): string {
@@ -13,7 +13,19 @@ function compactPortTarget(nodeId: string): string {
   return nodeId.replace(/^truenas-/, "");
 }
 
-export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
+export function RackMapView({
+  snapshot,
+  onCloneBlade,
+  onOpenPlan,
+}: {
+  snapshot: FleetRackSnapshot;
+  onCloneBlade?: (sourceNodeId: string) => Promise<CloneBladeResult>;
+  onOpenPlan?: () => void;
+}) {
+  const [cloning, setCloning] = useState(false);
+  const [cloneResult, setCloneResult] = useState<CloneBladeResult | null>(null);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
       <div>
@@ -23,6 +35,36 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
           faceplate ports.
         </p>
       </div>
+
+      {cloneError ? (
+        <div
+          role="alert"
+          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
+        >
+          {cloneError}
+        </div>
+      ) : null}
+      {cloneResult ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs text-[var(--fleet-good-text)]"
+        >
+          <span>
+            Staged draft <code className="font-mono">{cloneResult.draft_id}</code> cloning{" "}
+            <code className="font-mono">{cloneResult.source_node_id}</code> into{" "}
+            <code className="font-mono">{cloneResult.cloned_node_ids.join(", ")}</code>.
+          </span>
+          {onOpenPlan ? (
+            <button
+              type="button"
+              onClick={onOpenPlan}
+              className="rounded border border-[var(--fleet-good-border)] bg-[var(--fleet-surface)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+            >
+              Review in Plan &amp; Apply
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {snapshot.racks.map((entry) => (
         <div
@@ -78,9 +120,36 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
 
             {entry.blade_cells.length > 0 ? (
               <div className="flex flex-col gap-2">
-                <h3 className="text-xs font-semibold tracking-wider text-[var(--fleet-muted)] uppercase">
-                  Blade Chassis ({entry.rack.blade_rows} × {entry.rack.blade_cols})
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold tracking-wider text-[var(--fleet-muted)] uppercase">
+                    Blade Chassis ({entry.rack.blade_rows} × {entry.rack.blade_cols})
+                  </h3>
+                  {onCloneBlade &&
+                  entry.blade_cells.some(
+                    (cell) => cell.lifecycle === "live" && cell.node_id !== null,
+                  ) ? (
+                    <button
+                      type="button"
+                      disabled={cloning}
+                      onClick={() => {
+                        const liveBlade = entry.blade_cells.find(
+                          (cell) => cell.lifecycle === "live" && cell.node_id !== null,
+                        );
+                        if (!liveBlade?.node_id) return;
+                        setCloneError(null);
+                        setCloneResult(null);
+                        setCloning(true);
+                        void onCloneBlade(liveBlade.node_id)
+                          .then((res) => setCloneResult(res))
+                          .catch((err: unknown) => setCloneError(String(err)))
+                          .finally(() => setCloning(false));
+                      }}
+                      className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] transition-colors duration-150 hover:border-slate-400 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:border-zinc-500"
+                    >
+                      {cloning ? "Staging clone..." : "Clone live blade to planned bays"}
+                    </button>
+                  ) : null}
+                </div>
                 <ul
                   aria-label={`Blade chassis ${entry.rack.chassis_id ?? entry.rack.id}`}
                   className="grid grid-cols-1 gap-3 sm:grid-cols-[repeat(var(--blade-cols),minmax(0,1fr))]"

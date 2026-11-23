@@ -21,16 +21,25 @@ from homelab_fleet.domain.topology import (
     NODE_SOCKETS,
     AppServiceConfig,
     AutheliaAuthConfig,
+    AuthPolicyEdgeData,
     CaddyProxyConfig,
+    DependsOnEdgeData,
+    DnsRecordEdgeData,
     DockerStackConfig,
+    EthernetEdgeData,
     GatewayConfig,
+    HostsWorkloadEdgeData,
+    HttpUpstreamEdgeData,
     IpmiBmcConfig,
     LinuxHostConfig,
+    ManagesBmcEdgeData,
     NodeKind,
     PiholeDnsConfig,
+    SocketKind,
     T3EnvironmentConfig,
     TrueNasBladeConfig,
     UniFiSwitchConfig,
+    WireGuardPeerEdgeData,
     WireGuardVpnConfig,
 )
 from homelab_fleet.drivers.base import DiscoveredService, DriverDescriptor, NodeObservation
@@ -65,7 +74,7 @@ _DRIVER_SPECS: tuple[
         "network",
         UniFiSwitchConfig,
         "UniFi Controller HTTPS API",
-        False,
+        True,
     ),
     (
         "linux_host",
@@ -83,7 +92,7 @@ _DRIVER_SPECS: tuple[
         "storage",
         TrueNasBladeConfig,
         "TrueNAS SCALE WebSocket JSON-RPC",
-        False,
+        True,
     ),
     (
         "ipmi_bmc",
@@ -92,7 +101,7 @@ _DRIVER_SPECS: tuple[
         "storage",
         IpmiBmcConfig,
         "IPMI lanplus / Redfish HTTPS",
-        False,
+        True,
     ),
     (
         "pihole_dns",
@@ -101,7 +110,7 @@ _DRIVER_SPECS: tuple[
         "network",
         PiholeDnsConfig,
         "Pi-hole REST API",
-        False,
+        True,
     ),
     (
         "caddy_proxy",
@@ -110,7 +119,7 @@ _DRIVER_SPECS: tuple[
         "ingress",
         CaddyProxyConfig,
         "Caddy Admin API / Compose",
-        False,
+        True,
     ),
     (
         "authelia_auth",
@@ -119,7 +128,7 @@ _DRIVER_SPECS: tuple[
         "ingress",
         AutheliaAuthConfig,
         "Authelia YAML / Compose",
-        False,
+        True,
     ),
     (
         "wireguard_vpn",
@@ -128,7 +137,7 @@ _DRIVER_SPECS: tuple[
         "network",
         WireGuardVpnConfig,
         "Native wg / systemd",
-        False,
+        True,
     ),
     (
         "docker_stack",
@@ -158,6 +167,27 @@ _DRIVER_SPECS: tuple[
         False,
     ),
 )
+
+
+_EDGE_MODELS: dict[SocketKind, type[BaseModel]] = {
+    "ethernet": EthernetEdgeData,
+    "manages_bmc": ManagesBmcEdgeData,
+    "dns_record": DnsRecordEdgeData,
+    "http_upstream": HttpUpstreamEdgeData,
+    "auth_policy": AuthPolicyEdgeData,
+    "wireguard_peer": WireGuardPeerEdgeData,
+    "hosts_workload": HostsWorkloadEdgeData,
+    "depends_on": DependsOnEdgeData,
+}
+
+
+def edge_schema_catalog() -> dict[SocketKind, dict[str, JsonValue]]:
+    """Export JSON Schemas for all 8 typed topology edge kinds so UI edge editors stay schema-driven."""
+    schemas: dict[SocketKind, dict[str, JsonValue]] = {}
+    for edge_kind, model in _EDGE_MODELS.items():
+        schema: dict[str, Any] = model.model_json_schema(mode="validation")
+        schemas[edge_kind] = schema
+    return schemas
 
 
 def driver_catalog() -> list[DriverDescriptor]:

@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { Draft, DriverDescriptor, FleetNode, SocketSpec, TopologyEdge } from "@/api/client";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView, StatusBadge } from "@/schema/SchemaView";
@@ -27,6 +33,132 @@ const EDGE_LAYER: Record<EdgeKind, Exclude<LayerFilter, "all">> = {
   auth_policy: "apps",
   hosts_workload: "apps",
   depends_on: "apps",
+};
+
+const DEFAULT_EDGE_DATA: Record<EdgeKind, Record<string, unknown>> = {
+  ethernet: {
+    kind: "ethernet",
+    switch_port: 12,
+    vlan_id: 1,
+    trunk_vlans: [],
+    poe: false,
+    speed_mbps: 1000,
+  },
+  manages_bmc: { kind: "manages_bmc", channel: "lanplus" },
+  dns_record: { kind: "dns_record", fqdn: "app.home.arpa", record_type: "A", target_ip: null },
+  http_upstream: {
+    kind: "http_upstream",
+    hostname: "app.home.arpa",
+    upstream_port: 8000,
+    tls_upstream: false,
+    websocket: false,
+    auth_required: true,
+  },
+  auth_policy: {
+    kind: "auth_policy",
+    domain_pattern: "app.home.arpa",
+    policy: "two_factor",
+    justification: null,
+  },
+  wireguard_peer: { kind: "wireguard_peer", allowed_ips: ["10.8.0.10/32"], keepalive_s: 25 },
+  hosts_workload: { kind: "hosts_workload", isolation: "native" },
+  depends_on: { kind: "depends_on", hard: true },
+};
+
+const FALLBACK_EDGE_SCHEMAS: Record<EdgeKind, JsonSchema> = {
+  ethernet: {
+    type: "object",
+    properties: {
+      kind: { const: "ethernet", type: "string" },
+      switch_port: { type: "integer", minimum: 1, maximum: 96, default: 12 },
+      vlan_id: { type: "integer", minimum: 1, maximum: 4094, default: 1 },
+      trunk_vlans: {
+        type: "array",
+        items: { type: "integer" },
+        default: [],
+        "x-ui": { advanced: true },
+      },
+      poe: { type: "boolean", default: false, "x-ui": { advanced: true } },
+      speed_mbps: {
+        anyOf: [{ type: "integer", minimum: 10, maximum: 100000 }, { type: "null" }],
+        default: 1000,
+        "x-ui": { advanced: true },
+      },
+    },
+  },
+  manages_bmc: {
+    type: "object",
+    properties: {
+      kind: { const: "manages_bmc", type: "string" },
+      channel: { type: "string", default: "lanplus" },
+    },
+  },
+  dns_record: {
+    type: "object",
+    properties: {
+      kind: { const: "dns_record", type: "string" },
+      fqdn: { type: "string" },
+      record_type: { type: "string", enum: ["A", "AAAA", "CNAME"], default: "A" },
+      target_ip: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
+    },
+  },
+  http_upstream: {
+    type: "object",
+    properties: {
+      kind: { const: "http_upstream", type: "string" },
+      hostname: { type: "string" },
+      upstream_port: { type: "integer", minimum: 1, maximum: 65535, default: 8000 },
+      tls_upstream: { type: "boolean", default: false },
+      websocket: { type: "boolean", default: false },
+      auth_required: { type: "boolean", default: true },
+    },
+  },
+  auth_policy: {
+    type: "object",
+    properties: {
+      kind: { const: "auth_policy", type: "string" },
+      domain_pattern: { type: "string" },
+      policy: {
+        type: "string",
+        enum: ["bypass", "one_factor", "two_factor", "deny"],
+        default: "two_factor",
+      },
+      justification: {
+        anyOf: [{ type: "string" }, { type: "null" }],
+        default: null,
+        "x-ui": {
+          visible_if: { field: "policy", equals: "bypass" },
+          help: "Required rationale when bypassing Authelia SSO.",
+        },
+      },
+    },
+  },
+  wireguard_peer: {
+    type: "object",
+    properties: {
+      kind: { const: "wireguard_peer", type: "string" },
+      allowed_ips: { type: "array", items: { type: "string" } },
+      keepalive_s: {
+        anyOf: [{ type: "integer", minimum: 0, maximum: 300 }, { type: "null" }],
+        default: 25,
+        "x-ui": { advanced: true },
+      },
+    },
+  },
+  hosts_workload: {
+    type: "object",
+    properties: {
+      kind: { const: "hosts_workload", type: "string" },
+      isolation: { type: "string", enum: ["native", "docker", "vm", "lxc"], default: "native" },
+    },
+  },
+  depends_on: {
+    type: "object",
+    properties: {
+      kind: { const: "depends_on", type: "string" },
+      hard: { type: "boolean", default: true },
+    },
+  },
 };
 
 const TRUENAS_OVERRIDE_SYNC_FIELDS = new Set([
@@ -106,11 +238,30 @@ function findSocket(
   return match?.id ?? null;
 }
 
+interface PendingWire {
+  sourceNodeId: string;
+  sourceSocketId: string;
+  kind: EdgeKind;
+}
+
+interface DragState {
+  nodeId: string;
+  draftId: string;
+  startClientX: number;
+  startClientY: number;
+  origX: number;
+  origY: number;
+  lastX: number;
+  lastY: number;
+  moved: boolean;
+}
+
 export function NodeCanvasView({
   nodes,
   edges,
   drafts,
   drivers,
+  edgeSchemas = {},
   onSaveNodeToDraft,
   onSaveEdgeToDraft,
   onDeleteEdgeFromDraft,
@@ -119,6 +270,7 @@ export function NodeCanvasView({
   edges: TopologyEdge[];
   drafts: Draft[];
   drivers: DriverDescriptor[];
+  edgeSchemas?: Record<string, JsonSchema>;
   onSaveNodeToDraft?: (draftId: string, node: FleetNode) => Promise<void>;
   onSaveEdgeToDraft?: (draftId: string, edge: TopologyEdge) => Promise<void>;
   onDeleteEdgeFromDraft?: (draftId: string, edgeId: string) => Promise<void>;
@@ -132,32 +284,24 @@ export function NodeCanvasView({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Full 8-kind typed edge editor state for drafts
+  // Schema-driven typed edge editor + socket-to-socket click-to-wire state
   const [edgeId, setEdgeId] = useState("");
   const [edgeSourceNode, setEdgeSourceNode] = useState("");
   const [edgeTargetNode, setEdgeTargetNode] = useState("");
+  const [edgeSourceSocketOverride, setEdgeSourceSocketOverride] = useState<string | null>(null);
+  const [edgeTargetSocketOverride, setEdgeTargetSocketOverride] = useState<string | null>(null);
   const [edgeKind, setEdgeKind] = useState<EdgeKind>("depends_on");
-  const [edgeSwitchPort, setEdgeSwitchPort] = useState("12");
-  const [edgeVlanId, setEdgeVlanId] = useState("1");
-  const [edgeHostOrFqdn, setEdgeHostOrFqdn] = useState("app.home.arpa");
-  const [edgeDnsRecordType, setEdgeDnsRecordType] = useState<"A" | "AAAA" | "CNAME">("A");
-  const [edgeDnsTargetIp, setEdgeDnsTargetIp] = useState("");
-  const [edgeUpstreamPort, setEdgeUpstreamPort] = useState("8000");
-  const [edgeAuthRequired, setEdgeAuthRequired] = useState(true);
-  const [edgeWebsocket, setEdgeWebsocket] = useState(false);
-  const [edgeTlsUpstream, setEdgeTlsUpstream] = useState(false);
-  const [edgeAuthPolicy, setEdgeAuthPolicy] = useState<
-    "two_factor" | "one_factor" | "bypass" | "deny"
-  >("two_factor");
-  const [edgeAuthJustification, setEdgeAuthJustification] = useState("");
-  const [edgeIsolation, setEdgeIsolation] = useState<"native" | "docker" | "vm" | "lxc">("native");
-  const [edgeAllowedIps, setEdgeAllowedIps] = useState("10.8.0.10/32");
-  const [edgeTrunkVlans, setEdgeTrunkVlans] = useState("");
-  const [edgePoe, setEdgePoe] = useState(false);
-  const [edgeSpeedMbps, setEdgeSpeedMbps] = useState("1000");
-  const [edgeBmcChannel, setEdgeBmcChannel] = useState("lanplus");
-  const [edgeKeepaliveS, setEdgeKeepaliveS] = useState("25");
-  const [edgeHardDep, setEdgeHardDep] = useState(true);
+  const [edgeData, setEdgeData] = useState<Record<string, unknown>>(() => ({
+    ...DEFAULT_EDGE_DATA.depends_on,
+  }));
+  const [pendingWire, setPendingWire] = useState<PendingWire | null>(null);
+
+  // Drag-and-drop node repositioning on active drafts
+  const [dragPositions, setDragPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const dragRef = useRef<DragState | null>(null);
+  const suppressClickNodeRef = useRef<string | null>(null);
+  const lastAutoEdgeIdRef = useRef<string | null>(null);
+
   const [zoomMode, setZoomMode] = useState<"fit" | "75" | "100">("75");
   const [viewportWidth, setViewportWidth] = useState<number>(800);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
@@ -190,14 +334,32 @@ export function NodeCanvasView({
     if (activeDraftId !== "committed" && !drafts.some((item) => item.draft_id === activeDraftId)) {
       setActiveDraftId("committed");
       setEditedConfig(null);
+      setPendingWire(null);
     }
   }, [activeDraftId, drafts]);
+
+  useEffect(() => {
+    if (!pendingWire) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPendingWire(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingWire]);
 
   const activeDraft = useMemo(
     () => drafts.find((item) => item.draft_id === activeDraftId) ?? null,
     [drafts, activeDraftId],
   );
-  const activeNodes = activeDraft ? activeDraft.graph.nodes : nodes;
+  const rawActiveNodes = activeDraft ? activeDraft.graph.nodes : nodes;
+  const activeNodes = useMemo(
+    () =>
+      rawActiveNodes.map((node) => {
+        const overridePos = dragPositions[node.id];
+        return overridePos ? { ...node, canvas_pos: overridePos } : node;
+      }),
+    [rawActiveNodes, dragPositions],
+  );
   const activeEdges = activeDraft ? activeDraft.graph.edges : edges;
 
   const visibleEdges = useMemo(
@@ -256,6 +418,15 @@ export function NodeCanvasView({
         compatibleTargetNodes[0]?.id ??
         "");
 
+  const activeEdgeSchema: JsonSchema = edgeSchemas[edgeKind] ?? FALLBACK_EDGE_SCHEMAS[edgeKind];
+
+  const switchEdgeKind = (nextKind: EdgeKind) => {
+    setEdgeKind(nextKind);
+    setEdgeData({ ...DEFAULT_EDGE_DATA[nextKind] });
+    setEdgeSourceSocketOverride(null);
+    setEdgeTargetSocketOverride(null);
+  };
+
   const selectNode = (node: FleetNode) => {
     setSelectedId(node.id);
     setEditedConfig(null);
@@ -270,8 +441,8 @@ export function NodeCanvasView({
     if (!id || !srcId || !dstId || srcId === dstId) return null;
     const srcNode = nodeMap.get(srcId);
     const dstNode = nodeMap.get(dstId);
-    const srcSocket = findSocket(driverMap, srcNode, edgeKind, "out");
-    const dstSocket = findSocket(driverMap, dstNode, edgeKind, "in");
+    const srcSocket = edgeSourceSocketOverride ?? findSocket(driverMap, srcNode, edgeKind, "out");
+    const dstSocket = edgeTargetSocketOverride ?? findSocket(driverMap, dstNode, edgeKind, "in");
     const fallbackSockets: Record<EdgeKind, [string, string]> = {
       ethernet: ["ports", dstNode?.config.kind === "gateway" ? "lan-uplink" : "nic"],
       manages_bmc: ["manages", "bmc"],
@@ -285,59 +456,11 @@ export function NodeCanvasView({
     const [defaultSrc, defaultDst] = fallbackSockets[edgeKind];
     const source_socket = srcSocket ?? defaultSrc;
     const target_socket = dstSocket ?? defaultDst;
-
-    const host = edgeHostOrFqdn.trim() || "app.home.arpa";
-    const allowedIps = edgeAllowedIps
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
-    const trunkVlans = edgeTrunkVlans
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => /^\d+$/.test(item))
-      .map((item) => Number.parseInt(item, 10));
-    const parsedSpeed = edgeSpeedMbps.trim() === "" ? null : Number.parseInt(edgeSpeedMbps, 10);
-    const parsedKeepalive =
-      edgeKeepaliveS.trim() === "" ? null : Number.parseInt(edgeKeepaliveS, 10);
-    const dataMap: Record<EdgeKind, TopologyEdge["data"]> = {
-      ethernet: {
-        kind: "ethernet",
-        switch_port: Number.parseInt(edgeSwitchPort, 10) || 1,
-        vlan_id: Number.parseInt(edgeVlanId, 10) || 1,
-        trunk_vlans: trunkVlans,
-        poe: edgePoe,
-        speed_mbps: parsedSpeed !== null && !Number.isNaN(parsedSpeed) ? parsedSpeed : null,
-      },
-      manages_bmc: { kind: "manages_bmc", channel: edgeBmcChannel.trim() || "lanplus" },
-      dns_record: {
-        kind: "dns_record",
-        fqdn: host,
-        record_type: edgeDnsRecordType,
-        target_ip: edgeDnsTargetIp.trim() || null,
-      },
-      http_upstream: {
-        kind: "http_upstream",
-        hostname: host,
-        upstream_port: Number.parseInt(edgeUpstreamPort, 10) || 8000,
-        tls_upstream: edgeTlsUpstream,
-        websocket: edgeWebsocket,
-        auth_required: edgeAuthRequired,
-      },
-      auth_policy: {
-        kind: "auth_policy",
-        domain_pattern: host,
-        policy: edgeAuthPolicy,
-        justification: edgeAuthJustification.trim() || null,
-      },
-      wireguard_peer: {
-        kind: "wireguard_peer",
-        allowed_ips: allowedIps.length > 0 ? allowedIps : ["10.8.0.10/32"],
-        keepalive_s:
-          parsedKeepalive !== null && !Number.isNaN(parsedKeepalive) ? parsedKeepalive : null,
-      },
-      hosts_workload: { kind: "hosts_workload", isolation: edgeIsolation },
-      depends_on: { kind: "depends_on", hard: edgeHardDep },
-    };
+    const mergedData = {
+      ...DEFAULT_EDGE_DATA[edgeKind],
+      ...edgeData,
+      kind: edgeKind,
+    } as TopologyEdge["data"];
 
     return {
       id,
@@ -345,7 +468,7 @@ export function NodeCanvasView({
       source_socket,
       target_node: dstId,
       target_socket,
-      data: dataMap[edgeKind],
+      data: mergedData,
     };
   };
 
@@ -366,6 +489,142 @@ export function NodeCanvasView({
       : zoomMode === "75"
         ? 0.75
         : Math.min(1, Math.max(0.5, (viewportWidth - 40) / canvasBounds.width));
+  const canvasScaleRef = useRef<number>(canvasScale);
+  useEffect(() => {
+    canvasScaleRef.current = canvasScale;
+  }, [canvasScale]);
+
+  const nodeMapRef = useRef(nodeMap);
+  useEffect(() => {
+    nodeMapRef.current = nodeMap;
+  }, [nodeMap]);
+
+  const onSaveNodeRef = useRef(onSaveNodeToDraft);
+  useEffect(() => {
+    onSaveNodeRef.current = onSaveNodeToDraft;
+  }, [onSaveNodeToDraft]);
+
+  useEffect(() => {
+    const handleMove = (event: PointerEvent) => {
+      const active = dragRef.current;
+      if (!active) return;
+      const scale = canvasScaleRef.current || 1;
+      const dx = (event.clientX - active.startClientX) / scale;
+      const dy = (event.clientY - active.startClientY) / scale;
+      if (!active.moved && Math.hypot(dx, dy) < 5) return;
+      active.moved = true;
+      const nextX = Math.max(0, Math.round((active.origX + dx) / 20) * 20);
+      const nextY = Math.max(0, Math.round((active.origY + dy) / 20) * 20);
+      active.lastX = nextX;
+      active.lastY = nextY;
+      setDragPositions((prev) => ({ ...prev, [active.nodeId]: { x: nextX, y: nextY } }));
+    };
+    const handleUp = () => {
+      const active = dragRef.current;
+      if (!active) return;
+      dragRef.current = null;
+      const clearOverride = () => {
+        setDragPositions((prev) => {
+          if (!(active.nodeId in prev)) return prev;
+          const next = { ...prev };
+          delete next[active.nodeId];
+          return next;
+        });
+      };
+      if (!active.moved) {
+        clearOverride();
+        return;
+      }
+      const finalPos = { x: active.lastX, y: active.lastY };
+      suppressClickNodeRef.current = active.nodeId;
+      setTimeout(() => {
+        if (suppressClickNodeRef.current === active.nodeId) {
+          suppressClickNodeRef.current = null;
+        }
+      }, 0);
+      const node = nodeMapRef.current.get(active.nodeId);
+      const saveFn = onSaveNodeRef.current;
+      if (!node || !saveFn) {
+        clearOverride();
+        return;
+      }
+      const updatedNode: FleetNode = { ...node, canvas_pos: finalPos };
+      setSaveError(null);
+      void saveFn(active.draftId, updatedNode)
+        .then(() => {
+          setSaveMessage(`Moved ${node.id} to (${finalPos.x}, ${finalPos.y}) in draft.`);
+        })
+        .catch((err: unknown) => {
+          setSaveMessage(null);
+          setSaveError(String(err));
+        })
+        .finally(clearOverride);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+    };
+  }, []);
+
+  const beginNodeDrag = (node: FleetNode, event: ReactPointerEvent<HTMLElement>) => {
+    if (!activeDraft || !onSaveNodeToDraft || event.button !== 0) return;
+    const pos = node.canvas_pos ?? { x: 0, y: 0 };
+    dragRef.current = {
+      nodeId: node.id,
+      draftId: activeDraft.draft_id,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      origX: pos.x,
+      origY: pos.y,
+      lastX: pos.x,
+      lastY: pos.y,
+      moved: false,
+    };
+  };
+
+  const handleOutputSocketClick = (node: FleetNode, sock: SocketSpec) => {
+    if (!activeDraft || !onSaveEdgeToDraft) return;
+    setSaveError(null);
+    setPendingWire({
+      sourceNodeId: node.id,
+      sourceSocketId: sock.id,
+      kind: sock.kind,
+    });
+  };
+
+  const handleInputSocketClick = (node: FleetNode, sock: SocketSpec) => {
+    if (!pendingWire || !activeDraft || !onSaveEdgeToDraft) return;
+    if (pendingWire.sourceNodeId === node.id || pendingWire.kind !== sock.kind) return;
+    const kind = pendingWire.kind;
+    setEdgeKind(kind);
+    setEdgeData({ ...DEFAULT_EDGE_DATA[kind] });
+    setEdgeSourceNode(pendingWire.sourceNodeId);
+    setEdgeTargetNode(node.id);
+    setEdgeSourceSocketOverride(pendingWire.sourceSocketId);
+    setEdgeTargetSocketOverride(sock.id);
+    if (!edgeId.trim() || edgeId === lastAutoEdgeIdRef.current) {
+      const prefix = kind.split("_")[0] ?? "edge";
+      const baseId = `${prefix}-${pendingWire.sourceNodeId}-${node.id}`;
+      const existingIds = new Set(activeEdges.map((edge) => edge.id));
+      let candidate = baseId;
+      let suffix = 2;
+      while (existingIds.has(candidate)) {
+        candidate = `${baseId}-${suffix}`;
+        suffix += 1;
+      }
+      lastAutoEdgeIdRef.current = candidate;
+      setEdgeId(candidate);
+    }
+    setPendingWire(null);
+    setSaveError(null);
+    setSaveMessage(
+      `Wired ${pendingWire.sourceNodeId} (${pendingWire.sourceSocketId}) -> ${node.id} (${sock.id}). Review edge fields and click Add edge to draft.`,
+    );
+  };
 
   const edgeGeometries = useMemo(() => {
     const socketOffsetFor = (
@@ -545,8 +804,9 @@ export function NodeCanvasView({
         <div>
           <h1 className="text-xl font-semibold text-[var(--fleet-text)]">Node Canvas</h1>
           <p className="text-sm text-[var(--fleet-muted)]">
-            Typed topology graph with declared node sockets, layer lenses, and schema-driven draft
-            editing.
+            {activeDraft
+              ? "Drag nodes to reposition on the 20px grid, or click an output socket and a highlighted input socket to wire edges."
+              : "Typed topology graph with declared node sockets, layer lenses, and schema-driven draft editing."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -558,6 +818,7 @@ export function NodeCanvasView({
               onChange={(event) => {
                 setActiveDraftId(event.target.value);
                 setEditedConfig(null);
+                setPendingWire(null);
                 setSaveMessage(null);
                 setSaveError(null);
               }}
@@ -613,6 +874,28 @@ export function NodeCanvasView({
           </fieldset>
         </div>
       </div>
+
+      {pendingWire ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-3 py-2 text-xs text-[var(--fleet-info-text)]"
+        >
+          <span>
+            Wiring <code className="font-mono">{pendingWire.kind}</code> from{" "}
+            <code className="font-mono">
+              {pendingWire.sourceNodeId}.{pendingWire.sourceSocketId}
+            </code>{" "}
+            — click a highlighted target socket to connect, or press Escape.
+          </span>
+          <button
+            type="button"
+            onClick={() => setPendingWire(null)}
+            className="rounded border border-[var(--fleet-info-border)] bg-[var(--fleet-surface)] px-2 py-0.5 text-xs font-medium text-[var(--fleet-text)]"
+          >
+            Cancel wire
+          </button>
+        </div>
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-[1fr_22rem]">
         <div
@@ -674,49 +957,113 @@ export function NodeCanvasView({
               </svg>
               {activeNodes.map((node) => {
                 const active = node.id === selected?.id;
+                const draggable = Boolean(activeDraft && onSaveNodeToDraft);
+                const wireable = Boolean(activeDraft && onSaveEdgeToDraft);
                 const drv = driverMap.get(node.config.kind);
                 const inSockets = (drv?.sockets ?? []).filter((sock) => sock.direction === "in");
                 const outSockets = (drv?.sockets ?? []).filter((sock) => sock.direction === "out");
                 return (
-                  <button
+                  <article
                     key={node.id}
-                    type="button"
-                    onClick={() => selectNode(node)}
+                    data-node-id={node.id}
+                    onPointerDown={(event) => beginNodeDrag(node, event)}
                     style={{ left: node.canvas_pos?.x ?? 0, top: node.canvas_pos?.y ?? 0 }}
                     className={
                       active
-                        ? "absolute w-52 rounded-lg border border-sky-600 bg-[var(--fleet-surface)] p-2.5 text-left shadow-lg dark:border-sky-500"
-                        : "absolute w-52 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2.5 text-left hover:border-slate-400 dark:hover:border-zinc-600"
+                        ? `absolute w-52 select-none rounded-lg border border-sky-600 bg-[var(--fleet-surface)] p-2.5 text-left shadow-lg dark:border-sky-500 ${draggable ? "cursor-grab active:cursor-grabbing" : ""}`
+                        : `absolute w-52 select-none rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2.5 text-left hover:border-slate-400 dark:hover:border-zinc-600 ${draggable ? "cursor-grab active:cursor-grabbing" : ""}`
                     }
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-xs font-semibold text-[var(--fleet-text)]">
-                        {node.label}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-xs text-[var(--fleet-muted)]">
-                      <span className="font-mono">{node.config.kind}</span>
-                      <span>{node.lifecycle}</span>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (suppressClickNodeRef.current === node.id) {
+                          suppressClickNodeRef.current = null;
+                          return;
+                        }
+                        selectNode(node);
+                      }}
+                      className="block w-full text-left"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate text-xs font-semibold text-[var(--fleet-text)]">
+                          {node.label}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-xs text-[var(--fleet-muted)]">
+                        <span className="font-mono">{node.config.kind}</span>
+                        <span>{node.lifecycle}</span>
+                      </div>
+                    </button>
                     {inSockets.length > 0 || outSockets.length > 0 ? (
                       <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-xs">
                         <div className="flex flex-col gap-0.5 text-[var(--fleet-good-text)]">
-                          {inSockets.map((sock) => (
-                            <span key={sock.id} data-socket={`in:${sock.id}`}>
-                              ● {sock.id}
-                            </span>
-                          ))}
+                          {inSockets.map((sock) => {
+                            const compatibleTarget =
+                              pendingWire !== null &&
+                              pendingWire.sourceNodeId !== node.id &&
+                              pendingWire.kind === sock.kind;
+                            return wireable ? (
+                              <button
+                                key={sock.id}
+                                type="button"
+                                data-socket={`in:${sock.id}`}
+                                aria-label={`Connect input ${sock.id} on ${node.id}`}
+                                onPointerDown={(event) => event.stopPropagation()}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  handleInputSocketClick(node, sock);
+                                }}
+                                className={
+                                  compatibleTarget
+                                    ? "rounded border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-1 text-left font-medium text-[var(--fleet-good-text)]"
+                                    : "rounded px-0.5 text-left text-[var(--fleet-good-text)] hover:underline"
+                                }
+                              >
+                                ● {sock.id}
+                              </button>
+                            ) : (
+                              <span key={sock.id} data-socket={`in:${sock.id}`}>
+                                ● {sock.id}
+                              </span>
+                            );
+                          })}
                         </div>
                         <div className="flex flex-col items-end gap-0.5 text-[var(--fleet-info-text)]">
-                          {outSockets.map((sock) => (
-                            <span key={sock.id} data-socket={`out:${sock.id}`}>
-                              {sock.id} ●
-                            </span>
-                          ))}
+                          {outSockets.map((sock) => {
+                            const wiringFromHere =
+                              pendingWire?.sourceNodeId === node.id &&
+                              pendingWire.sourceSocketId === sock.id;
+                            return wireable ? (
+                              <button
+                                key={sock.id}
+                                type="button"
+                                data-socket={`out:${sock.id}`}
+                                aria-label={`Start wire from ${sock.id} on ${node.id}`}
+                                aria-pressed={wiringFromHere}
+                                onPointerDown={(event) => event.stopPropagation()}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  handleOutputSocketClick(node, sock);
+                                }}
+                                className={
+                                  wiringFromHere
+                                    ? "rounded border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-1 text-right font-medium text-[var(--fleet-info-text)]"
+                                    : "rounded px-0.5 text-right text-[var(--fleet-info-text)] hover:underline"
+                                }
+                              >
+                                {sock.id} ●
+                              </button>
+                            ) : (
+                              <span key={sock.id} data-socket={`out:${sock.id}`}>
+                                {sock.id} ●
+                              </span>
+                            );
+                          })}
                         </div>
                       </div>
                     ) : null}
-                  </button>
+                  </article>
                 );
               })}
             </div>
@@ -887,6 +1234,8 @@ export function NodeCanvasView({
                 void onSaveEdgeToDraft(activeDraft.draft_id, built)
                   .then(() => {
                     setEdgeId("");
+                    setEdgeSourceSocketOverride(null);
+                    setEdgeTargetSocketOverride(null);
                     setSaveMessage(`Added edge ${built.id} to draft.`);
                   })
                   .catch((err: unknown) => {
@@ -907,7 +1256,7 @@ export function NodeCanvasView({
               <select
                 aria-label="Edge kind"
                 value={edgeKind}
-                onChange={(event) => setEdgeKind(event.target.value as EdgeKind)}
+                onChange={(event) => switchEdgeKind(event.target.value as EdgeKind)}
                 className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
               >
                 {EDGE_KINDS.map((kind) => (
@@ -920,7 +1269,10 @@ export function NodeCanvasView({
                 <select
                   aria-label="Edge source node"
                   value={effectiveSourceNode}
-                  onChange={(event) => setEdgeSourceNode(event.target.value)}
+                  onChange={(event) => {
+                    setEdgeSourceNode(event.target.value);
+                    setEdgeSourceSocketOverride(null);
+                  }}
                   className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                 >
                   {compatibleSourceNodes.map((node) => (
@@ -932,7 +1284,10 @@ export function NodeCanvasView({
                 <select
                   aria-label="Edge target node"
                   value={effectiveTargetNode}
-                  onChange={(event) => setEdgeTargetNode(event.target.value)}
+                  onChange={(event) => {
+                    setEdgeTargetNode(event.target.value);
+                    setEdgeTargetSocketOverride(null);
+                  }}
                   className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                 >
                   {compatibleTargetNodes.map((node) => (
@@ -942,230 +1297,13 @@ export function NodeCanvasView({
                   ))}
                 </select>
               </div>
-              {edgeKind === "ethernet" ? (
-                <div className="grid grid-cols-2 gap-1.5">
-                  <input
-                    type="number"
-                    aria-label="Ethernet switch port"
-                    min={1}
-                    max={96}
-                    value={edgeSwitchPort}
-                    onChange={(event) => setEdgeSwitchPort(event.target.value)}
-                    className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                  />
-                  <input
-                    type="number"
-                    aria-label="Ethernet VLAN ID"
-                    min={1}
-                    max={4094}
-                    value={edgeVlanId}
-                    onChange={(event) => setEdgeVlanId(event.target.value)}
-                    className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                  />
-                </div>
-              ) : null}
-              {edgeKind === "dns_record" ||
-              edgeKind === "http_upstream" ||
-              edgeKind === "auth_policy" ? (
-                <input
-                  type="text"
-                  aria-label="Edge hostname or pattern"
-                  placeholder="app.home.arpa"
-                  value={edgeHostOrFqdn}
-                  onChange={(event) => setEdgeHostOrFqdn(event.target.value)}
-                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
-                />
-              ) : null}
-              {edgeKind === "dns_record" ? (
-                <div className="grid grid-cols-[5.5rem_1fr] gap-1.5">
-                  <select
-                    aria-label="DNS record type"
-                    value={edgeDnsRecordType}
-                    onChange={(event) =>
-                      setEdgeDnsRecordType(event.target.value as "A" | "AAAA" | "CNAME")
-                    }
-                    className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                  >
-                    <option value="A">A</option>
-                    <option value="AAAA">AAAA</option>
-                    <option value="CNAME">CNAME</option>
-                  </select>
-                  <input
-                    type="text"
-                    aria-label="DNS target IP"
-                    placeholder="Optional target IP"
-                    value={edgeDnsTargetIp}
-                    onChange={(event) => setEdgeDnsTargetIp(event.target.value)}
-                    className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
-                  />
-                </div>
-              ) : null}
-              {edgeKind === "http_upstream" ? (
-                <div className="flex flex-col gap-1.5">
-                  <input
-                    type="number"
-                    aria-label="HTTP upstream port"
-                    min={1}
-                    max={65535}
-                    value={edgeUpstreamPort}
-                    onChange={(event) => setEdgeUpstreamPort(event.target.value)}
-                    className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                  />
-                  <div className="flex flex-wrap gap-3 text-xs text-[var(--fleet-text)]">
-                    <label className="inline-flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={edgeAuthRequired}
-                        onChange={(event) => setEdgeAuthRequired(event.target.checked)}
-                      />
-                      <span>Auth</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={edgeWebsocket}
-                        onChange={(event) => setEdgeWebsocket(event.target.checked)}
-                      />
-                      <span>WebSocket</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1">
-                      <input
-                        type="checkbox"
-                        checked={edgeTlsUpstream}
-                        onChange={(event) => setEdgeTlsUpstream(event.target.checked)}
-                      />
-                      <span>TLS</span>
-                    </label>
-                  </div>
-                </div>
-              ) : null}
-              {edgeKind === "auth_policy" ? (
-                <div className="flex flex-col gap-1.5">
-                  <select
-                    aria-label="Auth policy level"
-                    value={edgeAuthPolicy}
-                    onChange={(event) =>
-                      setEdgeAuthPolicy(
-                        event.target.value as "two_factor" | "one_factor" | "bypass" | "deny",
-                      )
-                    }
-                    className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                  >
-                    <option value="two_factor">two_factor</option>
-                    <option value="one_factor">one_factor</option>
-                    <option value="bypass">bypass</option>
-                    <option value="deny">deny</option>
-                  </select>
-                  {edgeAuthPolicy === "bypass" ? (
-                    <input
-                      type="text"
-                      aria-label="Bypass justification"
-                      placeholder="Justification for auth bypass"
-                      value={edgeAuthJustification}
-                      onChange={(event) => setEdgeAuthJustification(event.target.value)}
-                      className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
-                    />
-                  ) : null}
-                </div>
-              ) : null}
-              {edgeKind === "hosts_workload" ? (
-                <select
-                  aria-label="Workload isolation"
-                  value={edgeIsolation}
-                  onChange={(event) =>
-                    setEdgeIsolation(event.target.value as "native" | "docker" | "vm" | "lxc")
-                  }
-                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                >
-                  <option value="native">native</option>
-                  <option value="docker">docker</option>
-                  <option value="vm">vm</option>
-                  <option value="lxc">lxc</option>
-                </select>
-              ) : null}
-              {edgeKind === "wireguard_peer" ? (
-                <input
-                  type="text"
-                  aria-label="WireGuard allowed IPs"
-                  placeholder="10.8.0.10/32"
-                  value={edgeAllowedIps}
-                  onChange={(event) => setEdgeAllowedIps(event.target.value)}
-                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
-                />
-              ) : null}
-              {edgeKind === "ethernet" ||
-              edgeKind === "manages_bmc" ||
-              edgeKind === "wireguard_peer" ||
-              edgeKind === "depends_on" ? (
-                <details className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-muted)]">
-                  <summary className="cursor-pointer font-medium text-[var(--fleet-text)]">
-                    Advanced edge options
-                  </summary>
-                  <div className="mt-2 flex flex-col gap-1.5">
-                    {edgeKind === "ethernet" ? (
-                      <>
-                        <input
-                          type="text"
-                          aria-label="Ethernet trunk VLANs"
-                          placeholder="Trunk VLANs (e.g. 10, 20)"
-                          value={edgeTrunkVlans}
-                          onChange={(event) => setEdgeTrunkVlans(event.target.value)}
-                          className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
-                        />
-                        <div className="flex items-center justify-between gap-2">
-                          <input
-                            type="number"
-                            aria-label="Ethernet speed Mbps"
-                            min={10}
-                            max={100000}
-                            value={edgeSpeedMbps}
-                            onChange={(event) => setEdgeSpeedMbps(event.target.value)}
-                            className="figures w-28 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                          />
-                          <label className="inline-flex items-center gap-1 text-[var(--fleet-text)]">
-                            <input
-                              type="checkbox"
-                              checked={edgePoe}
-                              onChange={(event) => setEdgePoe(event.target.checked)}
-                            />
-                            <span>PoE</span>
-                          </label>
-                        </div>
-                      </>
-                    ) : null}
-                    {edgeKind === "manages_bmc" ? (
-                      <input
-                        type="text"
-                        aria-label="BMC channel"
-                        value={edgeBmcChannel}
-                        onChange={(event) => setEdgeBmcChannel(event.target.value)}
-                        className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
-                      />
-                    ) : null}
-                    {edgeKind === "wireguard_peer" ? (
-                      <input
-                        type="number"
-                        aria-label="WireGuard keepalive seconds"
-                        min={0}
-                        max={300}
-                        value={edgeKeepaliveS}
-                        onChange={(event) => setEdgeKeepaliveS(event.target.value)}
-                        className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                      />
-                    ) : null}
-                    {edgeKind === "depends_on" ? (
-                      <label className="inline-flex items-center gap-1 text-[var(--fleet-text)]">
-                        <input
-                          type="checkbox"
-                          checked={edgeHardDep}
-                          onChange={(event) => setEdgeHardDep(event.target.checked)}
-                        />
-                        <span>Hard dependency</span>
-                      </label>
-                    ) : null}
-                  </div>
-                </details>
-              ) : null}
+              <SchemaForm
+                key={`edge-schema:${edgeKind}`}
+                schema={activeEdgeSchema}
+                value={edgeData}
+                onChange={setEdgeData}
+                omit={["kind"]}
+              />
               <button
                 type="submit"
                 className="self-start rounded-md border border-sky-700 bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-800"

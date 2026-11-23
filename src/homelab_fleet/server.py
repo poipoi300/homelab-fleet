@@ -11,6 +11,8 @@ from homelab_fleet.api.access import LOOPBACK_HOSTS
 from homelab_fleet.api.app import create_app
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.runtime import Runtime
+from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry
+from homelab_fleet.drivers.registry import default_live_driver_registry
 from homelab_fleet.services.audit import AuditService
 from homelab_fleet.services.dashboard import DashboardService
 from homelab_fleet.services.drivers import DriversService
@@ -21,15 +23,22 @@ from homelab_fleet.services.rack import RackService
 from homelab_fleet.services.topology import TopologyService
 
 
-def build_runtime(paths: DataPaths | None = None) -> Runtime:
+def build_runtime(
+    paths: DataPaths | None = None,
+    *,
+    driver_registry: LiveDriverRegistry | None = None,
+    driver_context: DriverContext | None = None,
+) -> Runtime:
     """Assemble the full set of self-describing services without opening I/O yet."""
     runtime = Runtime(paths or DataPaths.default())
+    registry = driver_registry if driver_registry is not None else default_live_driver_registry()
+    ctx = driver_context if driver_context is not None else DriverContext()
     topology = TopologyService(runtime)
     rack = RackService(runtime, topology)
-    inventory = InventoryService(runtime, topology)
+    inventory = InventoryService(runtime, topology, driver_registry=registry, driver_context=ctx)
     profiles = ProfilesService(runtime, topology)
     dashboard = DashboardService(runtime, topology, inventory, profiles)
-    planner = PlannerService(runtime, topology, profiles)
+    planner = PlannerService(runtime, topology, profiles, driver_registry=registry, driver_context=ctx)
     drivers = DriversService(runtime)
     audit = AuditService(runtime)
     runtime.register([topology, rack, dashboard, profiles, planner, inventory, drivers, audit])

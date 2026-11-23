@@ -1,0 +1,1747 @@
+"""Phase 2 live hardware drivers, SecretRef resolver, dead-man rollback daemon, live probing, and blade cloning."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import websockets
+from fastapi.testclient import TestClient
+
+from homelab_fleet.cli import main as cli_main
+from homelab_fleet.core.paths import DataPaths
+from homelab_fleet.core.service import ActionError, NoInput
+from homelab_fleet.domain.planner import PlanStep, VerificationSpec
+from homelab_fleet.domain.profiles import ProfileError, plan_blade_clone_graph
+from homelab_fleet.domain.seed import default_topology
+from homelab_fleet.domain.topology import (
+    AppServiceConfig,
+    AutheliaAuthConfig,
+    CaddyProxyConfig,
+    FleetNode,
+    IpmiBmcConfig,
+    PiholeDnsConfig,
+    SecretRef,
+    TopologyEdge,
+    TopologyGraph,
+    TrueNasBladeConfig,
+    UniFiSwitchConfig,
+    WireGuardPeerEdgeData,
+    WireGuardVpnConfig,
+)
+from homelab_fleet.drivers.brain import (
+    AppServiceDriver,
+    AutheliaDriver,
+    CaddyDriver,
+    WireGuardDriver,
+    render_authelia_access_control,
+    render_caddy_config,
+)
+from homelab_fleet.drivers.catalog import driver_catalog, edge_schema_catalog
+from homelab_fleet.drivers.ipmi import IpmiBmcDriver
+from homelab_fleet.drivers.pihole import PiholeDriver, desired_dns_records
+from homelab_fleet.drivers.protocol import (
+    ApplySnapshot,
+    DriverContext,
+    DriverError,
+    LiveDriverRegistry,
+    StepOutcome,
+    SubprocessCommandRunner,
+)
+from homelab_fleet.drivers.registry import default_live_driver_registry
+from homelab_fleet.drivers.secret_resolver import (
+    DictSecretResolver,
+    RuntimeSecretResolver,
+    SecretResolutionError,
+    SecretValue,
+)
+from homelab_fleet.drivers.truenas import TrueNasDriver, truenas_ws_url
+from homelab_fleet.drivers.unifi import UniFiSwitchDriver, desired_port_overrides
+from homelab_fleet.mcp_server.server import FleetMcpServer
+from homelab_fleet.server import build_app, build_runtime
+from homelab_fleet.services.dashboard import DashboardService
+from homelab_fleet.services.inventory import InventoryConfig, InventoryService
+from homelab_fleet.services.planner import (
+    ApplyPlanInput,
+    MintApprovalInput,
+    PlannerConfig,
+    PlannerService,
+    RunRef,
+    SimulateInput,
+)
+from homelab_fleet.services.profiles import CloneBladeInput, ProfilesService
+from homelab_fleet.services.topology import CreateDraftInput, TopologyService, UpsertNodeInput
+
+
+class _RecordingCommandRunner:
+    """In-memory CommandRunner test double capturing every argv + env without spawning host tools."""
+
+    def __init__(self, responses: dict[str, tuple[int, str, str]] | None = None) -> None:
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self._responses = responses or {}
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        stdin_bytes: bytes | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[int, str, str]:
+        del stdin_bytes, timeout_s
+        cmd = list(argv)
+        self.calls.append((cmd, dict(env) if env else None))
+        key = " ".join(cmd[:2])
+        if key in self._responses:
+            return self._responses[key]
+        if cmd[0] in self._responses:
+            return self._responses[cmd[0]]
+        return 0, "", ""
+
+
+def _step(step_id: str, node_id: str, node_kind: Any, operation: Any = "update") -> PlanStep:
+    return PlanStep(
+        step_id=step_id,
+        node_id=node_id,
+        node_kind=node_kind,
+        driver=str(node_kind),
+        operation=operation,
+        risk="low",
+        summary=f"{operation} {node_id}",
+        verification=VerificationSpec(check_kind="driver_observe", target=node_id),
+    )
+
+
+def _mock_client_factory(handler: Any) -> Any:
+    transport = httpx.MockTransport(handler)
+    return lambda timeout_s, verify_tls: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+
+
+async def test_secret_value_and_resolvers_never_leak_plaintext(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SecretValue masks str/repr, DictSecretResolver resolves refs, and RuntimeSecretResolver validates inputs."""
+    secret = SecretValue("SuperSecretVal99")
+    assert str(secret) == "[REDACTED]"
+    assert repr(secret) == "[REDACTED]"
+    assert secret.reveal() == "SuperSecretVal99"
+    with pytest.raises(SecretResolutionError):
+        SecretValue("")
+
+    dict_res = DictSecretResolver({("bitwarden", "nas-api"): "key-1", "fallback-ref": "key-2"})
+    assert (await dict_res.resolve(SecretRef(provider="bitwarden", ref="nas-api"))).reveal() == "key-1"
+    assert (await dict_res.resolve(SecretRef(provider="env", ref="fallback-ref"))).reveal() == "key-2"
+    with pytest.raises(SecretResolutionError):
+        await dict_res.resolve(SecretRef(provider="env", ref="missing-ref"))
+
+    # RuntimeSecretResolver env + stub secret-tool / bw / op binaries
+    monkeypatch.setenv("HOMELAB_TEST_TOKEN", "env-token-value")
+    rt_res = RuntimeSecretResolver(timeout_s=5.0)
+    assert (await rt_res.resolve(SecretRef(provider="env", ref="HOMELAB_TEST_TOKEN"))).reveal() == "env-token-value"
+    with pytest.raises(SecretResolutionError, match="invalid env"):
+        await rt_res.resolve(SecretRef(provider="env", ref="bad-name-with-dash"))
+    with pytest.raises(SecretResolutionError, match="unset or empty"):
+        await rt_res.resolve(SecretRef(provider="env", ref="HOMELAB_DEFINITELY_UNSET_XYZ"))
+    with pytest.raises(SecretResolutionError, match="invalid bitwarden"):
+        await rt_res.resolve(SecretRef(provider="bitwarden", ref="--inject-flag"))
+
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    for tool, out in (
+        ("secret-tool", "keyring-val"),
+        ("bw", "bw-val"),
+        ("op", "op-val"),
+    ):
+        script = bin_dir / tool
+        script.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{out}'\n", encoding="utf-8")
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    assert (await rt_res.resolve(SecretRef(provider="keyring", ref="pihole-api"))).reveal() == "keyring-val"
+    assert (await rt_res.resolve(SecretRef(provider="bitwarden", ref="truenas-key"))).reveal() == "bw-val"
+    assert (await rt_res.resolve(SecretRef(provider="onepassword", ref="op://Homelab/UniFi/api"))).reveal() == "op-val"
+
+    # SubprocessCommandRunner executes real argv cleanly and rejects empty argv
+    runner = SubprocessCommandRunner()
+    rc, out, _err = await runner.run(["python3", "-c", "print('ok')"])
+    assert rc == 0 and out.strip() == "ok"
+    with pytest.raises(DriverError):
+        await runner.run([])
+
+
+async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> None:
+    """Every Phase 2 driver observes, snapshots, applies, and rolls back cleanly over loopback mocks."""
+    graph = default_topology()
+    nodes = graph.node_map()
+    secrets_res = DictSecretResolver(
+        {
+            "pihole-api-token": "pihole-secret-token",
+            "unifi-api-key": "unifi-secret-key",
+            "ipmi-admin-pass": "IpmiSuperSecret99",
+            "truenas-r1-c1-api-key": "1-" + "A" * 48,
+        }
+    )
+
+    # 1. Pi-hole driver: observe, snapshot, reconcile A/CNAME records, and rollback
+    pihole_hosts = ["192.168.2.99 stale.home.arpa"]
+    pihole_cnames: list[str] = []
+
+    def pihole_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/auth":
+            return httpx.Response(200, json={"session": {"sid": "sid-123"}})
+        if path == "/api/stats/summary":
+            return httpx.Response(200, json={"queries": {"total": 4200, "blocked": 910}})
+        if path == "/api/config/dns/hosts":
+            return httpx.Response(200, json={"config": {"dns": {"hosts": list(pihole_hosts)}}})
+        if path == "/api/config/dns/cnameRecords":
+            return httpx.Response(200, json={"config": {"dns": {"cnameRecords": list(pihole_cnames)}}})
+        if path.startswith("/api/config/dns/hosts/"):
+            entry = httpx.URL(str(request.url)).path.split("/api/config/dns/hosts/", 1)[1]
+            from urllib.parse import unquote
+
+            decoded = unquote(entry)
+            if request.method == "PUT" and decoded not in pihole_hosts:
+                pihole_hosts.append(decoded)
+            elif request.method == "DELETE" and decoded in pihole_hosts:
+                pihole_hosts.remove(decoded)
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    pihole_node = nodes["pihole-1"].model_copy(
+        update={
+            "config": nodes["pihole-1"].config.model_copy(
+                update={"api_secret": SecretRef(provider="bitwarden", ref="pihole-api-token")}
+            )
+        }
+    )
+    assert isinstance(pihole_node.config, PiholeDnsConfig)
+    pihole_ctx = DriverContext(secrets=secrets_res, http_client_factory=_mock_client_factory(pihole_handler))
+    pihole_drv = PiholeDriver()
+    pihole_obs = await pihole_drv.observe(pihole_node, graph, pihole_ctx)
+    assert pihole_obs.status == "online" and pihole_obs.metrics["queries_total"] == 4200
+    pihole_snap = await pihole_drv.snapshot(pihole_node, graph, pihole_ctx)
+    assert pihole_snap.payload["hosts"] == ["192.168.2.99 stale.home.arpa"]
+    pihole_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[pihole_node if n.id == "pihole-1" else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    desired_h, _desired_c = desired_dns_records(pihole_node, pihole_graph)
+    assert any("vault.home.arpa" in item for item in desired_h)
+    step_ph = _step("step-pihole", "pihole-1", "pihole_dns")
+    out_ph = await pihole_drv.apply_step(step_ph, pihole_graph, pihole_graph, pihole_ctx)
+    assert out_ph.status == "ok" and "192.168.2.99 stale.home.arpa" not in pihole_hosts
+    rb_ph = await pihole_drv.rollback_step(step_ph, pihole_snap, pihole_graph, pihole_ctx)
+    assert rb_ph.status == "rolled_back" and pihole_hosts == ["192.168.2.99 stale.home.arpa"]
+
+    # 2. UniFi switch driver: observe, snapshot, PUT port_overrides, and rollback
+    sw_overrides: list[dict[str, Any]] = [{"port_idx": 1, "native_vlan": 1}]
+
+    def unifi_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-api-key") == "unifi-secret-key"
+        if request.method == "GET" and request.url.path.endswith("/stat/device"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "_id": "dev-sw-1",
+                            "ip": "192.168.2.20",
+                            "state": 1,
+                            "port_table": [{"up": True, "poe_power": "4.5"}, {"up": False, "poe_power": "0"}],
+                            "port_overrides": list(sw_overrides),
+                        }
+                    ]
+                },
+            )
+        if request.method == "PUT" and request.url.path.endswith("/rest/device/dev-sw-1"):
+            sw_overrides[:] = json.loads(request.content)["port_overrides"]
+            return httpx.Response(200, json={"meta": {"rc": "ok"}})
+        return httpx.Response(404)
+
+    sw_node = nodes["unifi-sw-1"].model_copy(
+        update={
+            "config": nodes["unifi-sw-1"].config.model_copy(
+                update={"api_secret": SecretRef(provider="bitwarden", ref="unifi-api-key")}
+            )
+        }
+    )
+    assert isinstance(sw_node.config, UniFiSwitchConfig)
+    sw_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[sw_node if n.id == "unifi-sw-1" else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    unifi_ctx = DriverContext(secrets=secrets_res, http_client_factory=_mock_client_factory(unifi_handler))
+    unifi_drv = UniFiSwitchDriver()
+    sw_obs = await unifi_drv.observe(sw_node, sw_graph, unifi_ctx)
+    assert sw_obs.status == "online" and sw_obs.metrics["ports_up"] == 1 and sw_obs.metrics["poe_watts"] == 4.5
+    sw_snap = await unifi_drv.snapshot(sw_node, sw_graph, unifi_ctx)
+    assert len(desired_port_overrides(sw_node, sw_graph)) >= 5
+    step_sw = _step("step-sw", "unifi-sw-1", "unifi_switch")
+    assert (await unifi_drv.apply_step(step_sw, sw_graph, sw_graph, unifi_ctx)).status == "ok"
+    assert len(sw_overrides) >= 5
+    assert (await unifi_drv.rollback_step(step_sw, sw_snap, sw_graph, unifi_ctx)).status == "rolled_back"
+    assert sw_overrides == [{"port_idx": 1, "native_vlan": 1}]
+
+    # 3. Caddy + Authelia drivers: verify vault.home.arpa bypass & forward_auth + live /load rollback
+    caddy_node = nodes["caddy-1"]
+    authelia_node = nodes["authelia-1"]
+    assert isinstance(caddy_node.config, CaddyProxyConfig) and isinstance(authelia_node.config, AutheliaAuthConfig)
+    caddy_doc: dict[str, Any] = render_caddy_config(caddy_node, graph)
+    routes: list[dict[str, Any]] = caddy_doc["apps"]["http"]["servers"]["homelab_https"]["routes"]
+    vault_route = next(r for r in routes if "vault.home.arpa" in r["match"][0]["host"])
+    tavern_route = next(r for r in routes if "tavern.home.arpa" in r["match"][0]["host"])
+    assert len(vault_route["handle"]) == 1  # explicit Bitwarden native-client bypass
+    assert len(tavern_route["handle"]) == 2  # Authelia forward_auth + reverse_proxy
+
+    authelia_yaml = render_authelia_access_control(authelia_node, graph)
+    assert "vault.home.arpa" in authelia_yaml and "policy: bypass" in authelia_yaml
+
+    live_caddy_cfg: dict[str, Any] = {"apps": {"http": {"servers": {"old": {"routes": []}}}}}
+
+    def caddy_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/config/":
+            return httpx.Response(200, json=live_caddy_cfg)
+        if request.url.path == "/load":
+            live_caddy_cfg.clear()
+            live_caddy_cfg.update(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/api/health":
+            return httpx.Response(200, json={"status": "OK"})
+        return httpx.Response(404)
+
+    caddy_ctx = DriverContext(secrets=secrets_res, http_client_factory=_mock_client_factory(caddy_handler))
+    caddy_drv = CaddyDriver()
+    assert (await caddy_drv.observe(caddy_node, graph, caddy_ctx)).status == "online"
+    caddy_snap = await caddy_drv.snapshot(caddy_node, graph, caddy_ctx)
+    step_caddy = _step("step-caddy", "caddy-1", "caddy_proxy")
+    assert (await caddy_drv.apply_step(step_caddy, graph, graph, caddy_ctx)).status == "ok"
+    assert "homelab_https" in live_caddy_cfg["apps"]["http"]["servers"]
+    assert (await caddy_drv.rollback_step(step_caddy, caddy_snap, graph, caddy_ctx)).status == "rolled_back"
+    assert "old" in live_caddy_cfg["apps"]["http"]["servers"]
+
+    auth_drv = AutheliaDriver()
+    assert (await auth_drv.observe(authelia_node, graph, caddy_ctx)).status == "online"
+    auth_snap = await auth_drv.snapshot(authelia_node, graph, caddy_ctx)
+    step_auth = _step("step-auth", "authelia-1", "authelia_auth")
+    assert (await auth_drv.apply_step(step_auth, graph, graph, caddy_ctx)).status == "ok"
+    assert (await auth_drv.rollback_step(step_auth, auth_snap, graph, caddy_ctx)).status == "rolled_back"
+
+    # 4. IPMI (env-only -E password, never on argv!) + Redfish HTTPS driver
+    bmc_node = nodes["truenas-r1-c1-ipmi"].model_copy(
+        update={
+            "config": nodes["truenas-r1-c1-ipmi"].config.model_copy(
+                update={"bmc_secret": SecretRef(provider="bitwarden", ref="ipmi-admin-pass")}
+            )
+        }
+    )
+    assert isinstance(bmc_node.config, IpmiBmcConfig)
+    cmd_runner = _RecordingCommandRunner({"ipmitool": (0, "Chassis Power is on\n", "")})
+    ipmi_ctx = DriverContext(secrets=secrets_res, cmd=cmd_runner)
+    ipmi_drv = IpmiBmcDriver()
+    ipmi_obs = await ipmi_drv.observe(bmc_node, graph, ipmi_ctx)
+    assert ipmi_obs.status == "online" and ipmi_obs.metrics["power_state"] == "On"
+    # Verify password was passed strictly via IPMITOOL_PASSWORD env var, NEVER on argv!
+    assert "IpmiSuperSecret99" not in " ".join(cmd_runner.calls[0][0])
+    assert cmd_runner.calls[0][1] == {"IPMITOOL_PASSWORD": "IpmiSuperSecret99"}
+    ipmi_snap = await ipmi_drv.snapshot(bmc_node, graph, ipmi_ctx)
+    bmc_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[bmc_node if n.id == bmc_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    step_bmc = _step("step-bmc", bmc_node.id, "ipmi_bmc")
+    assert (await ipmi_drv.apply_step(step_bmc, bmc_graph, bmc_graph, ipmi_ctx)).status == "ok"
+    assert (await ipmi_drv.rollback_step(step_bmc, ipmi_snap, bmc_graph, ipmi_ctx)).status == "rolled_back"
+
+    redfish_patches: list[dict[str, Any]] = []
+
+    def redfish_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/redfish/v1/Systems/1":
+            return httpx.Response(200, json={"PowerState": "On"})
+        if request.url.path == "/redfish/v1/Chassis/1/Thermal":
+            return httpx.Response(200, json={"Temperatures": [{"ReadingCelsius": 42.5}, {"ReadingCelsius": 51.0}]})
+        if request.url.path == "/redfish/v1/Chassis/1/Power":
+            return httpx.Response(200, json={"PowerControl": [{"PowerConsumedWatts": 88.2}]})
+        if request.method == "PATCH":
+            redfish_patches.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    rf_node = bmc_node.model_copy(update={"config": bmc_node.config.model_copy(update={"protocol": "redfish"})})
+    rf_ctx = DriverContext(secrets=secrets_res, http_client_factory=_mock_client_factory(redfish_handler))
+    rf_obs = await ipmi_drv.observe(rf_node, graph, rf_ctx)
+    assert rf_obs.status == "online" and rf_obs.metrics["max_temp_c"] == 51.0 and rf_obs.metrics["power_watts"] == 88.2
+    rf_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[rf_node if n.id == rf_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    assert (await ipmi_drv.apply_step(step_bmc, rf_graph, rf_graph, rf_ctx)).status == "ok"
+    assert len(redfish_patches) == 1
+
+    # 5. WireGuard driver: strips interface private key from `wg show dump`, syncs peers, rolls back
+    wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
+    peer_pub = "zBoz6Sh+m4yL0nO3qR9sT5uV7wX1yZ2aB3cD4eF5gH1="
+    dump_out = (
+        f"{wg_priv}\t{peer_pub}\t51820\toff\n{peer_pub}\t(none)\t1.2.3.4:51820\t10.8.0.2/32\t1700000\t1024\t2048\t25\n"
+    )
+    wg_runner = _RecordingCommandRunner({"wg show": (0, dump_out, ""), "wg set": (0, "", "")})
+    wg_ctx = DriverContext(cmd=wg_runner, enrolled_wg_pubkeys={"workstation-1": peer_pub})
+    wg_node = nodes["wireguard-1"]
+    assert isinstance(wg_node.config, WireGuardVpnConfig)
+    wg_drv = WireGuardDriver()
+    wg_obs = await wg_drv.observe(wg_node, graph, wg_ctx)
+    assert wg_obs.status == "online" and wg_obs.metrics["peers"] == 1
+    assert wg_priv not in wg_obs.model_dump_json()
+    wg_snap = await wg_drv.snapshot(wg_node, graph, wg_ctx)
+    assert wg_priv not in wg_snap.model_dump_json()
+    wg_edge = TopologyEdge(
+        id="wg-pc",
+        source_node="wireguard-1",
+        source_socket="peers",
+        target_node="workstation-1",
+        target_socket="wg-client",
+        data=WireGuardPeerEdgeData(allowed_ips=["10.8.0.2/32"], keepalive_s=25),
+    )
+    wg_graph = TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=[*graph.edges, wg_edge])
+    step_wg = _step("step-wg", "wireguard-1", "wireguard_vpn")
+    assert (await wg_drv.apply_step(step_wg, graph, wg_graph, wg_ctx)).status == "ok"
+    assert (await wg_drv.rollback_step(step_wg, wg_snap, graph, wg_ctx)).status == "rolled_back"
+
+    # 6. AppService driver: HTTP probe + systemd/compose toggle + rollback
+    app_runner = _RecordingCommandRunner()
+    app_ctx = DriverContext(
+        cmd=app_runner,
+        http_client_factory=_mock_client_factory(lambda _req: httpx.Response(200, text="ok")),
+    )
+    st_orig = nodes["sillytavern-app"]
+    assert isinstance(st_orig.config, AppServiceConfig)
+    st_node = st_orig.model_copy(
+        update={
+            "config": st_orig.config.model_copy(update={"runtime": "systemd"}),
+            "overrides": {"systemd_unit": "sillytavern.service"},
+        }
+    )
+    assert isinstance(st_node.config, AppServiceConfig)
+    app_drv = AppServiceDriver()
+    assert (await app_drv.observe(st_node, graph, app_ctx)).status == "online"
+    app_snap = await app_drv.snapshot(st_node, graph, app_ctx)
+    st_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[st_node if n.id == st_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    stopped_st = st_node.model_copy(update={"config": st_node.config.model_copy(update={"enabled": False})})
+    stopped_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[stopped_st if n.id == st_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    step_app = _step("step-st", st_node.id, "app_service", "stop")
+    assert (await app_drv.apply_step(step_app, st_graph, stopped_graph, app_ctx)).changes == [
+        "systemctl:stop:sillytavern.service"
+    ]
+    assert (await app_drv.rollback_step(step_app, app_snap, st_graph, app_ctx)).changes == [
+        "systemctl:start:sillytavern.service"
+    ]
+    # Also verify docker compose runtime path
+    bw_orig = nodes["bitwarden-app"]
+    assert isinstance(bw_orig.config, AppServiceConfig)
+    bw_node = bw_orig.model_copy(
+        update={
+            "config": bw_orig.config.model_copy(update={"runtime": "docker", "enabled": False}),
+            "overrides": {"compose_file": "/srv/brain/compose.yml", "compose_service": "vaultwarden"},
+        }
+    )
+    bw_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[bw_node if n.id == bw_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    step_bw = _step("step-bw", bw_node.id, "app_service", "stop")
+    assert (await app_drv.apply_step(step_bw, graph, bw_graph, app_ctx)).changes == ["compose:stop:vaultwarden"]
+
+
+async def test_truenas_websocket_jsonrpc_driver_observe_apply_and_rollback() -> None:
+    """TrueNasDriver speaks real JSON-RPC 2.0 over local loopback WebSocket (no SSH/apt)."""
+    assert truenas_ws_url("https://192.168.2.4") == "wss://192.168.2.4/api/current"
+    net_state = {"hostname": "truenas-r1-c1", "ipv4gateway": "192.168.2.1", "nameserver1": "192.168.2.3"}
+    expected_key = "1-" + "B" * 48
+
+    async def mock_truenas(ws: Any) -> None:
+        authed = False
+        async for raw in ws:
+            req = json.loads(raw)
+            call_id = req["id"]
+            method = req["method"]
+            params = req.get("params", [])
+            if method == "auth.login_with_api_key":
+                authed = params == [expected_key]
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": call_id, "result": authed}))
+            elif not authed:
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": call_id, "error": {"message": "Not authenticated"}}))
+            elif method == "system.info":
+                await ws.send(
+                    json.dumps({"jsonrpc": "2.0", "id": call_id, "result": {"version": "TrueNAS-SCALE-25.04"}})
+                )
+            elif method == "pool.query":
+                await ws.send(
+                    json.dumps({"jsonrpc": "2.0", "id": call_id, "result": [{"name": "tank", "status": "ONLINE"}]})
+                )
+            elif method == "vm.query":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "result": [{"name": "worker-1", "status": {"state": "RUNNING"}}],
+                        }
+                    )
+                )
+            elif method == "network.configuration.config":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": call_id, "result": dict(net_state)}))
+            elif method == "network.configuration.update":
+                net_state.update(params[0])
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": call_id, "result": dict(net_state)}))
+
+    async with websockets.serve(mock_truenas, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        graph = default_topology()
+        blade = graph.node_map()["truenas-r1-c1"]
+        assert isinstance(blade.config, TrueNasBladeConfig)
+        local_blade = blade.model_copy(
+            update={
+                "config": blade.config.model_copy(
+                    update={
+                        "api_url": f"http://127.0.0.1:{port}",
+                        "api_secret": SecretRef(provider="bitwarden", ref="tn-key"),
+                    }
+                )
+            }
+        )
+        local_graph = TopologyGraph(
+            racks=graph.racks,
+            nodes=[local_blade if n.id == blade.id else n for n in graph.nodes],
+            edges=graph.edges,
+        )
+        ctx = DriverContext(secrets=DictSecretResolver({"tn-key": expected_key}))
+        drv = TrueNasDriver()
+        obs = await drv.observe(local_blade, local_graph, ctx)
+        assert obs.status == "online" and obs.metrics["pools_online"] == 1 and obs.metrics["vms_running"] == 1
+        snap = await drv.snapshot(local_blade, local_graph, ctx)
+        step = _step("step-tn", blade.id, "truenas_blade")
+        updated_blade = local_blade.model_copy(
+            update={
+                "config": local_blade.config.model_copy(update={"hostname": "truenas-custom", "custom_hostname": True})
+            }
+        )
+        updated_graph = TopologyGraph(
+            racks=graph.racks,
+            nodes=[updated_blade if n.id == blade.id else n for n in graph.nodes],
+            edges=graph.edges,
+        )
+        out = await drv.apply_step(step, local_graph, updated_graph, ctx)
+        assert out.status == "ok" and net_state["hostname"] == "truenas-custom"
+        rb = await drv.rollback_step(step, snap, local_graph, ctx)
+        assert rb.status == "rolled_back" and net_state["hostname"] == "truenas-r1-c1"
+
+        # Rejected API key returns offline observation cleanly without leaking secret
+        bad_ctx = DriverContext(secrets=DictSecretResolver({"tn-key": "1-" + "Z" * 48}))
+        bad_obs = await drv.observe(local_blade, local_graph, bad_ctx)
+        assert bad_obs.status == "offline" and "ZZZZ" not in bad_obs.detail
+
+
+class _StubLiveDriver:
+    """Controllable in-memory driver for exercising PlannerService live execution & dead-man rollback."""
+
+    def __init__(self, kinds: tuple[Any, ...], *, fail_on_node: str | None = None) -> None:
+        self.node_kinds = kinds
+        self.supports_apply = True
+        self.fail_on_node = fail_on_node
+        self.applied: list[str] = []
+        self.rolled_back: list[str] = []
+
+    async def observe(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> Any:
+        from homelab_fleet.drivers.base import NodeObservation
+
+        return NodeObservation(node_id=node.id, status="online", observed_at=1.0, detail="stub online")
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        return ApplySnapshot(node_id=node.id, driver_kind=node.kind, payload={"marker": node.id})
+
+    async def apply_step(
+        self,
+        step: PlanStep,
+        _before_graph: TopologyGraph,
+        _after_graph: TopologyGraph,
+        _ctx: DriverContext,
+    ) -> StepOutcome:
+        if self.fail_on_node and step.node_id == self.fail_on_node:
+            raise DriverError(f"injected failure on {step.node_id}")
+        self.applied.append(step.node_id)
+        return StepOutcome(step_id=step.step_id, node_id=step.node_id, status="ok", detail="stub applied")
+
+    async def rollback_step(
+        self,
+        step: PlanStep,
+        snapshot: ApplySnapshot,
+        _before_graph: TopologyGraph,
+        _ctx: DriverContext,
+    ) -> StepOutcome:
+        self.rolled_back.append(snapshot.node_id)
+        return StepOutcome(
+            step_id=step.step_id, node_id=snapshot.node_id, status="rolled_back", detail="stub rolled back"
+        )
+
+
+async def test_live_apply_mid_run_rollback_and_dead_man_watchdog_confirm_or_auto_rollback(tmp_path: Path) -> None:
+    """PlannerService live_driver_apply rolls back on failure, arms dead-man timer, and confirms or auto-reverts."""
+    stub_app = _StubLiveDriver(("app_service",))
+    stub_crit = _StubLiveDriver(("caddy_proxy", "pihole_dns", "linux_host", "truenas_blade"))
+    registry = LiveDriverRegistry((stub_app, stub_crit))
+    rt = build_runtime(DataPaths(tmp_path / "live-exec"), driver_registry=registry)
+    await rt.start()
+    try:
+        topo = rt.services["topology"]
+        planner = rt.services["planner"]
+        inv = rt.services["inventory"]
+        dash = rt.services["dashboard"]
+        assert isinstance(topo, TopologyService)
+        assert isinstance(planner, PlannerService)
+        assert isinstance(inv, InventoryService)
+        assert isinstance(dash, DashboardService)
+
+        # 0. Opt-in live fleet probe flips Dashboard cards to observed online
+        probed = await inv.probe_fleet(NoInput())
+        assert "truenas-r1-c1" in probed.node_observations
+        tn_card = next(c for c in dash.state.cards if c.node_id == "truenas-r1-c1")
+        assert tn_card.status == "online" and tn_card.status_source == "observed"
+
+        # Enable live_driver_apply with short 1s dead-man grace for fast deterministic test
+        await planner.update_config(
+            PlannerConfig(approval_ttl_s=900, execution_mode="live_driver_apply", dead_man_grace_s=1)
+        )
+
+        # 1. Low-risk live apply executes driver and commits immediately
+        await topo.create_draft(CreateDraftInput(draft_id="live-stop-st", title="Stop ST"))
+        st = topo.committed.node_map()["sillytavern-app"]
+        assert isinstance(st.config, AppServiceConfig)
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="live-stop-st",
+                node=st.model_copy(update={"config": st.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        p1 = await planner.simulate(SimulateInput(draft_id="live-stop-st"))
+        r1 = await planner.apply(ApplyPlanInput(draft_id="live-stop-st", expected_topology_hash=p1.topology_hash))
+        assert r1.execution_mode == "live_driver_apply" and r1.status == "completed" and r1.run_id is not None
+        assert stub_app.applied == ["sillytavern-app"]
+        assert topo.committed.revision == 2
+
+        # 2. Mid-run driver failure rolls back prior step and leaves committed revision unchanged
+        stub_crit.fail_on_node = "pihole-1"
+        await topo.create_draft(CreateDraftInput(draft_id="live-fail-rb", title="Fail mid-run"))
+        comfy = topo.committed.node_map()["comfyui-app"]
+        assert isinstance(comfy.config, AppServiceConfig)
+        ph = topo.committed.node_map()["pihole-1"]
+        assert isinstance(ph.config, PiholeDnsConfig)
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="live-fail-rb",
+                node=comfy.model_copy(update={"config": comfy.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="live-fail-rb",
+                node=ph.model_copy(update={"config": ph.config.model_copy(update={"web_port": 8080})}),
+            )
+        )
+        p_fail = await planner.simulate(SimulateInput(draft_id="live-fail-rb"))
+        apr_fail = await planner.mint_approval(
+            MintApprovalInput(draft_id="live-fail-rb", expected_topology_hash=p_fail.topology_hash)
+        )
+        with pytest.raises(ActionError) as fail_err:
+            await planner.apply(
+                ApplyPlanInput(
+                    draft_id="live-fail-rb",
+                    expected_topology_hash=p_fail.topology_hash,
+                    approval_token=apr_fail.approval_token,
+                )
+            )
+        assert fail_err.value.status == 502
+        assert topo.committed.revision == 2  # NOT committed on failure!
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        stub_crit.fail_on_node = None
+
+        # 3. control_plane_critical live apply arms dead-man timer -> auto-rollback when unconfirmed!
+        p_dm = await planner.simulate(SimulateInput(draft_id="live-fail-rb"))
+        apr_dm = await planner.mint_approval(
+            MintApprovalInput(draft_id="live-fail-rb", expected_topology_hash=p_dm.topology_hash)
+        )
+        stub_crit.rolled_back.clear()
+        res_armed = await planner.apply(
+            ApplyPlanInput(
+                draft_id="live-fail-rb",
+                expected_topology_hash=p_dm.topology_hash,
+                approval_token=apr_dm.approval_token,
+            )
+        )
+        assert res_armed.status == "awaiting_dead_man_confirm" and res_armed.run_id is not None
+        assert res_armed.dead_man_deadline is not None
+        assert topo.committed.revision == 2
+
+        # MCP is blocked from calling interactive_only confirm-run / rollback-run
+        mcp = FleetMcpServer(rt, tier="full_operator", actor="agent")
+        with pytest.raises(ActionError) as mcp_err:
+            await mcp.call_tool("planner__confirm_run", {"run_id": res_armed.run_id})
+        assert mcp_err.value.status == 403
+
+        # Wait past 1s dead-man grace -> watchdog automatically rolls back pihole-1!
+        await asyncio.sleep(1.3)
+        assert planner.state.active_run is None
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        assert "pihole-1" in stub_crit.rolled_back
+        assert topo.committed.revision == 2
+
+        # 4. Replaying the burned approval token from step 3 is strictly rejected (403); fresh token succeeds & commits!
+        await planner.update_config(
+            PlannerConfig(approval_ttl_s=900, execution_mode="live_driver_apply", dead_man_grace_s=30)
+        )
+        with pytest.raises(ActionError) as replay_err:
+            await planner.apply(
+                ApplyPlanInput(
+                    draft_id="live-fail-rb",
+                    expected_topology_hash=p_dm.topology_hash,
+                    approval_token=apr_dm.approval_token,
+                )
+            )
+        assert replay_err.value.status == 403
+
+        apr_dm2 = await planner.mint_approval(
+            MintApprovalInput(draft_id="live-fail-rb", expected_topology_hash=p_dm.topology_hash)
+        )
+        res_armed2 = await planner.apply(
+            ApplyPlanInput(
+                draft_id="live-fail-rb",
+                expected_topology_hash=p_dm.topology_hash,
+                approval_token=apr_dm2.approval_token,
+            )
+        )
+        assert res_armed2.status == "awaiting_dead_man_confirm" and res_armed2.run_id is not None
+        # Starting a second apply while a dead-man run is armed fails with 409
+        with pytest.raises(ActionError) as busy_err:
+            await planner.apply(ApplyPlanInput(draft_id="live-fail-rb", expected_topology_hash=p_dm.topology_hash))
+        assert busy_err.value.status == 409
+        with pytest.raises(ActionError) as bad_confirm:
+            await planner.confirm_run(RunRef(run_id="run-doesnotexist"))
+        assert bad_confirm.value.status == 404
+        with pytest.raises(ActionError) as bad_rb:
+            await planner.rollback_run(RunRef(run_id="run-doesnotexist"))
+        assert bad_rb.value.status == 404
+
+        confirmed = await planner.confirm_run(RunRef(run_id=res_armed2.run_id))
+        assert confirmed.status == "completed" and confirmed.new_revision == 3
+        assert topo.committed.revision == 3
+
+        # 5. Manual rollback_run disarms timer and rolls back immediately
+        await topo.create_draft(CreateDraftInput(draft_id="manual-rb", title="Manual rollback"))
+        ph2 = topo.committed.node_map()["pihole-1"]
+        assert isinstance(ph2.config, PiholeDnsConfig)
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="manual-rb",
+                node=ph2.model_copy(update={"config": ph2.config.model_copy(update={"web_port": 8081})}),
+            )
+        )
+        p_man = await planner.simulate(SimulateInput(draft_id="manual-rb"))
+        apr_man = await planner.mint_approval(
+            MintApprovalInput(draft_id="manual-rb", expected_topology_hash=p_man.topology_hash)
+        )
+        armed3 = await planner.apply(
+            ApplyPlanInput(
+                draft_id="manual-rb",
+                expected_topology_hash=p_man.topology_hash,
+                approval_token=apr_man.approval_token,
+            )
+        )
+        assert armed3.run_id is not None
+        stub_crit.rolled_back.clear()
+        rolled = await planner.rollback_run(RunRef(run_id=armed3.run_id))
+        assert rolled.status == "rolled_back" and "pihole-1" in stub_crit.rolled_back
+        assert topo.committed.revision == 3
+    finally:
+        await rt.stop()
+
+
+async def test_truenas_blade_cloning_and_driver_edge_schema_catalog(tmp_path: Path) -> None:
+    """Real blade cloning copies source ZFS/mixins/hardware into planned bays & empty bays and exports edge schemas."""
+    # Verify driver_catalog supports_apply + edge_schema_catalog exports all 8 edge kinds
+    catalog = {drv.node_kind: drv for drv in driver_catalog()}
+    for live_kind in default_live_driver_registry().supported_apply_kinds():
+        assert catalog[live_kind].supports_apply is True
+    edge_schemas = edge_schema_catalog()
+    assert set(edge_schemas) == {
+        "ethernet",
+        "manages_bmc",
+        "dns_record",
+        "http_upstream",
+        "auth_policy",
+        "wireguard_peer",
+        "hosts_workload",
+        "depends_on",
+    }
+
+    # Pure domain blade clone: clones custom ZFS pool + overrides from truenas-r1-c1 into r1-c2, r2-c1, r2-c2
+    base = default_topology()
+    src = base.node_map()["truenas-r1-c1"]
+    assert isinstance(src.config, TrueNasBladeConfig)
+    custom_src = src.model_copy(
+        update={
+            "overrides": {"hardware": {"fan_policy": "balanced"}},
+            "config": src.config.model_copy(update={"zfs_pools": ["tank", "nvme-fast", "scratch"]}),
+        }
+    )
+    expanded_racks = [base.racks[0].model_copy(update={"blade_cols": 3})]
+    base_3col = TopologyGraph(
+        racks=expanded_racks,
+        nodes=[custom_src if n.id == "truenas-r1-c1" else n for n in base.nodes],
+        edges=base.edges,
+    )
+    cloned_graph, cloned_ids = plan_blade_clone_graph(base_3col, source_node_id="truenas-r1-c1")
+    assert set(cloned_ids) == {
+        "truenas-r1-c2",
+        "truenas-r1-c3",
+        "truenas-r2-c1",
+        "truenas-r2-c2",
+        "truenas-r2-c3",
+    }
+    r1c2 = cloned_graph.node_map()["truenas-r1-c2"]
+    assert isinstance(r1c2.config, TrueNasBladeConfig)
+    assert r1c2.config.zfs_pools == ["tank", "nvme-fast", "scratch"]
+    assert r1c2.overrides["hardware"] == {"fan_policy": "balanced"}
+    # Fresh unoccupied bay (1, 3) created blade + paired BMC + switch ethernet ports!
+    r1c3 = cloned_graph.node_map()["truenas-r1-c3"]
+    assert r1c3.lifecycle == "planned" and "truenas-r1-c3-ipmi" in cloned_graph.node_map()
+    assert any(e.target_node == "truenas-r1-c3" and e.data.kind == "ethernet" for e in cloned_graph.edges)
+
+    with pytest.raises(ProfileError, match="own bay"):
+        plan_blade_clone_graph(base, source_node_id="truenas-r1-c1", target_bays=[(1, 1)])
+
+    # End-to-end service clone-blade creates a reviewable draft that simulates cleanly
+    data_dir = tmp_path / "clone-svc"
+    rt = build_runtime(DataPaths(data_dir))
+    await rt.start()
+    try:
+        profiles = rt.services["profiles"]
+        planner = rt.services["planner"]
+        assert isinstance(profiles, ProfilesService) and isinstance(planner, PlannerService)
+        res = await profiles.clone_blade(CloneBladeInput(draft_id="clone-all-bays", source_node_id="truenas-r1-c1"))
+        assert res.cloned_node_ids == ["truenas-r1-c2", "truenas-r2-c1", "truenas-r2-c2"]
+        sim = await planner.simulate(SimulateInput(draft_id="clone-all-bays"))
+        assert sim.blocked is False
+    finally:
+        await rt.stop()
+
+
+def test_cli_clone_blade_and_http_driver_edge_schemas(tmp_path: Path) -> None:
+    """CLI `clone-blade` and HTTP `/api/services/drivers/state` + inventory config work end-to-end."""
+    data_dir = tmp_path / "clone-cli"
+    assert cli_main(["--data-dir", str(data_dir), "clone-blade", "--draft-id", "clone-via-cli"]) == 0
+    app = build_app(paths=DataPaths(data_dir), static_dir=Path("/nonexistent"))
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        drv_state = client.get("/api/services/drivers/state").json()["state"]
+        assert "ethernet" in drv_state["edge_schemas"]
+        assert "http_upstream" in drv_state["edge_schemas"]
+        inv_cfg = client.put(
+            "/api/services/inventory/config",
+            json={"local_host_node_id": "workstation-1", "forge_scan_roots": [], "enable_remote_probes": False},
+        )
+        assert inv_cfg.status_code == 200
+        assert InventoryConfig.model_validate(inv_cfg.json()).enable_remote_probes is False
+    # Unknown clone source returns non-zero exit code cleanly
+    assert cli_main(["--data-dir", str(data_dir), "clone-blade", "--draft-id", "bad", "--source", "missing-node"]) == 1
+
+
+async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise HTTP errors, network failures, CNAMEs, timeouts, wrong node kinds, and clone validation errors."""
+    from homelab_fleet.domain.topology import DnsRecordEdgeData
+
+    graph = default_topology()
+    nodes = graph.node_map()
+    wrong_node = nodes["gateway-1"]
+
+    def _err_500(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    def _connect_fail(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    err_ctx = DriverContext(http_client_factory=_mock_client_factory(_err_500))
+    net_ctx = DriverContext(http_client_factory=_mock_client_factory(_connect_fail))
+    fail_cmd = _RecordingCommandRunner(
+        {"ipmitool": (1, "", "err"), "wg": (1, "", "err"), "systemctl": (1, "", "err"), "docker": (1, "", "err")}
+    )
+    fail_cmd_ctx = DriverContext(cmd=fail_cmd, secrets=DictSecretResolver({"ipmi-k": "secret123"}))
+
+    # 1. RuntimeSecretResolver missing binary, non-zero exit, empty output, and timeout
+    empty_bin = tmp_path / "err-bin"
+    empty_bin.mkdir()
+    for name, body in (
+        ("bw", "#!/usr/bin/env bash\necho 'failed' >&2\nexit 1\n"),
+        ("op", "#!/usr/bin/env bash\nprintf ''\n"),
+        ("secret-tool", "#!/usr/bin/env bash\nsleep 2\n"),
+    ):
+        p = empty_bin / name
+        p.write_text(body, encoding="utf-8")
+        p.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{empty_bin}:/usr/bin:/bin")
+    rt_res = RuntimeSecretResolver(timeout_s=0.15)
+    with pytest.raises(SecretResolutionError, match="failed"):
+        await rt_res.resolve(SecretRef(provider="bitwarden", ref="k1"))
+    with pytest.raises(SecretResolutionError, match="empty"):
+        await rt_res.resolve(SecretRef(provider="onepassword", ref="item-name"))
+    with pytest.raises(SecretResolutionError, match="timed out"):
+        await rt_res.resolve(SecretRef(provider="keyring", ref="k1"))
+    monkeypatch.setenv("PATH", str(tmp_path / "nonexistent-dir"))
+    with pytest.raises(SecretResolutionError, match="unavailable"):
+        await rt_res.resolve(SecretRef(provider="bitwarden", ref="k1"))
+
+    # SubprocessCommandRunner timeout and missing binary
+    import sys
+
+    sub = SubprocessCommandRunner()
+    with pytest.raises(DriverError, match="failed to start"):
+        await sub.run(["definitely-not-a-real-binary-xyz"])
+    with pytest.raises(DriverError, match="timed out"):
+        await sub.run([sys.executable, "-c", "import time; time.sleep(2)"], timeout_s=0.1)
+
+    # 2. Pi-hole: CNAME add/delete, auth error, 500s, connect errors, wrong kind, custom api_url
+    ph_drv = PiholeDriver()
+    ph_raw = nodes["pihole-1"]
+    assert isinstance(ph_raw.config, PiholeDnsConfig)
+    # Missing secret during observe returns clean offline observation instead of raising
+    assert (await ph_drv.observe(ph_raw, graph, err_ctx)).status == "offline"
+    ph_node = ph_raw.model_copy(
+        update={
+            "config": ph_raw.config.model_copy(update={"api_secret": None}),
+            "overrides": {"api_url": "http://127.0.0.1:8080"},
+        }
+    )
+    assert isinstance(ph_node.config, PiholeDnsConfig)
+    with pytest.raises(DriverError):
+        await ph_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await ph_drv.snapshot(wrong_node, graph, err_ctx)
+    assert (await ph_drv.observe(ph_node, graph, err_ctx)).status == "degraded"
+    assert (await ph_drv.observe(ph_node, graph, net_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await ph_drv.snapshot(ph_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await ph_drv.snapshot(ph_node, graph, net_ctx)
+    assert (await ph_drv.apply_step(_step("s", "gateway-1", "pihole_dns"), graph, graph, err_ctx)).status == "skipped"
+    assert (
+        await ph_drv.rollback_step(
+            _step("s", "gateway-1", "pihole_dns"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="pihole_dns"),
+            graph,
+            err_ctx,
+        )
+    ).status == "skipped"
+
+    cnames_live = ["old.home.arpa,brain-1"]
+
+    def ph_cname_handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/api/config/dns/hosts":
+            return httpx.Response(200, json={"config": {"dns": {"hosts": []}}})
+        if p == "/api/config/dns/cnameRecords":
+            return httpx.Response(200, json={"config": {"dns": {"cnameRecords": list(cnames_live)}}})
+        if p.startswith(("/api/config/dns/cnameRecords/", "/api/config/dns/hosts/")):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(500)
+
+    cname_edge = TopologyEdge(
+        id="dns-cname-1",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="caddy-1",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="alias.home.arpa", record_type="CNAME"),
+    )
+    cname_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[ph_node if n.id == "pihole-1" else n for n in graph.nodes],
+        edges=[*graph.edges, cname_edge],
+    )
+    ph_cname_ctx = DriverContext(http_client_factory=_mock_client_factory(ph_cname_handler))
+    out_cn = await ph_drv.apply_step(_step("cn", "pihole-1", "pihole_dns"), cname_graph, cname_graph, ph_cname_ctx)
+    assert any("+CNAME" in c for c in out_cn.changes) and any("-CNAME" in c for c in out_cn.changes)
+
+    # Pi-hole auth failure + missing sid + connect failure on apply
+    ph_sec_node = ph_node.model_copy(
+        update={"config": ph_node.config.model_copy(update={"api_secret": SecretRef(provider="env", ref="k")})}
+    )
+    ph_sec_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[ph_sec_node if n.id == "pihole-1" else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    bad_auth_ctx = DriverContext(
+        secrets=DictSecretResolver({"k": "pw"}),
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(401, json={})),
+    )
+    with pytest.raises(DriverError, match="auth failed"):
+        await ph_drv.snapshot(ph_sec_node, ph_sec_graph, bad_auth_ctx)
+    no_sid_ctx = DriverContext(
+        secrets=DictSecretResolver({"k": "pw"}),
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(200, json={"session": {}})),
+    )
+    with pytest.raises(DriverError, match="missing session sid"):
+        await ph_drv.snapshot(ph_sec_node, ph_sec_graph, no_sid_ctx)
+    with pytest.raises(DriverError):
+        await ph_drv.apply_step(_step("s", "pihole-1", "pihole_dns"), cname_graph, cname_graph, net_ctx)
+
+    # 3. UniFi error paths
+    sw_drv = UniFiSwitchDriver()
+    sw_raw = nodes["unifi-sw-1"]
+    assert isinstance(sw_raw.config, UniFiSwitchConfig)
+    sw_node = sw_raw.model_copy(update={"config": sw_raw.config.model_copy(update={"api_secret": None})})
+    sw_nosec_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[sw_node if n.id == "unifi-sw-1" else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(DriverError):
+        await sw_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await sw_drv.snapshot(wrong_node, graph, err_ctx)
+    assert (await sw_drv.observe(sw_node, graph, err_ctx)).status == "offline"
+    empty_sw_ctx = DriverContext(
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(200, json={"data": []}))
+    )
+    assert (await sw_drv.observe(sw_node, graph, empty_sw_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await sw_drv.snapshot(sw_node, graph, net_ctx)
+    with pytest.raises(DriverError):
+        await sw_drv.apply_step(_step("s", "unifi-sw-1", "unifi_switch"), sw_nosec_graph, sw_nosec_graph, net_ctx)
+    assert (await sw_drv.apply_step(_step("s", "gateway-1", "unifi_switch"), graph, graph, err_ctx)).status == "skipped"
+    assert (
+        await sw_drv.rollback_step(
+            _step("s", "gateway-1", "unifi_switch"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="unifi_switch"),
+            graph,
+            err_ctx,
+        )
+    ).status == "skipped"
+
+    # 4. IPMI / Redfish error paths
+    ipmi_drv = IpmiBmcDriver()
+    bmc_raw = nodes["truenas-r1-c1-ipmi"]
+    assert isinstance(bmc_raw.config, IpmiBmcConfig)
+    # Seeded bmc_secret with missing key returns offline cleanly
+    assert (await ipmi_drv.observe(bmc_raw, graph, fail_cmd_ctx)).status == "offline"
+    bmc_no_sec = bmc_raw.model_copy(update={"config": bmc_raw.config.model_copy(update={"bmc_secret": None})})
+    bmc_nosec_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[bmc_no_sec if n.id == bmc_no_sec.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(DriverError):
+        await ipmi_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await ipmi_drv.snapshot(wrong_node, graph, err_ctx)
+    assert (await ipmi_drv.observe(bmc_no_sec, graph, fail_cmd_ctx)).status == "unknown"
+    bmc_with_sec = bmc_no_sec.model_copy(
+        update={"config": bmc_no_sec.config.model_copy(update={"bmc_secret": SecretRef(provider="env", ref="ipmi-k")})}
+    )
+    assert (await ipmi_drv.observe(bmc_with_sec, graph, fail_cmd_ctx)).status == "offline"
+    with pytest.raises(DriverError, match="missing bmc_secret"):
+        await ipmi_drv.apply_step(_step("s", bmc_no_sec.id, "ipmi_bmc"), bmc_nosec_graph, bmc_nosec_graph, fail_cmd_ctx)
+    bmc_fail_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[bmc_with_sec if n.id == bmc_with_sec.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(DriverError, match="exited 1"):
+        await ipmi_drv.apply_step(_step("s", bmc_with_sec.id, "ipmi_bmc"), bmc_fail_graph, bmc_fail_graph, fail_cmd_ctx)
+    rf_no_sec = bmc_no_sec.model_copy(update={"config": bmc_no_sec.config.model_copy(update={"protocol": "redfish"})})
+    assert (await ipmi_drv.observe(rf_no_sec, graph, err_ctx)).status == "degraded"
+    assert (await ipmi_drv.observe(rf_no_sec, graph, net_ctx)).status == "offline"
+    rf_fail_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[rf_no_sec if n.id == rf_no_sec.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(DriverError, match="HTTP 500"):
+        await ipmi_drv.apply_step(_step("s", rf_no_sec.id, "ipmi_bmc"), rf_fail_graph, rf_fail_graph, err_ctx)
+    assert (
+        await ipmi_drv.apply_step(_step("s", "truenas-r1-c2-ipmi", "ipmi_bmc"), graph, graph, err_ctx)
+    ).status == "skipped"
+    assert (
+        await ipmi_drv.rollback_step(
+            _step("s", "gateway-1", "ipmi_bmc"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="ipmi_bmc"),
+            graph,
+            err_ctx,
+        )
+    ).status == "skipped"
+
+    # 5. Brain drivers (Caddy, Authelia, WireGuard, AppService) error paths
+    caddy_drv = CaddyDriver()
+    caddy_node = nodes["caddy-1"].model_copy(update={"overrides": {"admin_url": "http://127.0.0.1:2019"}})
+    assert (await caddy_drv.observe(caddy_node, graph, err_ctx)).status == "degraded"
+    assert (await caddy_drv.observe(caddy_node, graph, net_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await caddy_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await caddy_drv.snapshot(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await caddy_drv.snapshot(caddy_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await caddy_drv.snapshot(caddy_node, graph, net_ctx)
+    with pytest.raises(DriverError):
+        await caddy_drv.apply_step(_step("s", "caddy-1", "caddy_proxy"), graph, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await caddy_drv.apply_step(_step("s", "caddy-1", "caddy_proxy"), graph, graph, net_ctx)
+    assert (
+        await caddy_drv.apply_step(_step("s", "gateway-1", "caddy_proxy"), graph, graph, err_ctx)
+    ).status == "skipped"
+    assert (
+        await caddy_drv.rollback_step(
+            _step("s", "gateway-1", "caddy_proxy"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="caddy_proxy"),
+            graph,
+            err_ctx,
+        )
+    ).status == "skipped"
+
+    auth_drv = AutheliaDriver()
+    auth_node = nodes["authelia-1"]
+    assert (await auth_drv.observe(auth_node, graph, err_ctx)).status == "degraded"
+    assert (await auth_drv.observe(auth_node, graph, net_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await auth_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await auth_drv.snapshot(wrong_node, graph, err_ctx)
+    assert (
+        await auth_drv.apply_step(_step("s", "gateway-1", "authelia_auth"), graph, graph, err_ctx)
+    ).status == "skipped"
+    assert (
+        await auth_drv.rollback_step(
+            _step("s", "gateway-1", "authelia_auth"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="authelia_auth"),
+            graph,
+            err_ctx,
+        )
+    ).status == "rolled_back"
+
+    wg_drv = WireGuardDriver()
+    wg_node = nodes["wireguard-1"]
+    assert (await wg_drv.observe(wg_node, graph, fail_cmd_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await wg_drv.observe(wrong_node, graph, fail_cmd_ctx)
+    with pytest.raises(DriverError):
+        await wg_drv.snapshot(wrong_node, graph, fail_cmd_ctx)
+    with pytest.raises(DriverError, match="wg show"):
+        await wg_drv.snapshot(wg_node, graph, fail_cmd_ctx)
+    assert (
+        await wg_drv.apply_step(_step("s", "gateway-1", "wireguard_vpn"), graph, graph, fail_cmd_ctx)
+    ).status == "skipped"
+    assert (
+        await wg_drv.rollback_step(
+            _step("s", "gateway-1", "wireguard_vpn"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="wireguard_vpn"),
+            graph,
+            fail_cmd_ctx,
+        )
+    ).status == "skipped"
+
+    app_drv = AppServiceDriver()
+    st_node = nodes["sillytavern-app"]
+    assert isinstance(st_node.config, AppServiceConfig)
+    assert (await app_drv.observe(st_node, graph, err_ctx)).status == "degraded"
+    assert (await app_drv.observe(st_node, graph, net_ctx)).status == "offline"
+    stopped_app = st_node.model_copy(update={"config": st_node.config.model_copy(update={"enabled": False})})
+    assert (await app_drv.observe(stopped_app, graph, err_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await app_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await app_drv.snapshot(wrong_node, graph, err_ctx)
+    assert (await app_drv.apply_step(_step("s", "gateway-1", "app_service"), graph, graph, err_ctx)).status == "skipped"
+    assert (
+        await app_drv.rollback_step(
+            _step("s", "gateway-1", "app_service"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="app_service"),
+            graph,
+            err_ctx,
+        )
+    ).status == "skipped"
+    sys_node = st_node.model_copy(
+        update={
+            "config": st_node.config.model_copy(update={"runtime": "systemd"}),
+            "overrides": {"systemd_unit": "bad.service"},
+        }
+    )
+    sys_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[sys_node if n.id == sys_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(DriverError, match="exited 1"):
+        await app_drv.apply_step(_step("s", sys_node.id, "app_service"), sys_graph, sys_graph, fail_cmd_ctx)
+
+    # 6. TrueNAS error paths (missing secret, wrong kind, wss SSL context, planned skip)
+    tn_drv = TrueNasDriver()
+    tn_node = nodes["truenas-r1-c1"]
+    assert (await tn_drv.observe(tn_node, graph, err_ctx)).status == "offline"
+    with pytest.raises(DriverError):
+        await tn_drv.observe(wrong_node, graph, err_ctx)
+    with pytest.raises(DriverError):
+        await tn_drv.snapshot(wrong_node, graph, err_ctx)
+    assert tn_drv._ssl_context("wss://192.168.2.4/api/current", DriverContext(verify_tls=True)) is not None
+    assert tn_drv._ssl_context("wss://192.168.2.4/api/current", DriverContext(verify_tls=False)) is not None
+    assert (
+        await tn_drv.apply_step(_step("s", "truenas-r1-c2", "truenas_blade"), graph, graph, err_ctx)
+    ).status == "skipped"
+    assert (
+        await tn_drv.rollback_step(
+            _step("s", "gateway-1", "truenas_blade"),
+            ApplySnapshot(node_id="gateway-1", driver_kind="truenas_blade"),
+            graph,
+            err_ctx,
+        )
+    ).status == "skipped"
+
+    # 7. Blade clone validation errors in domain/profiles.py
+    with pytest.raises(ProfileError, match="existing truenas_blade"):
+        plan_blade_clone_graph(graph, source_node_id="gateway-1")
+    unplaced_blade = tn_node.model_copy(update={"rack_placement": None})
+    g_unplaced = TopologyGraph(
+        racks=graph.racks,
+        nodes=[unplaced_blade if n.id == tn_node.id else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(ProfileError, match="blade_bay placement"):
+        plan_blade_clone_graph(g_unplaced, source_node_id="truenas-r1-c1")
+    with pytest.raises(ProfileError, match="out of bounds"):
+        plan_blade_clone_graph(graph, source_node_id="truenas-r1-c1", target_bays=[(9, 9)])
+    _, deduped_ids = plan_blade_clone_graph(graph, source_node_id="truenas-r1-c1", target_bays=[(1, 2), (1, 2)])
+    assert deduped_ids == ["truenas-r1-c2"]
+
+
+async def test_live_apply_commit_conflict_rollback_and_mcp_approval_burn(tmp_path: Path) -> None:
+    """Live apply burns approval atomically, rolls back on SQLite commit conflict, and cancels armed timer on stop()."""
+    from homelab_fleet.core.db import ApprovalConsumedError
+    from homelab_fleet.drivers.base import NodeObservation
+
+    class _ConflictRollingDriver(_StubLiveDriver):
+        def __init__(self, kinds: tuple[Any, ...], *, on_apply: Any = None, fail_rollback: bool = False) -> None:
+            super().__init__(kinds)
+            self._on_apply = on_apply
+            self._fail_rollback = fail_rollback
+
+        async def apply_step(
+            self, step: PlanStep, before_graph: TopologyGraph, after_graph: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            res = await super().apply_step(step, before_graph, after_graph, ctx)
+            if self._on_apply is not None:
+                await self._on_apply(step)
+            return res
+
+        async def rollback_step(
+            self, step: PlanStep, snapshot: ApplySnapshot, before_graph: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            if self._fail_rollback:
+                raise DriverError("simulated rollback failure")
+            return await super().rollback_step(step, snapshot, before_graph, ctx)
+
+    # 1. Direct offline app observation surfaces degraded/observed on Dashboard + enrolled WG pubkey loaded into ctx
+    rt = build_runtime(DataPaths(tmp_path / "conflict-exec"), driver_registry=LiveDriverRegistry(()))
+    await rt.start()
+    try:
+        dash = rt.services["dashboard"]
+        planner = rt.services["planner"]
+        topo = rt.services["topology"]
+        assert isinstance(dash, DashboardService) and isinstance(planner, PlannerService)
+        assert isinstance(topo, TopologyService)
+        dash._on_observation(
+            NodeObservation(node_id="sillytavern-app", status="offline", observed_at=1.0, detail="down")
+        )
+        st_card = next(c for c in dash.state.cards if c.node_id == "sillytavern-app")
+        assert st_card.status == "degraded" and st_card.status_source == "observed"
+
+        # Seed an enrolled node WG pubkey to verify _build_driver_context loads it
+        await rt.db.kv_put(
+            "enrolled_nodes",
+            "workstation-1",
+            {"wireguard_public_key": "zBoz6Sh+m4yL0nO3qR9sT5uV7wX1yZ2aB3cD4eF5gH1="},
+        )
+        dctx = await planner._build_driver_context()
+        assert dctx.enrolled_wg_pubkeys["workstation-1"] == "zBoz6Sh+m4yL0nO3qR9sT5uV7wX1yZ2aB3cD4eF5gH1="
+
+        # Direct consume_approval_atomic rejects unknown/forbid_actor/replayed tokens
+        with pytest.raises(ApprovalConsumedError):
+            await rt.db.consume_approval_atomic(
+                approval_token_hash="0" * 64,
+                approval_plan_id="p",
+                approval_topology_hash="h",
+                forbid_actor_norm="agent",
+                now=1.0,
+            )
+
+        # Unbacked driver step in live_driver_apply skips cleanly & commits desired state
+        await planner.update_config(
+            PlannerConfig(approval_ttl_s=900, execution_mode="live_driver_apply", dead_man_grace_s=30)
+        )
+        await topo.create_draft(CreateDraftInput(draft_id="skip-unbacked", title="Skip unbacked"))
+        st = topo.committed.node_map()["sillytavern-app"]
+        assert isinstance(st.config, AppServiceConfig)
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="skip-unbacked",
+                node=st.model_copy(update={"config": st.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        p_skip = await planner.simulate(SimulateInput(draft_id="skip-unbacked"))
+        r_skip = await planner.apply(
+            ApplyPlanInput(draft_id="skip-unbacked", expected_topology_hash=p_skip.topology_hash)
+        )
+        assert r_skip.status == "completed" and planner.state.recent_runs[-1].step_results[0].status == "skipped"
+    finally:
+        await rt.stop()
+
+    # 2. Immediate live apply rolls back hardware when SQLite revision bumps concurrently mid-apply!
+    rt2_holder: list[Any] = []
+
+    async def _bump_revision_mid_apply(_step: PlanStep) -> None:
+        topo_svc: TopologyService = rt2_holder[0].services["topology"]
+        # Simulate external writer advancing committed revision before SQLite commit
+        bumped = topo_svc.committed.model_copy(update={"revision": topo_svc.committed.revision + 1})
+        await rt2_holder[0].db.kv_put("topology", "committed", bumped.model_dump(mode="json"))
+
+    drv_conflict = _ConflictRollingDriver(("app_service",), on_apply=_bump_revision_mid_apply)
+    drv_crit = _ConflictRollingDriver(("pihole_dns",))
+    rt2 = build_runtime(
+        DataPaths(tmp_path / "conflict-exec-2"),
+        driver_registry=LiveDriverRegistry((drv_conflict, drv_crit)),
+    )
+    rt2_holder.append(rt2)
+    await rt2.start()
+    try:
+        topo2 = rt2.services["topology"]
+        planner2 = rt2.services["planner"]
+        assert isinstance(topo2, TopologyService) and isinstance(planner2, PlannerService)
+        await planner2.update_config(
+            PlannerConfig(approval_ttl_s=900, execution_mode="live_driver_apply", dead_man_grace_s=30)
+        )
+        await topo2.create_draft(CreateDraftInput(draft_id="race-app", title="Race app"))
+        st2 = topo2.committed.node_map()["sillytavern-app"]
+        assert isinstance(st2.config, AppServiceConfig)
+        await topo2.upsert_node(
+            UpsertNodeInput(
+                draft_id="race-app",
+                node=st2.model_copy(update={"config": st2.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        p_race = await planner2.simulate(SimulateInput(draft_id="race-app"))
+        with pytest.raises(ActionError) as conf_err:
+            await planner2.apply(ApplyPlanInput(draft_id="race-app", expected_topology_hash=p_race.topology_hash))
+        assert conf_err.value.status == 409
+        assert "sillytavern-app" in drv_conflict.rolled_back
+        assert planner2.state.recent_runs[-1].status == "rolled_back"
+
+        # 3. confirm_run also rolls back hardware if SQLite revision changed while awaiting confirmation!
+        await topo2.reload_from_db()
+        await topo2.create_draft(CreateDraftInput(draft_id="race-dm", title="Race dead-man"))
+        ph2 = topo2.committed.node_map()["pihole-1"]
+        assert isinstance(ph2.config, PiholeDnsConfig)
+        await topo2.upsert_node(
+            UpsertNodeInput(
+                draft_id="race-dm",
+                node=ph2.model_copy(update={"config": ph2.config.model_copy(update={"web_port": 8089})}),
+            )
+        )
+        p_dm = await planner2.simulate(SimulateInput(draft_id="race-dm"))
+        apr = await planner2.mint_approval(
+            MintApprovalInput(draft_id="race-dm", expected_topology_hash=p_dm.topology_hash)
+        )
+        armed = await planner2.apply(
+            ApplyPlanInput(
+                draft_id="race-dm",
+                expected_topology_hash=p_dm.topology_hash,
+                approval_token=apr.approval_token,
+            )
+        )
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+        # Concurrent revision bump before operator clicks Confirm -> confirm_run rolls back pihole-1!
+        bumped2 = topo2.committed.model_copy(update={"revision": topo2.committed.revision + 1})
+        await rt2.db.kv_put("topology", "committed", bumped2.model_dump(mode="json"))
+        drv_crit.rolled_back.clear()
+        with pytest.raises(ActionError) as dm_conf_err:
+            await planner2.confirm_run(RunRef(run_id=armed.run_id))
+        assert dm_conf_err.value.status == 409
+        assert "pihole-1" in drv_crit.rolled_back
+
+        # 4. Armed dead-man timer cancels cleanly during runtime.stop()
+        await topo2.reload_from_db()
+        await topo2.create_draft(CreateDraftInput(draft_id="stop-armed", title="Stop while armed"))
+        ph3 = topo2.committed.node_map()["pihole-1"]
+        assert isinstance(ph3.config, PiholeDnsConfig)
+        await topo2.upsert_node(
+            UpsertNodeInput(
+                draft_id="stop-armed",
+                node=ph3.model_copy(update={"config": ph3.config.model_copy(update={"web_port": 8090})}),
+            )
+        )
+        p_stop = await planner2.simulate(SimulateInput(draft_id="stop-armed"))
+        apr_stop = await planner2.mint_approval(
+            MintApprovalInput(draft_id="stop-armed", expected_topology_hash=p_stop.topology_hash)
+        )
+        armed_stop = await planner2.apply(
+            ApplyPlanInput(
+                draft_id="stop-armed",
+                expected_topology_hash=p_stop.topology_hash,
+                approval_token=apr_stop.approval_token,
+            )
+        )
+        assert armed_stop.status == "awaiting_dead_man_confirm"
+    finally:
+        await rt2.stop()
+    assert planner2.state.active_run is None
+
+
+async def test_phase2_review_regressions_r1_to_r13(tmp_path: Path) -> None:
+    """Regression suite covering review findings R1-R4, R6-R7, R11-R13 across backend & drivers."""
+    from homelab_fleet.domain.topology import AuthPolicyEdgeData, HttpUpstreamEdgeData
+
+    # R1: Live apply of clone-blade draft skips planned TrueNAS blades without calling snapshot on them
+    rt_clone = build_runtime(
+        DataPaths(tmp_path / "clone-live-r1"),
+        driver_registry=default_live_driver_registry(),
+    )
+    await rt_clone.start()
+    try:
+        profiles = rt_clone.services["profiles"]
+        planner = rt_clone.services["planner"]
+        topo = rt_clone.services["topology"]
+        assert isinstance(profiles, ProfilesService)
+        assert isinstance(planner, PlannerService)
+        assert isinstance(topo, TopologyService)
+        await planner.update_config(
+            PlannerConfig(approval_ttl_s=900, execution_mode="live_driver_apply", dead_man_grace_s=30)
+        )
+        await profiles.clone_blade(CloneBladeInput(draft_id="clone-live-r1", source_node_id="truenas-r1-c1"))
+        sim = await planner.simulate(SimulateInput(draft_id="clone-live-r1"))
+        token: str | None = None
+        if sim.highest_risk in {"high", "control_plane_critical"}:
+            apr = await planner.mint_approval(
+                MintApprovalInput(draft_id="clone-live-r1", expected_topology_hash=sim.topology_hash)
+            )
+            token = apr.approval_token
+        applied = await planner.apply(
+            ApplyPlanInput(
+                draft_id="clone-live-r1",
+                expected_topology_hash=sim.topology_hash,
+                approval_token=token,
+            )
+        )
+        assert applied.status == "completed"
+        assert topo.committed.revision == 2
+        assert all(step.status == "skipped" for step in planner.state.recent_runs[-1].step_results)
+    finally:
+        await rt_clone.stop()
+
+    # R2: Caddy & Authelia match *.sub.home.arpa bypass ahead of broader *.home.arpa two_factor
+    base_graph = default_topology()
+    r2_edges = [
+        *base_graph.edges,
+        TopologyEdge(
+            id="http-sub-app",
+            source_node="caddy-1",
+            source_socket="upstreams",
+            target_node="sillytavern-app",
+            target_socket="http-in",
+            data=HttpUpstreamEdgeData(hostname="app.sub.home.arpa", upstream_port=8000),
+        ),
+        TopologyEdge(
+            id="auth-sub-bypass",
+            source_node="authelia-1",
+            source_socket="policies",
+            target_node="caddy-1",
+            target_socket="auth",
+            data=AuthPolicyEdgeData(
+                domain_pattern="*.sub.home.arpa",
+                policy="bypass",
+                justification="Subdomain native client auth",
+            ),
+        ),
+    ]
+    r2_graph = TopologyGraph(racks=base_graph.racks, nodes=base_graph.nodes, edges=r2_edges)
+    r2_nodes = r2_graph.node_map()
+    authelia_yaml = render_authelia_access_control(r2_nodes["authelia-1"], r2_graph)
+    assert authelia_yaml.index("*.sub.home.arpa") < authelia_yaml.index("*.home.arpa")
+    caddy_doc: dict[str, Any] = render_caddy_config(r2_nodes["caddy-1"], r2_graph)
+    sub_route = next(
+        r
+        for r in caddy_doc["apps"]["http"]["servers"]["homelab_https"]["routes"]
+        if "app.sub.home.arpa" in r["match"][0]["host"]
+    )
+    assert len(sub_route["handle"]) == 1  # bypass skips Authelia forward_auth!
+
+    # R3: Redfish transport errors wrap in DriverError; unexpected ValueError in apply/rollback rolls back cleanly
+    bmc = base_graph.node_map()["truenas-r1-c1-ipmi"]
+    assert isinstance(bmc.config, IpmiBmcConfig)
+    rf_bmc = bmc.model_copy(
+        update={"config": bmc.config.model_copy(update={"protocol": "redfish", "bmc_secret": None})}
+    )
+    rf_graph = TopologyGraph(
+        racks=base_graph.racks,
+        nodes=[rf_bmc if n.id == rf_bmc.id else n for n in base_graph.nodes],
+        edges=base_graph.edges,
+    )
+
+    def _connect_err(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("redfish unreachable")
+
+    with pytest.raises(DriverError, match="Redfish fan policy request failed"):
+        await IpmiBmcDriver().apply_step(
+            _step("rf-net", rf_bmc.id, "ipmi_bmc"),
+            rf_graph,
+            rf_graph,
+            DriverContext(http_client_factory=_mock_client_factory(_connect_err)),
+        )
+
+    class _ExplodingDriver(_StubLiveDriver):
+        async def apply_step(
+            self, step: PlanStep, before_graph: TopologyGraph, after_graph: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            if step.node_id == "pihole-1":
+                raise ValueError("unexpected decode error")
+            return await super().apply_step(step, before_graph, after_graph, ctx)
+
+        async def rollback_step(
+            self, step: PlanStep, snapshot: ApplySnapshot, before_graph: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            raise ValueError("unexpected rollback boom")
+
+    explode_app = _StubLiveDriver(("app_service",))
+    explode_crit = _ExplodingDriver(("pihole_dns",))
+    rt_exp = build_runtime(
+        DataPaths(tmp_path / "explode-r3"),
+        driver_registry=LiveDriverRegistry((explode_app, explode_crit)),
+    )
+    await rt_exp.start()
+    try:
+        topo_e = rt_exp.services["topology"]
+        plan_e = rt_exp.services["planner"]
+        inv_e = rt_exp.services["inventory"]
+        assert isinstance(topo_e, TopologyService)
+        assert isinstance(plan_e, PlannerService)
+        assert isinstance(inv_e, InventoryService)
+        await plan_e.update_config(
+            PlannerConfig(approval_ttl_s=900, execution_mode="live_driver_apply", dead_man_grace_s=30)
+        )
+        await topo_e.create_draft(CreateDraftInput(draft_id="explode-draft", title="Explode"))
+        st_e = topo_e.committed.node_map()["sillytavern-app"]
+        ph_e = topo_e.committed.node_map()["pihole-1"]
+        assert isinstance(st_e.config, AppServiceConfig) and isinstance(ph_e.config, PiholeDnsConfig)
+        await topo_e.upsert_node(
+            UpsertNodeInput(
+                draft_id="explode-draft",
+                node=st_e.model_copy(update={"config": st_e.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        await topo_e.upsert_node(
+            UpsertNodeInput(
+                draft_id="explode-draft",
+                node=ph_e.model_copy(update={"config": ph_e.config.model_copy(update={"web_port": 8082})}),
+            )
+        )
+        pe = await plan_e.simulate(SimulateInput(draft_id="explode-draft"))
+        apre = await plan_e.mint_approval(
+            MintApprovalInput(draft_id="explode-draft", expected_topology_hash=pe.topology_hash)
+        )
+        with pytest.raises(ActionError) as exp_err:
+            await plan_e.apply(
+                ApplyPlanInput(
+                    draft_id="explode-draft",
+                    expected_topology_hash=pe.topology_hash,
+                    approval_token=apre.approval_token,
+                )
+            )
+        assert exp_err.value.status == 502
+        assert plan_e.state.active_run is None
+        assert plan_e.state.recent_runs[-1].status == "rolled_back"
+        # Also verify rollback ValueError is captured into a failed StepOutcome instead of escaping
+        rb_fail = await plan_e._rollback_executed_steps(
+            [(_step("s-rb", "pihole-1", "pihole_dns"), ApplySnapshot(node_id="pihole-1", driver_kind="pihole_dns"))],
+            topo_e.committed,
+            DriverContext(),
+        )
+        assert rb_fail[0].status == "failed" and "unexpected rollback boom" in rb_fail[0].detail
+
+        # R13: probe_fleet captures driver probe exceptions cleanly in scan_warnings
+        class _RaisingProbeDriver(_StubLiveDriver):
+            async def observe(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> Any:
+                raise RuntimeError("socket timeout")
+
+        inv_e._drivers = LiveDriverRegistry((_RaisingProbeDriver(("pihole_dns",)),))
+        probed_err = await inv_e.probe_fleet(NoInput())
+        assert any("pihole-1" in w and "RuntimeError" in w for w in probed_err.scan_warnings)
+    finally:
+        await rt_exp.stop()
+
+    # R4: WireGuardDriver removes stale peers on apply and newly added peers + restores keepalive on rollback
+    stale_pub = "sTaLe1Sh+m4yL0nO3qR9sT5uV7wX1yZ2aB3cD4eF5gH1="
+    added_pub = "aDdEd2Sh+m4yL0nO3qR9sT5uV7wX1yZ2aB3cD4eF5gH2="
+    wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
+    wg_dump = (
+        f"{wg_priv}\t{stale_pub}\t51820\toff\n{stale_pub}\t(none)\t1.2.3.4:51820\t10.8.0.9/32\t1700000\t0\t0\t30\n"
+    )
+    wg_cmd = _RecordingCommandRunner({"wg show": (0, wg_dump, ""), "wg set": (0, "", "")})
+    wg_ctx = DriverContext(cmd=wg_cmd, enrolled_wg_pubkeys={"workstation-1": stale_pub, "pihole-host": added_pub})
+    wg_drv = WireGuardDriver()
+    wg_node = base_graph.node_map()["wireguard-1"]
+    wg_snap = await wg_drv.snapshot(wg_node, base_graph, wg_ctx)
+    wg_after = TopologyGraph(
+        racks=base_graph.racks,
+        nodes=base_graph.nodes,
+        edges=[
+            *[e for e in base_graph.edges if e.id != "wg-peer-pc"],
+            TopologyEdge(
+                id="wg-new-pihole",
+                source_node="wireguard-1",
+                source_socket="peers",
+                target_node="pihole-host",
+                target_socket="wg-client",
+                data=WireGuardPeerEdgeData(allowed_ips=["10.8.0.50/32"], keepalive_s=25),
+            ),
+        ],
+    )
+    wg_step = _step("wg-r4", "wireguard-1", "wireguard_vpn")
+    wg_apply_out = await wg_drv.apply_step(wg_step, base_graph, wg_after, wg_ctx)
+    assert "-peer:workstation-1" in wg_apply_out.changes and "+peer:pihole-host" in wg_apply_out.changes
+    assert any(argv[-1] == "remove" and stale_pub in argv for argv, _ in wg_cmd.calls)
+    # Simulate added peer now present in live dump during rollback -> rollback removes it & restores keepalive=30
+    wg_cmd._responses["wg show"] = (
+        0,
+        f"{wg_priv}\t{stale_pub}\t51820\toff\n{added_pub}\t(none)\t1.2.3.4:51820\t10.8.0.50/32\t1700000\t0\t0\t25\n",
+        "",
+    )
+    wg_cmd.calls.clear()
+    wg_rb = await wg_drv.rollback_step(wg_step, wg_snap, base_graph, wg_ctx)
+    assert wg_rb.status == "rolled_back"
+    assert any(argv[-1] == "remove" and added_pub in argv for argv, _ in wg_cmd.calls)
+    assert any("persistent-keepalive" in argv and "30" in argv and stale_pub in argv for argv, _ in wg_cmd.calls)
+
+    # R7: plan_blade_clone_graph rejects non-blade occupant & decommissioned blade, and creates missing BMC
+    non_blade_in_bay = base_graph.node_map()["brain-1"].model_copy(
+        update={"rack_placement": base_graph.node_map()["truenas-r1-c2"].rack_placement}
+    )
+    removed_r1c2 = {"truenas-r1-c2", "truenas-r1-c2-ipmi"}
+    g_non_blade = TopologyGraph(
+        racks=base_graph.racks,
+        nodes=[non_blade_in_bay if n.id == "brain-1" else n for n in base_graph.nodes if n.id not in removed_r1c2],
+        edges=[e for e in base_graph.edges if e.source_node not in removed_r1c2 and e.target_node not in removed_r1c2],
+    )
+    with pytest.raises(ProfileError, match="non-blade"):
+        plan_blade_clone_graph(g_non_blade, source_node_id="truenas-r1-c1", target_bays=[(1, 2)])
+
+    decomm_blade = base_graph.node_map()["truenas-r1-c2"].model_copy(update={"lifecycle": "decommissioned"})
+    g_decomm = TopologyGraph(
+        racks=base_graph.racks,
+        nodes=[decomm_blade if n.id == "truenas-r1-c2" else n for n in base_graph.nodes],
+        edges=base_graph.edges,
+    )
+    with pytest.raises(ProfileError, match="decommissioned"):
+        plan_blade_clone_graph(g_decomm, source_node_id="truenas-r1-c1", target_bays=[(1, 2)])
+
+    r1c2_no_bmc_raw = base_graph.node_map()["truenas-r1-c2"]
+    assert isinstance(r1c2_no_bmc_raw.config, TrueNasBladeConfig)
+    r1c2_no_bmc = r1c2_no_bmc_raw.model_copy(
+        update={"config": r1c2_no_bmc_raw.config.model_copy(update={"bmc_node_id": None})}
+    )
+    g_no_bmc = TopologyGraph(
+        racks=base_graph.racks,
+        nodes=[r1c2_no_bmc if n.id == "truenas-r1-c2" else n for n in base_graph.nodes if n.id != "truenas-r1-c2-ipmi"],
+        edges=[
+            e
+            for e in base_graph.edges
+            if e.source_node != "truenas-r1-c2-ipmi" and e.target_node != "truenas-r1-c2-ipmi"
+        ],
+    )
+    repaired_graph, _ = plan_blade_clone_graph(g_no_bmc, source_node_id="truenas-r1-c1", target_bays=[(1, 2)])
+    repaired_nodes = repaired_graph.node_map()
+    assert "truenas-r1-c2-ipmi" in repaired_nodes
+    repaired_bmc_edge = next(
+        e for e in repaired_graph.edges if e.data.kind == "manages_bmc" and e.target_node == "truenas-r1-c2"
+    )
+    assert repaired_bmc_edge.source_socket == "manages" and repaired_bmc_edge.target_socket == "bmc"
+
+    # R11: TrueNasDriver skips interleaved notification frames and handles null fields cleanly
+    tn_key = "1-" + "C" * 48
+
+    async def mock_tn_notify(ws: Any) -> None:
+        async for raw in ws:
+            req = json.loads(raw)
+            cid = req["id"]
+            method = req["method"]
+            if method == "auth.login_with_api_key":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "method": "core.event", "params": {"type": "noise"}}))
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": cid, "result": True}))
+            elif method == "system.info":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": cid, "result": {"version": None}}))
+            elif method == "pool.query":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": cid, "result": None}))
+            elif method == "vm.query":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": cid, "result": [{"status": None}]}))
+
+    async with websockets.serve(mock_tn_notify, "127.0.0.1", 0) as tn_srv:
+        port = tn_srv.sockets[0].getsockname()[1]
+        blade = base_graph.node_map()["truenas-r1-c1"]
+        assert isinstance(blade.config, TrueNasBladeConfig)
+        tn_n = blade.model_copy(
+            update={
+                "config": blade.config.model_copy(
+                    update={"api_url": f"http://127.0.0.1:{port}", "api_secret": SecretRef(provider="env", ref="tnk")}
+                )
+            }
+        )
+        obs_tn = await TrueNasDriver().observe(
+            tn_n, base_graph, DriverContext(secrets=DictSecretResolver({"tnk": tn_key}))
+        )
+        assert obs_tn.status == "online" and obs_tn.metrics["pools_online"] == 0 and obs_tn.metrics["vms_running"] == 0
+
+    # R12: PiholeDriver handles {"config": null} and closes session via DELETE /api/auth
+    ph_calls: list[tuple[str, str, str | None]] = []
+
+    def ph_r12_handler(request: httpx.Request) -> httpx.Response:
+        ph_calls.append((request.method, request.url.path, request.headers.get("X-FTL-SID")))
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(200, json={"session": {"sid": "sid-r12"}})
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        if request.url.path in {"/api/config/dns/hosts", "/api/config/dns/cnameRecords"}:
+            return httpx.Response(200, json={"config": None})
+        return httpx.Response(200, json={"queries": None})
+
+    ph_n = base_graph.node_map()["pihole-1"]
+    assert isinstance(ph_n.config, PiholeDnsConfig)
+    ph_r12_node = ph_n.model_copy(
+        update={"config": ph_n.config.model_copy(update={"api_secret": SecretRef(provider="env", ref="phk")})}
+    )
+    ph_r12_ctx = DriverContext(
+        secrets=DictSecretResolver({"phk": "ph-pass"}),
+        http_client_factory=_mock_client_factory(ph_r12_handler),
+    )
+    ph_r12_obs = await PiholeDriver().observe(ph_r12_node, base_graph, ph_r12_ctx)
+    assert ph_r12_obs.status == "online" and ph_r12_obs.metrics["queries_total"] == 0
+    ph_r12_snap = await PiholeDriver().snapshot(ph_r12_node, base_graph, ph_r12_ctx)
+    assert ph_r12_snap.payload["hosts"] == [] and ph_r12_snap.payload["cnameRecords"] == []
+    assert ph_calls.count(("DELETE", "/api/auth", "sid-r12")) == 2

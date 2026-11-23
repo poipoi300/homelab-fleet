@@ -178,28 +178,28 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge dep-brain-silly"),
     );
-    // Exercise ethernet (port + VLAN), http_upstream, auth_policy (bypass), hosts_workload, wireguard_peer, removal
+    // Exercise schema-driven ethernet (port + VLAN), http_upstream, auth_policy (bypass), wireguard_peer, hosts_workload, removal
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
-    fireEvent.change(screen.getByLabelText("Ethernet switch port"), { target: { value: "14" } });
-    fireEvent.change(screen.getByLabelText("Ethernet VLAN ID"), { target: { value: "20" } });
+    fireEvent.change(screen.getByLabelText("Switch port"), { target: { value: "14" } });
+    fireEvent.change(screen.getByLabelText("VLAN ID"), { target: { value: "20" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge eth-extra"),
     );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "http_upstream" } });
-    fireEvent.change(screen.getByLabelText("Edge hostname or pattern"), {
+    fireEvent.change(screen.getByLabelText("Hostname"), {
       target: { value: "demo.home.arpa" },
     });
-    fireEvent.change(screen.getByLabelText("HTTP upstream port"), { target: { value: "8080" } });
+    fireEvent.change(screen.getByLabelText("Upstream port"), { target: { value: "8080" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "http-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge http-extra"),
     );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "auth_policy" } });
-    fireEvent.change(screen.getByLabelText("Auth policy level"), { target: { value: "bypass" } });
-    fireEvent.change(screen.getByLabelText("Bypass justification"), {
+    fireEvent.change(screen.getByLabelText("Policy"), { target: { value: "bypass" } });
+    fireEvent.change(screen.getByLabelText("Justification"), {
       target: { value: "Native client auth" },
     });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "auth-extra" } });
@@ -208,16 +208,16 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       expect(screen.getByRole("status").textContent).toContain("Added edge auth-extra"),
     );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "wireguard_peer" } });
-    fireEvent.change(screen.getByLabelText("WireGuard allowed IPs"), {
-      target: { value: "10.8.0.20/32" },
-    });
+    const wgInput = screen.getByLabelText("Allowed IPs");
+    fireEvent.change(wgInput, { target: { value: "10.8.0.20/32" } });
+    fireEvent.blur(wgInput);
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "wg-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge wg-extra"),
     );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "hosts_workload" } });
-    fireEvent.change(screen.getByLabelText("Workload isolation"), { target: { value: "vm" } });
+    fireEvent.change(screen.getByLabelText("Isolation"), { target: { value: "vm" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "host-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
@@ -465,6 +465,9 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             executed_steps: 1,
             highest_risk: "low",
             execution_mode: "desired_state_commit_only",
+            run_id: null,
+            status: "completed",
+            dead_man_deadline: null,
           };
         }}
       />,
@@ -608,6 +611,9 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
           executed_steps: 1,
           highest_risk: "low",
           execution_mode: "desired_state_commit_only",
+          run_id: null,
+          status: "completed",
+          dead_man_deadline: null,
         })}
       />,
     );
@@ -810,19 +816,19 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect((screen.getByLabelText("API secret provider") as HTMLSelectElement).value).toBe(
       "bitwarden",
     );
-    // Exercise dns_record record_type/target_ip and http_upstream checkboxes
+    // Exercise schema-driven dns_record record_type/target_ip and http_upstream checkboxes
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "dns_record" } });
-    fireEvent.change(screen.getByLabelText("DNS record type"), { target: { value: "AAAA" } });
-    fireEvent.change(screen.getByLabelText("DNS target IP"), { target: { value: "fd00::10" } });
+    fireEvent.change(screen.getByLabelText("Record type"), { target: { value: "AAAA" } });
+    fireEvent.change(screen.getByLabelText("Target IP"), { target: { value: "fd00::10" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "dns-v6" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge dns-v6"),
     );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "http_upstream" } });
-    fireEvent.click(screen.getByLabelText("Auth"));
-    fireEvent.click(screen.getByLabelText("WebSocket"));
-    fireEvent.click(screen.getByLabelText("TLS"));
+    fireEvent.click(screen.getByLabelText("Auth required"));
+    fireEvent.click(screen.getByLabelText("Websocket"));
+    fireEvent.click(screen.getByLabelText("TLS upstream"));
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "http-flags" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
@@ -1516,10 +1522,11 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-trunk" } });
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
-    fireEvent.change(screen.getByLabelText("Ethernet trunk VLANs"), {
-      target: { value: "10, 20" },
-    });
-    fireEvent.change(screen.getByLabelText("Ethernet speed Mbps"), { target: { value: "10000" } });
+    fireEvent.click(screen.getByRole("button", { name: /Show advanced/ }));
+    const trunkInput = screen.getByLabelText("Trunk VLANs");
+    fireEvent.change(trunkInput, { target: { value: "10, 20" } });
+    fireEvent.blur(trunkInput);
+    fireEvent.change(screen.getByLabelText(/Speed/i), { target: { value: "10000" } });
     fireEvent.click(screen.getByLabelText("PoE"));
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() => expect(savedEdge).not.toBeNull());
@@ -1527,6 +1534,442 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       id: "eth-trunk",
       data: { kind: "ethernet", trunk_vlans: [10, 20], poe: true, speed_mbps: 10000 },
     });
+  });
+
+  test("Phase 2 UI: canvas drag-and-drop, socket wiring, dead-man confirm/rollback, blade clone, USB mint/revoke/reset, and live fleet probe", async () => {
+    // 1. NodeCanvasView drag-and-drop node repositioning + socket-to-socket click-to-wire + Escape cancel
+    const savedNodes: FleetNode[] = [];
+    const savedEdges: unknown[] = [];
+    const wireDrivers = [
+      {
+        ...((
+          SAMPLE_STATES.drivers?.state.drivers as Array<Record<string, unknown>> | undefined
+        )?.[0] ?? {}),
+      },
+      {
+        node_kind: "app_service",
+        title: "App Service",
+        description: "App",
+        category: "apps",
+        supports_observe: true,
+        supports_apply: true,
+        transport: "HTTP",
+        sockets: [
+          {
+            id: "hosted-on",
+            label: "Hosted On",
+            kind: "hosts_workload",
+            direction: "in",
+            layer: "apps",
+            multi: false,
+          },
+        ],
+        config_schema: { type: "object", properties: {} },
+      },
+    ];
+    render(
+      <NodeCanvasView
+        nodes={SAMPLE_NODES as never}
+        edges={[]}
+        drafts={SAMPLE_STATES.topology?.state.drafts as never}
+        drivers={wireDrivers as never}
+        onSaveNodeToDraft={async (_draftId, node) => {
+          savedNodes.push(node);
+        }}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          savedEdges.push(edge);
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "demo-draft" },
+    });
+    // Drag brain-1 by (+75, +45) at 75% scale -> snaps to 20px grid, stays at dropped coords while saving (R5), and doesn't swallow clicks on another node
+    let resolveDragSave: (() => void) | null = null;
+    const deferredSavedNodes: FleetNode[] = [];
+    const brainCard = document.querySelector("[data-node-id='brain-1']") as HTMLElement;
+    expect(brainCard).toBeTruthy();
+    fireEvent.pointerDown(brainCard, { button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(window, { clientX: 175, clientY: 145 });
+    fireEvent.pointerUp(window);
+    await waitFor(() => expect(savedNodes.length).toBe(1));
+    expect(savedNodes[0]?.canvas_pos).toEqual({ x: 140, y: 100 });
+    // Dropping brain-1 must NOT swallow a click selecting sillytavern-app
+    fireEvent.click(screen.getByText("SillyTavern"));
+    expect(screen.getByRole("heading", { name: "SillyTavern" })).toBeTruthy();
+
+    // Start wire from brain-1.workloads, cancel with Escape, then wire to sillytavern-app.hosted-on
+    fireEvent.click(screen.getByLabelText("Start wire from workloads on brain-1"));
+    expect(screen.getByText(/Wiring/)).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "Cancel wire" })).toBeNull();
+
+    fireEvent.click(screen.getByLabelText("Start wire from workloads on brain-1"));
+    fireEvent.click(screen.getByLabelText("Connect input hosted-on on sillytavern-app"));
+    expect((screen.getByLabelText("New edge ID") as HTMLInputElement).value).toBe(
+      "hosts-brain-1-sillytavern-app",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() => expect(savedEdges.length).toBe(1));
+    expect(savedEdges[0]).toMatchObject({
+      source_node: "brain-1",
+      source_socket: "workloads",
+      target_node: "sillytavern-app",
+      target_socket: "hosted-on",
+      data: { kind: "hosts_workload" },
+    });
+    cleanup();
+
+    // R5 & R9 regression: deferred drag stays at dropped coords until save settles; wiring collision picks -2 suffix
+    const sampleDrafts = (SAMPLE_STATES.topology?.state.drafts ?? []) as Array<
+      Record<string, unknown> & { graph?: Record<string, unknown> }
+    >;
+    const baseDraft = sampleDrafts[0];
+    const draftWithExistingWire = {
+      ...(baseDraft ?? {}),
+      graph: {
+        ...(baseDraft?.graph ?? {}),
+        edges: [
+          {
+            id: "hosts-brain-1-sillytavern-app",
+            source_node: "brain-1",
+            source_socket: "workloads",
+            target_node: "sillytavern-app",
+            target_socket: "hosted-on",
+            data: { kind: "hosts_workload", isolation: "compose" },
+          },
+        ],
+      },
+    };
+    render(
+      <NodeCanvasView
+        nodes={SAMPLE_NODES as never}
+        edges={[]}
+        drafts={[draftWithExistingWire] as never}
+        drivers={wireDrivers as never}
+        onSaveNodeToDraft={(_draftId, node) =>
+          new Promise<void>((resolve) => {
+            deferredSavedNodes.push(node);
+            resolveDragSave = resolve;
+          })
+        }
+        onSaveEdgeToDraft={async () => {}}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "demo-draft" },
+    });
+    const brainCardDeferred = document.querySelector("[data-node-id='brain-1']") as HTMLElement;
+    fireEvent.pointerDown(brainCardDeferred, { button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(window, { clientX: 175, clientY: 145 });
+    fireEvent.pointerUp(window);
+    expect(deferredSavedNodes.length).toBe(1);
+    expect(brainCardDeferred.style.left).toBe("140px");
+    expect(brainCardDeferred.style.top).toBe("100px");
+    await act(async () => {
+      resolveDragSave?.();
+    });
+    // R9: wiring when hosts-brain-1-sillytavern-app already exists auto-generates -2 suffix
+    fireEvent.click(screen.getByLabelText("Start wire from workloads on brain-1"));
+    fireEvent.click(screen.getByLabelText("Connect input hosted-on on sillytavern-app"));
+    expect((screen.getByLabelText("New edge ID") as HTMLInputElement).value).toBe(
+      "hosts-brain-1-sillytavern-app-2",
+    );
+    cleanup();
+
+    // 2. PlanView dead-man live execution run countdown, confirm, rollback, and recent runs
+    const armedRun = {
+      run_id: "run-deadman1",
+      plan_id: "plan-demo",
+      draft_id: "demo-draft",
+      execution_mode: "live_driver_apply" as const,
+      status: "awaiting_dead_man_confirm" as const,
+      started_at: 1000,
+      finished_at: null,
+      dead_man_deadline: Date.now() / 1000 + 60,
+      dead_man_confirmed_at: null,
+      rollback_reason: null,
+      step_results: [
+        {
+          step_id: "step-1",
+          node_id: "pihole-1",
+          status: "ok" as const,
+          detail: "Reconciled DNS records",
+          duration_ms: 42,
+          changes: ["+A app.home.arpa"],
+        },
+      ],
+    };
+    const confirmedIds: string[] = [];
+    const rolledBackIds: string[] = [];
+    let resolveConfirm: (() => void) | null = null;
+    render(
+      <PlanView
+        drafts={[]}
+        lastPlan={null}
+        activeRun={armedRun}
+        recentRuns={[
+          {
+            ...armedRun,
+            run_id: "run-prev1",
+            status: "rolled_back",
+            rollback_reason: "dead-man timer expired",
+          },
+        ]}
+        onSimulate={async () => null}
+        onConfirmRun={async (runId) => {
+          confirmedIds.push(runId);
+          await new Promise<void>((resolve) => {
+            resolveConfirm = resolve;
+          });
+          return {
+            plan_id: "plan-demo",
+            new_revision: 3,
+            executed_steps: 1,
+            highest_risk: "control_plane_critical",
+            execution_mode: "live_driver_apply" as const,
+            run_id: runId,
+            status: "completed",
+            dead_man_deadline: null,
+          };
+        }}
+        onRollbackRun={async (runId) => {
+          rolledBackIds.push(runId);
+          return { ...armedRun, status: "rolled_back", rollback_reason: "manual rollback" };
+        }}
+      />,
+    );
+    expect(screen.getByText(/auto-rollback in/)).toBeTruthy();
+    expect(screen.getByText("Recent Live Execution Runs (1)")).toBeTruthy();
+    const confirmBtn = screen.getByRole("button", {
+      name: "Confirm Reachability & Commit",
+    }) as HTMLButtonElement;
+    const rollbackBtn = screen.getByRole("button", { name: "Rollback Now" }) as HTMLButtonElement;
+    fireEvent.click(confirmBtn);
+    // R10: Both confirm and rollback buttons disable while in flight to prevent race
+    expect(confirmBtn.disabled).toBe(true);
+    expect(rollbackBtn.disabled).toBe(true);
+    await act(async () => {
+      resolveConfirm?.();
+    });
+    await waitFor(() => expect(confirmedIds).toEqual(["run-deadman1"]));
+    expect(screen.getByRole("status").textContent).toContain("revision 3");
+    fireEvent.click(rollbackBtn);
+    await waitFor(() => expect(rolledBackIds).toEqual(["run-deadman1"]));
+    expect(screen.getByRole("status").textContent).toContain("Rolled back live run");
+    cleanup();
+
+    // 3. RackMapView blade clone + Plan shortcut, ProfilesView USB mint/revoke/reset, and DashboardView Probe fleet
+    let openedPlan = false;
+    render(
+      <RackMapView
+        snapshot={SAMPLE_STATES.rack?.state as never}
+        onCloneBlade={async (source) => ({
+          draft_id: "clone-blade-1",
+          source_node_id: source,
+          cloned_node_ids: ["truenas-r1-c2", "truenas-r2-c1"],
+          topology_hash: "a".repeat(64),
+        })}
+        onOpenPlan={() => {
+          openedPlan = true;
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Clone live blade to planned bays" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("clone-blade-1"));
+    fireEvent.click(screen.getByRole("button", { name: "Review in Plan & Apply" }));
+    expect(openedPlan).toBe(true);
+    cleanup();
+
+    const mintedCalls: string[] = [];
+    const revokedTokens: string[] = [];
+    const resetNodes: string[] = [];
+    render(
+      <ProfilesView
+        profiles={SAMPLE_STATES.profiles?.state.profiles as never}
+        mixins={SAMPLE_STATES.profiles?.state.mixins as never}
+        nodes={SAMPLE_NODES as never}
+        onPreviewUsb={async () => ({
+          node_id: "brain-1",
+          target_os: "ubuntu",
+          profile_id: "ubuntu-server-base",
+          enrollment_token_id: "preview-only-token",
+          files: { "user-data": "#cloud-config" },
+          sha256sums: { "user-data": "abc" },
+        })}
+        onBuildUsb={async (nodeId, _key, hubUrl, _cert, arcusVer, arcusSha) => {
+          mintedCalls.push(`${nodeId}@${hubUrl}|${arcusVer ?? ""}|${arcusSha ?? ""}`);
+          return {
+            node_id: nodeId,
+            target_os: "ubuntu",
+            profile_id: "ubuntu-server-base",
+            enrollment_token_id: "enr_live_12345",
+            files: { "user-data": "#cloud-config", "enrollment.json": "{}" },
+            sha256sums: { "user-data": "abc" },
+          };
+        }}
+        onRevokeEnrollment={async (tokenId) => {
+          revokedTokens.push(tokenId);
+          return { ok: true, message: `Revoked ${tokenId}` };
+        }}
+        onResetEnrollment={async (nodeId) => {
+          resetNodes.push(nodeId);
+          return { ok: true, message: `Reset enrollment for ${nodeId}` };
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("USB arcus version"), { target: { value: "0.9.0" } });
+    fireEvent.change(screen.getByLabelText("USB arcus SHA-256"), {
+      target: { value: "c".repeat(64) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Mint Live USB Bundle" }));
+    await waitFor(() =>
+      expect(mintedCalls).toEqual([`brain-1@http://192.168.2.2:8780|0.9.0|${"c".repeat(64)}`]),
+    );
+    expect(screen.getByRole("status").textContent).toContain("enr_live_12345");
+    fireEvent.click(screen.getByRole("button", { name: "Revoke Token" }));
+    await waitFor(() => expect(revokedTokens).toEqual(["enr_live_12345"]));
+    fireEvent.click(screen.getByRole("button", { name: "Reset Enrollment (brain-1)" }));
+    await waitFor(() => expect(resetNodes).toEqual(["brain-1"]));
+    cleanup();
+
+    // 4. App end-to-end Phase 2 callbacks: Probe fleet, RackMap clone-blade, Plan confirm/rollback, Profiles mint/revoke/reset
+    const calledPaths: string[] = [];
+    let buildUsbPayload: Record<string, unknown> | null = null;
+    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calledPaths.push(url);
+      if (url.includes("/inventory/actions/probe-fleet")) {
+        return new Response(JSON.stringify({ node_observations: {} }), { status: 200 });
+      }
+      if (url.includes("/profiles/actions/clone-blade")) {
+        return new Response(
+          JSON.stringify({
+            draft_id: "clone-app-1",
+            source_node_id: "truenas-r1-c1",
+            cloned_node_ids: ["truenas-r1-c2"],
+            topology_hash: "a".repeat(64),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/planner/actions/confirm-run")) {
+        return new Response(
+          JSON.stringify({
+            plan_id: "plan-demo",
+            new_revision: 4,
+            executed_steps: 1,
+            highest_risk: "control_plane_critical",
+            execution_mode: "live_driver_apply",
+            run_id: "run-deadman1",
+            status: "completed",
+            dead_man_deadline: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/planner/actions/rollback-run")) {
+        return new Response(
+          JSON.stringify({ ...armedRun, status: "rolled_back", rollback_reason: "manual" }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/profiles/actions/build-usb-bundle")) {
+        buildUsbPayload = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : null;
+        return new Response(
+          JSON.stringify({
+            node_id: "brain-1",
+            target_os: "ubuntu",
+            profile_id: "ubuntu-server-base",
+            enrollment_token_id: "enr_app_tok1",
+            files: { "user-data": "#cloud-config" },
+            sha256sums: { "user-data": "abc" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/profiles/actions/revoke-enrollment")) {
+        return new Response(JSON.stringify({ ok: true, message: "Revoked enr_app_tok1" }), {
+          status: 200,
+        });
+      }
+      if (url.includes("/profiles/actions/reset-enrollment")) {
+        return new Response(JSON.stringify({ ok: true, message: "Reset brain-1" }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+    const statesWithActiveRun = {
+      ...SAMPLE_STATES,
+      planner: {
+        rev: 1,
+        state: {
+          ...(SAMPLE_STATES.planner?.state ?? {}),
+          active_run: armedRun,
+          recent_runs: [],
+        },
+      },
+    };
+    render(
+      <App
+        initialStates={statesWithActiveRun}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{}}
+        disableLiveFetch
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Probe fleet" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/inventory/actions/probe-fleet"))).toBe(true),
+    );
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Rack Map" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clone live blade to planned bays" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/profiles/actions/clone-blade"))).toBe(true),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Review in Plan & Apply" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Reachability & Commit" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/planner/actions/confirm-run"))).toBe(true),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Rollback Now" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/planner/actions/rollback-run"))).toBe(true),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Profiles & USB" }));
+    fireEvent.change(screen.getByLabelText("USB hub TLS cert SHA-256"), {
+      target: { value: "b".repeat(64) },
+    });
+    fireEvent.change(screen.getByLabelText("USB arcus version"), {
+      target: { value: "0.9.1" },
+    });
+    fireEvent.change(screen.getByLabelText("USB arcus SHA-256"), {
+      target: { value: "d".repeat(64) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Mint Live USB Bundle" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/profiles/actions/build-usb-bundle"))).toBe(true),
+    );
+    expect(buildUsbPayload).toMatchObject({
+      node_id: "brain-1",
+      bundle: {
+        arcus_version: "0.9.1",
+        arcus_sha256: "d".repeat(64),
+        hub_cert_sha256: "b".repeat(64),
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Revoke Token" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/profiles/actions/revoke-enrollment"))).toBe(true),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reset Enrollment (brain-1)" }));
+    await waitFor(() =>
+      expect(calledPaths.some((p) => p.includes("/profiles/actions/reset-enrollment"))).toBe(true),
+    );
   });
 
   test("syncProfileBackedNode keeps profile overrides and templated mgmt_ip params consistent", () => {
