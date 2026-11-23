@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import re
 import secrets
@@ -43,6 +45,9 @@ ProfilesListener = Callable[[], None]
 
 _PREVIEW_CERT_PIN = "0" * 64
 _WG_PUBKEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+_SPINE_NODE_KINDS: frozenset[str] = frozenset(
+    {"gateway", "unifi_switch", "pihole_dns", "caddy_proxy", "authelia_auth", "wireguard_vpn"}
+)
 
 
 class ProfilesConfig(BaseModel):
@@ -127,6 +132,12 @@ class RedeemEnrollmentInput(BaseModel):
         cleaned = value.strip()
         if not _WG_PUBKEY_RE.fullmatch(cleaned):
             raise ValueError("wireguard_public_key must be a 44-character standard base64 WireGuard public key")
+        try:
+            decoded = base64.b64decode(cleaned, validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("wireguard_public_key must be valid base64") from error
+        if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != cleaned:
+            raise ValueError("wireguard_public_key must be canonical 32-byte base64")
         return cleaned
 
 
@@ -292,6 +303,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     params=node.params,
                     node_id=node.id,
                     defaults=node_kind_defaults(node.kind),
+                    expected_kind=node.kind,
                 )
                 before_vals = before_res.values
             except (ProfileError, ValueError):
@@ -306,6 +318,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     params=node.params,
                     node_id=node.id,
                     defaults=node_kind_defaults(node.kind),
+                    expected_kind=node.kind,
                 )
                 after_vals = after_res.values
                 after_explicit = {
@@ -318,7 +331,9 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 after_explicit = set()
             if after_vals != before_vals:
                 if node.lifecycle == "live" and (
-                    node.control_plane_role in {"hub", "operator", "critical_path"} or node.id in cut_set
+                    node.kind in _SPINE_NODE_KINDS
+                    or node.control_plane_role in {"hub", "operator", "critical_path"}
+                    or node.id in cut_set
                 ):
                     affected_critical.append(node.id)
                 if after_vals is not None:
@@ -340,7 +355,11 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             for node in draft.graph.nodes:
                 if node.lifecycle != "live" or not node.profile_id:
                     continue
-                if node.control_plane_role not in {"hub", "operator", "critical_path"} and node.id not in draft_cut_set:
+                if (
+                    node.kind not in _SPINE_NODE_KINDS
+                    and node.control_plane_role not in {"hub", "operator", "critical_path"}
+                    and node.id not in draft_cut_set
+                ):
                     continue
                 try:
                     d_before = resolve_profile(
@@ -352,6 +371,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                         params=node.params,
                         node_id=node.id,
                         defaults=node_kind_defaults(node.kind),
+                        expected_kind=node.kind,
                     ).values
                 except (ProfileError, ValueError):
                     d_before = {}
@@ -365,6 +385,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                         params=node.params,
                         node_id=node.id,
                         defaults=node_kind_defaults(node.kind),
+                        expected_kind=node.kind,
                     ).values
                 except (ProfileError, ValueError):
                     d_after = None
@@ -521,6 +542,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 params=node.params,
                 node_id=node.id,
                 defaults=node_kind_defaults(node.kind),
+                expected_kind=node.kind,
             )
         except (ProfileError, ValueError) as error:
             raise ActionError(str(error), status=400) from error
@@ -592,11 +614,17 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             bundle = build_usb_bundle(node, resolved, request.bundle, ticket)
         except (ValueError, BundleSecurityError) as error:
             raise ActionError(str(error), status=400) from error
-        await self.runtime.db.execute(
-            "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (token_id, node.id, token_hash, now, expires_at),
-        )
+        try:
+            await self.runtime.db.insert_enrollment_token_atomic(
+                token_id=token_id,
+                node_id=node.id,
+                token_hash=token_hash,
+                created_at=now,
+                expires_at=expires_at,
+                forbid_live_or_enrolled=ctx is not None and ctx.channel == "mcp",
+            )
+        except EnrollmentError as error:
+            raise ActionError(error.message, status=error.status) from error
         return bundle
 
     async def redeem_enrollment_token(self, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:

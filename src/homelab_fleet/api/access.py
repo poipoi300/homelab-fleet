@@ -119,7 +119,11 @@ def _parse_host_header(raw: str) -> tuple[str, int | None] | None:
         return None
     if parts.hostname is None or (port is not None and not 1 <= port <= 65535):
         return None
-    return parts.hostname, port
+    try:
+        normalized_host = parse_host_name(parts.hostname)
+    except ValueError:
+        return None
+    return normalized_host, port
 
 
 def _request_effective_scheme_and_port(
@@ -286,12 +290,22 @@ class OriginGuard:
             headers = Headers(scope=scope)
             peer = _scope_peer_ip(scope)
             if _is_trusted_proxy_peer(peer, self.trusted_proxies) and "x-forwarded-host" in headers:
-                xfh = headers.get("x-forwarded-host", "").split(",")[0].strip()
-                if not xfh or _parse_host_header(xfh) is None:
+                xfh_headers = headers.getlist("x-forwarded-host")
+                xfh_tokens = [part.strip() for header in xfh_headers for part in header.split(",")]
+                parsed_entries = [_parse_host_header(token) for token in xfh_tokens]
+                first_entry = parsed_entries[0] if parsed_entries else None
+                if (
+                    not parsed_entries
+                    or any(entry is None for entry in parsed_entries)
+                    or first_entry is None
+                    or first_entry[0] not in self.allowed_hosts
+                ):
                     if scope["type"] == "websocket":
                         await send({"type": "websocket.close", "code": 1008})
                         return
-                    await PlainTextResponse("Malformed X-Forwarded-Host", status_code=403)(scope, receive, send)
+                    await PlainTextResponse("Malformed or unauthorized X-Forwarded-Host", status_code=403)(
+                        scope, receive, send
+                    )
                     return
             origin = headers.get("origin")
             if origin is not None:

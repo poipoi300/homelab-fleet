@@ -32,7 +32,7 @@ from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, Service
-from homelab_fleet.domain.secrets import redact_sensitive, scrub_secrets_in_text
+from homelab_fleet.domain.secrets import scrub_secrets_in_text
 from homelab_fleet.services.profiles import EnrollmentRedeemResult, ProfilesService, RedeemEnrollmentInput
 
 
@@ -396,6 +396,23 @@ def create_app(
     )
     restrict_access(app, allowed_hosts, trusted_proxies=proxy_set)
 
+    @app.middleware("http")
+    async def authenticate_service_routes(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Any]],
+    ) -> Any:
+        # Enforce HTTP identity before FastAPI parses JSON request bodies so untrusted peers receive 401/403, not 422.
+        path = request.url.path
+        if path == "/api/services" or path.startswith("/api/services/"):
+            client_host = request.client.host if request.client else None
+            try:
+                resolve_http_identity(
+                    request.headers, client_host, proxy_set, allow_local_operator=allow_local_operator
+                )
+            except ActionError as error:
+                return JSONResponse(status_code=error.status, content={"detail": scrub_secrets_in_text(error.message)})
+        return await call_next(request)
+
     @app.exception_handler(ActionError)
     async def action_error(_request: Request, error: ActionError) -> JSONResponse:
         return JSONResponse(status_code=error.status, content={"detail": scrub_secrets_in_text(error.message)})
@@ -405,15 +422,13 @@ def create_app(
         sanitized: list[dict[str, Any]] = []
         for item in error.errors():
             clean_loc = [scrub_secrets_in_text(part) if isinstance(part, str) else part for part in item.get("loc", ())]
-            entry: dict[str, Any] = {
-                "type": item.get("type", "value_error"),
-                "loc": clean_loc,
-                "msg": scrub_secrets_in_text(str(item.get("msg", "validation error"))),
-            }
-            if "input" in item:
-                raw_input = item["input"]
-                entry["input"] = redact_sensitive(raw_input) if isinstance(raw_input, (str, dict, list)) else raw_input
-            sanitized.append(entry)
+            sanitized.append(
+                {
+                    "type": item.get("type", "value_error"),
+                    "loc": clean_loc,
+                    "msg": scrub_secrets_in_text(str(item.get("msg", "validation error"))),
+                }
+            )
         return JSONResponse(status_code=422, content={"detail": sanitized})
 
     @app.get("/api/health", operation_id="health")

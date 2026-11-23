@@ -87,7 +87,7 @@ interface CachedDraftPlan {
 
 interface OptimisticDraftEntry {
   draft: Draft;
-  prevHash: string | null;
+  supersededHashes: string[];
 }
 
 export function App({
@@ -221,10 +221,9 @@ export function App({
         const result = applyStreamMessage(statesRef.current, message);
         statesRef.current = result.states;
         setStates(result.states);
-        if (
-          message.kind === "hello" ||
-          (message.kind === "state" && message.patch.service === "topology")
-        ) {
+        if (message.kind === "hello") {
+          setOptimisticDrafts({});
+        } else if (message.kind === "state" && message.patch.service === "topology") {
           const topoAfter = result.states.topology?.state as Partial<TopologyState> | undefined;
           const incomingById = new Map(
             (topoAfter?.drafts ?? []).map((draft) => [draft.draft_id, draft]),
@@ -240,11 +239,11 @@ export function App({
                 next[id] = entry;
                 continue;
               }
-              const stillPreEdit =
-                entry.prevHash !== null &&
-                incoming.topology_hash === entry.prevHash &&
-                incoming.topology_hash !== entry.draft.topology_hash;
-              if (message.kind !== "hello" && stillPreEdit) {
+              const stillBehind =
+                Boolean(incoming.topology_hash) &&
+                incoming.topology_hash !== entry.draft.topology_hash &&
+                entry.supersededHashes.includes(incoming.topology_hash);
+              if (stillBehind) {
                 next[id] = entry;
                 continue;
               }
@@ -288,11 +287,21 @@ export function App({
     if (!updatedDraft?.draft_id || !updatedDraft.graph) return;
     const topo = statesRef.current.topology?.state as Partial<TopologyState> | undefined;
     const existing = (topo?.drafts ?? []).find((d) => d.draft_id === updatedDraft.draft_id);
-    const prevHash = existing?.topology_hash ?? null;
-    setOptimisticDrafts((prev) => ({
-      ...prev,
-      [updatedDraft.draft_id]: { draft: updatedDraft, prevHash },
-    }));
+    const serverHash = existing?.topology_hash ?? null;
+    setOptimisticDrafts((prev) => {
+      const prior = prev[updatedDraft.draft_id];
+      const superseded = new Set<string>(prior?.supersededHashes ?? []);
+      if (serverHash) superseded.add(serverHash);
+      if (prior?.draft.topology_hash) superseded.add(prior.draft.topology_hash);
+      if (updatedDraft.topology_hash) superseded.delete(updatedDraft.topology_hash);
+      return {
+        ...prev,
+        [updatedDraft.draft_id]: {
+          draft: updatedDraft,
+          supersededHashes: Array.from(superseded),
+        },
+      };
+    });
   };
 
   const clearOptimisticDraft = (draftId: string) => {

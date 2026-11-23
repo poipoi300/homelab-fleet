@@ -22404,7 +22404,7 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Read the latest recorded audit log entries.",
+        "description": "Read the latest recorded audit log entries without mutating shared WebSocket broadcast state.",
         "id": "list-recent",
         "input_schema": {
           "additionalProperties": false,

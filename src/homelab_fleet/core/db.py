@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import sqlite3
@@ -483,7 +485,8 @@ class Database:
                     for n in next_nodes
                     if isinstance(n, dict) and isinstance(n.get("id"), str)
                 }
-                revoke_node_ids = (prev_ids - set(next_lifecycles)) | {
+                deleted_node_ids = prev_ids - set(next_lifecycles)
+                revoke_node_ids = deleted_node_ids | {
                     nid for nid, lifecycle in next_lifecycles.items() if lifecycle == "decommissioned"
                 }
                 for revoke_id in sorted(revoke_node_ids):
@@ -491,6 +494,11 @@ class Database:
                         "UPDATE enrollment_tokens SET revoked_at = ? "
                         "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
                         (now, revoke_id),
+                    )
+                for deleted_id in sorted(deleted_node_ids):
+                    await self._connection.execute(
+                        "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                        (deleted_id,),
                     )
                 if draft_id is not None:
                     await self._connection.execute(
@@ -504,7 +512,7 @@ class Database:
                 raise
 
     async def reset_topology_atomic(self, *, build_graph_json: Callable[[int], str], now: float) -> int:
-        """Atomically reset committed topology at the next monotonic revision and clear all staged drafts."""
+        """Atomically reset committed topology at the next revision, clear drafts, and revoke active tokens."""
         async with self._writing:
             await self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -522,8 +530,73 @@ class Database:
                     (next_graph_json, now),
                 )
                 await self._connection.execute("DELETE FROM kv WHERE namespace = 'drafts'")
+                await self._connection.execute("DELETE FROM kv WHERE namespace = 'enrolled_nodes'")
+                await self._connection.execute(
+                    "UPDATE enrollment_tokens SET revoked_at = ? WHERE consumed_at IS NULL AND revoked_at IS NULL",
+                    (now,),
+                )
                 await self._connection.execute("COMMIT")
                 return next_rev
+            except BaseException:
+                await self._connection.execute("ROLLBACK")
+                raise
+
+    async def insert_enrollment_token_atomic(
+        self,
+        *,
+        token_id: str,
+        node_id: str,
+        token_hash: str,
+        created_at: float,
+        expires_at: float,
+        forbid_live_or_enrolled: bool = False,
+    ) -> None:
+        """Atomically verify node existence/lifecycle/enrolled status and persist a single-use enrollment token."""
+        async with self._writing:
+            await self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as topo_cursor:
+                    topo_row = await topo_cursor.fetchone()
+                if topo_row is not None:
+                    committed_doc = json.loads(topo_row["value"])
+                    committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
+                    target_node = next(
+                        (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
+                        None,
+                    )
+                    if target_node is None:
+                        raise EnrollmentError(f"unknown node {node_id!r}", status=404)
+                    lifecycle = target_node.get("lifecycle")
+                    if lifecycle == "decommissioned":
+                        raise EnrollmentError(
+                            f"cannot mint USB enrollment bundle for decommissioned node {node_id!r}",
+                            status=409,
+                        )
+                    if forbid_live_or_enrolled and lifecycle == "live":
+                        raise EnrollmentError(
+                            f"cannot mint USB enrollment bundle for live node {node_id!r} over MCP; "
+                            "use interactive UI/CLI or target a planned node",
+                            status=403,
+                        )
+                if forbid_live_or_enrolled:
+                    async with self._connection.execute(
+                        "SELECT 1 FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                        (node_id,),
+                    ) as enr_cursor:
+                        if await enr_cursor.fetchone() is not None:
+                            raise EnrollmentError(
+                                f"cannot mint USB enrollment bundle for already-enrolled node {node_id!r} over MCP; "
+                                "use interactive UI/CLI for re-provisioning",
+                                status=403,
+                            )
+                await self._connection.execute(
+                    "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (token_id, node_id, token_hash, created_at, expires_at),
+                )
+                await self._connection.execute("COMMIT")
             except BaseException:
                 await self._connection.execute("ROLLBACK")
                 raise
@@ -594,30 +667,45 @@ class Database:
                         )
                 token_id = str(row["token_id"])
                 stored_wg = False
+                existing_node_wg: str | None = None
+                incoming_wg_bytes: bytes | None = None
+                canonical_wg: str | None = None
                 if wireguard_public_key is not None:
-                    async with self._connection.execute(
-                        "SELECT key, value FROM kv WHERE namespace = 'enrolled_nodes'"
-                    ) as existing_wg_cursor:
-                        enrolled_rows = await existing_wg_cursor.fetchall()
-                    for enrolled_row in enrolled_rows:
-                        existing_doc = json.loads(enrolled_row["value"])
-                        existing_key = (
-                            existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
+                    try:
+                        decoded = base64.b64decode(wireguard_public_key, validate=True)
+                    except (binascii.Error, ValueError) as error:
+                        raise EnrollmentError("invalid WireGuard public key encoding", status=422) from error
+                    if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != wireguard_public_key:
+                        raise EnrollmentError("wireguard_public_key must be canonical 32-byte base64", status=422)
+                    incoming_wg_bytes = decoded
+                    canonical_wg = wireguard_public_key
+                async with self._connection.execute(
+                    "SELECT key, value FROM kv WHERE namespace = 'enrolled_nodes'"
+                ) as existing_wg_cursor:
+                    enrolled_rows = await existing_wg_cursor.fetchall()
+                for enrolled_row in enrolled_rows:
+                    existing_doc = json.loads(enrolled_row["value"])
+                    existing_key = existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
+                    enrolled_node_id = str(enrolled_row["key"])
+                    if enrolled_node_id == node_id and isinstance(existing_key, str):
+                        existing_node_wg = existing_key
+                    if incoming_wg_bytes is None or not isinstance(existing_key, str):
+                        continue
+                    try:
+                        existing_bytes = base64.b64decode(existing_key, validate=True)
+                    except (binascii.Error, ValueError):
+                        existing_bytes = existing_key.encode("utf-8")
+                    if enrolled_node_id == node_id and existing_bytes != incoming_wg_bytes:
+                        raise EnrollmentError(
+                            f"node {node_id!r} already has a bound WireGuard identity and cannot be "
+                            "silently re-bound by enrollment",
+                            status=409,
                         )
-                        if not isinstance(existing_key, str):
-                            continue
-                        enrolled_node_id = str(enrolled_row["key"])
-                        if enrolled_node_id == node_id and existing_key != wireguard_public_key:
-                            raise EnrollmentError(
-                                f"node {node_id!r} already has a bound WireGuard identity and cannot be "
-                                "silently re-bound by enrollment",
-                                status=409,
-                            )
-                        if enrolled_node_id != node_id and existing_key == wireguard_public_key:
-                            raise EnrollmentError(
-                                f"WireGuard public key is already bound to node {enrolled_node_id!r}",
-                                status=409,
-                            )
+                    if enrolled_node_id != node_id and existing_bytes == incoming_wg_bytes:
+                        raise EnrollmentError(
+                            f"WireGuard public key is already bound to node {enrolled_node_id!r}",
+                            status=409,
+                        )
                 update_cursor = await self._connection.execute(
                     "UPDATE enrollment_tokens SET consumed_at = ? "
                     "WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL",
@@ -625,22 +713,22 @@ class Database:
                 )
                 if int(update_cursor.rowcount) != 1:
                     raise EnrollmentError("enrollment token has already been consumed", status=403)
-                if wireguard_public_key is not None:
-                    record = json.dumps(
-                        {
-                            "node_id": node_id,
-                            "token_id": token_id,
-                            "wireguard_public_key": wireguard_public_key,
-                            "enrolled_at": now,
-                        }
-                    )
-                    await self._connection.execute(
-                        "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('enrolled_nodes', ?, ?, ?) "
-                        "ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value, "
-                        "updated_at = excluded.updated_at",
-                        (node_id, record, now),
-                    )
-                    stored_wg = True
+                final_wg_key = canonical_wg if canonical_wg is not None else existing_node_wg
+                record = json.dumps(
+                    {
+                        "node_id": node_id,
+                        "token_id": token_id,
+                        "wireguard_public_key": final_wg_key,
+                        "enrolled_at": now,
+                    }
+                )
+                await self._connection.execute(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('enrolled_nodes', ?, ?, ?) "
+                    "ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value, "
+                    "updated_at = excluded.updated_at",
+                    (node_id, record, now),
+                )
+                stored_wg = canonical_wg is not None
                 await self._connection.execute("COMMIT")
                 return token_id, stored_wg
             except BaseException:

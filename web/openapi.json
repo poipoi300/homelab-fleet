@@ -4893,7 +4893,7 @@
     },
     "/api/services/audit/actions/list-recent": {
       "post": {
-        "description": "Read the latest recorded audit log entries.",
+        "description": "Read the latest recorded audit log entries without mutating shared WebSocket broadcast state.",
         "operationId": "audit_list_recent",
         "requestBody": {
           "content": {

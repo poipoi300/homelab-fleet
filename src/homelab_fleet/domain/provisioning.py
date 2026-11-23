@@ -507,8 +507,9 @@ def _cidata_copy_script(target_prefix: str) -> str:
         'if [ -n "$DEV" ]; then '
         'REAL_DEV=$(readlink -f "$DEV" 2>/dev/null || printf "%s" "$DEV"); '
         'EXISTING_MNT=$(awk -v d="$REAL_DEV" \'$1 == d {p=$2; gsub(/\\\\040/, " ", p); '
-        'gsub(/\\\\011/, "\\t", p); gsub(/\\\\012/, "\\n", p); gsub(/\\\\134/, "\\\\", p); print p; exit}\' '
+        'gsub(/\\\\011/, "\\t", p); gsub(/\\\\012/, "\\n", p); gsub(/\\\\134/, "\\\\", p); printf "%sX", p; exit}\' '
         "/proc/mounts 2>/dev/null || true); "
+        "EXISTING_MNT=${EXISTING_MNT%X}; "
         'if [ -n "$EXISTING_MNT" ] && [ -f "$EXISTING_MNT/enrollment.json" ]; then SRC="$EXISTING_MNT"; '
         'elif mkdir -p "$MNT" && mount -o ro "$DEV" "$MNT" && [ -f "$MNT/enrollment.json" ]; then SRC="$MNT"; fi; '
         "fi; fi; "
@@ -535,6 +536,11 @@ def build_usb_bundle(
     """Compile a resolved node and enrollment ticket into a verified zero-secret USB bundle."""
     if ticket.node_id != node.id:
         raise ValueError(f"enrollment ticket node {ticket.node_id!r} does not match target node {node.id!r}")
+    if resolved.node_kind != node.kind:
+        raise ValueError(
+            f"resolved profile {resolved.profile_id!r} targets node kind {resolved.node_kind!r}, "
+            f"incompatible with node {node.id!r} kind {node.kind!r}"
+        )
 
     enrollment_doc = (
         json.dumps(

@@ -315,10 +315,14 @@ class Runtime:
                     summary=f"Validation error on {bound.meta.title}",
                     outcome="error:422",
                 )
-            raise ActionError(
-                f"invalid input for {service_id}.{action_id}: {scrub_secrets_in_text(str(error))}",
-                status=422,
-            ) from error
+            # Exclude raw `input_value` so rejected plaintext credentials never echo back to callers.
+            parts = [
+                f"{'.'.join(scrub_secrets_in_text(str(seg)) for seg in item.get('loc', ()))}: "
+                f"{scrub_secrets_in_text(str(item.get('msg', 'invalid value')))}"
+                for item in error.errors(include_url=False, include_input=False)
+            ]
+            summary = "; ".join(parts) or "invalid input"
+            raise ActionError(f"invalid input for {service_id}.{action_id}: {summary}", status=422) from error
 
         await self.sync_external_changes()
         token = _INVOCATION_CTX.set(InvocationContext(actor=actor, channel=channel, tier=tier))

@@ -242,7 +242,7 @@ def discover_forge_projects(roots: Iterable[Path], *, host_node_id: str = "works
     """Scan directories (up to depth 3) for `forge.project.toml` manifests and extract services."""
     discovered: list[DiscoveredService] = []
     seen_ids: set[str] = set()
-    skip_dirs = {".git", ".venv", "venv", "node_modules", "dist", "target", "__pycache__"}
+    skip_dirs = {".git", ".venv", "venv", "node_modules", "dist", "build", "target", "__pycache__"}
 
     for root in roots:
         if not root.is_dir():

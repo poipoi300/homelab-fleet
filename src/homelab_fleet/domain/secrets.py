@@ -13,10 +13,21 @@ from pydantic import JsonValue
 _BASIC_AUTH_RE = re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
 
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
+    (
+        "private-key",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+            r"(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+            r"|(?:\r?\n[A-Za-z0-9+/=]{16,})*)"
+        ),
+    ),
     ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
     ("wireguard-preshared-key", re.compile(r"(?im)^\s*PresharedKey\s*=\s*\S+")),
     ("url-embedded-credentials", re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@")),
+    (
+        "dsn-embedded-credentials",
+        re.compile(r"(?<![A-Za-z0-9:/@])[A-Za-z0-9._-]{1,64}:[^\s/@:]{2,128}@[A-Za-z0-9.-]+:[0-9]{1,5}(?![A-Za-z0-9])"),
+    ),
     (
         "webhook-secret-url",
         re.compile(
@@ -102,11 +113,14 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,&?;#])\\?[\"']?([a-z0-9_.-]*?(?:password|passwd|passphrase|passcode|private[_-]?key|"
-            r"priv[_-]?key|preshared[_-]?key|psk|api[_-]?key|auth[_-]?key|wifi[_-]?key|totp[_-]?seed|"
-            r"recovery[_-]?codes?|signing[_-]?key|encryption[_-]?key|hmac[_-]?key|cookie|snmp[_-]?community|"
-            r"token|secret|credentials?|bearer|master[_-]?key|webpassword|"
-            r"(?:^|[_.-])(?:pass|pwd|pw|pin|community)))\\?[\"']?"
+            r"(?im)(?:^|[\s{,&?;#])\\?[\"']?("
+            r"[a-z0-9_.-]*?(?:password|passwd|passphrase|passcode|pincode|private[_-]?key|"
+            r"priv[_-]?key|preshared[_-]?key|psk|api[_-]?key|auth[_-]?key|wifi[_-]?key|totp(?:[_-]?seed)?|"
+            r"mfa[_-]?seed|recovery[_-]?(?:codes?|key)|luks[_-]?key|unlock[_-]?key|mot[_-]?de[_-]?passe|kennwort|"
+            r"signing[_-]?key|encryption[_-]?key|hmac[_-]?key|cookie|snmp[_-]?community|"
+            r"tokens?|secret|credentials?|bearer|master[_-]?key|webpassword)"
+            r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|community)"
+            r")\\?[\"']?"
             r"\s*[:=]\s*\\?[\"']?([^\s\"',}&;#\\]+)",
         ),
     ),
@@ -121,6 +135,7 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "passwd",
     "passphrase",
     "passcode",
+    "pincode",
     "secret",
     "privatekey",
     "privkey",
@@ -140,9 +155,15 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "hmackey",
     "masterkey",
     "snmpcommunity",
-    "totpseed",
+    "totp",
+    "mfaseed",
     "recoverycode",
+    "recoverykey",
+    "lukskey",
+    "unlockkey",
     "wifikey",
+    "motdepasse",
+    "kennwort",
 )
 
 _SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "community"})
@@ -172,7 +193,7 @@ _RAW_B64_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 _SSH_PUBKEY_PREFIX_RE = re.compile(
     r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com)\s+$"
 )
-_PUBLIC_KEY_FIELD_NORMS: frozenset[str] = frozenset({"wireguardpublickey", "publickey", "pubkey", "sshpubkey"})
+_PUBLIC_KEY_FIELD_NORMS: frozenset[str] = frozenset({"wireguardpublickey"})
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 # Strictly opaque structural token-identifier fields (never secret_ref, api_token_id, password_token_id, etc.).
@@ -180,14 +201,49 @@ _SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid
 _SAFE_TOKEN_ID_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 
 _SECRET_REF_PROVIDERS: frozenset[str] = frozenset({"bitwarden", "onepassword", "keyring", "env"})
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        "\u0430": "a",  # Cyrillic a
+        "\u0410": "A",
+        "\u0435": "e",  # Cyrillic e
+        "\u0415": "E",
+        "\u043e": "o",  # Cyrillic o
+        "\u041e": "O",
+        "\u0440": "p",  # Cyrillic p
+        "\u0420": "P",
+        "\u0441": "c",  # Cyrillic c
+        "\u0421": "C",
+        "\u0445": "x",  # Cyrillic x
+        "\u0425": "X",
+        "\u0443": "y",  # Cyrillic y
+        "\u0423": "Y",
+        "\u0456": "i",  # Cyrillic i
+        "\u0406": "I",
+        "\u0455": "s",  # Cyrillic s
+        "\u0405": "S",
+        "\u04bb": "h",  # Cyrillic h
+        "\u041d": "H",
+        "\u041c": "M",
+        "\u0422": "T",
+        "\u041a": "K",
+        "\u0412": "B",
+        "\u03bf": "o",  # Greek omicron
+        "\u039f": "O",
+        "\u03b1": "a",  # Greek alpha
+        "\u03b5": "e",  # Greek epsilon
+        "\u03c1": "p",  # Greek rho
+    }
+)
 
 
 def _fold_unicode(text: str) -> str:
-    """Apply NFKC compatibility folding and strip invisible Unicode format characters (e.g. ZWSP)."""
+    """Apply NFKC compatibility folding, strip invisible/combining marks, and fold common confusables."""
     if text.isascii():
         return text
     nfkc = unicodedata.normalize("NFKC", text)
-    return "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    decomposed = unicodedata.normalize("NFKD", nfkc)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) not in {"Cf", "Mn"})
+    return stripped.translate(_CONFUSABLE_MAP)
 
 
 def _normalize_key(key: str) -> str:
@@ -205,7 +261,7 @@ def is_sensitive_key(key: str) -> bool:
     norm = _normalize_key(key)
     if not norm or norm in _SAFE_TOKEN_META_KEYS:
         return False
-    if norm in {"token", "auth"} or norm.endswith("token"):
+    if norm in {"token", "tokens", "auth"} or norm.endswith(("token", "tokens")):
         return True
     if any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS):
         return True
@@ -413,7 +469,7 @@ def assert_no_inline_secrets(
                 item,
                 f"{path}[{idx}]",
                 allow_keys=allow_keys,
-                allow_public_key_value=allow_public_key_value,
+                allow_public_key_value=False,
             )
 
 

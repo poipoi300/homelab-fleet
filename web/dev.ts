@@ -20,14 +20,16 @@ if (!isLoopbackHost(devHost)) {
 const allowedHosts = buildAllowedDevHosts(devHost, devPort);
 const allowedOrigins = buildAllowedDevOrigins(devHost, devPort);
 
-const STRIPPED_PROXY_HEADERS = [
-  "remote-user",
-  "remote-groups",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "x-forwarded-port",
-];
+function stripClientProxyHeaders(headers: Headers): void {
+  const toDelete: string[] = [];
+  for (const key of headers.keys()) {
+    const lower = key.toLowerCase();
+    if (lower.startsWith("remote-") || lower.startsWith("x-forwarded-") || lower === "forwarded") {
+      toDelete.push(key);
+    }
+  }
+  for (const key of toDelete) headers.delete(key);
+}
 
 type Upstream = { upstream: WebSocket | null; pending: (string | Uint8Array)[] };
 
@@ -46,7 +48,7 @@ const server = Bun.serve<Upstream>({
       if (bunServer.upgrade(request, { data: { upstream: null, pending: [] } })) return undefined;
       return new Response("expected a WebSocket upgrade", { status: 426 });
     },
-    "/api/*": (request: Request) => {
+    "/api/*": async (request: Request) => {
       if (!isAllowedDevHost(request.headers.get("host"), allowedHosts)) {
         return new Response("Invalid host header", { status: 400 });
       }
@@ -56,14 +58,21 @@ const server = Bun.serve<Upstream>({
       const url = new URL(request.url);
       const target = new URL(url.pathname + url.search, api);
       const headers = new Headers(request.headers);
-      for (const name of STRIPPED_PROXY_HEADERS) headers.delete(name);
+      stripClientProxyHeaders(headers);
       headers.set("host", api.host);
       if (headers.has("origin")) headers.set("origin", api.origin);
-      return fetch(target, {
-        method: request.method,
-        headers,
-        body: request.body,
-      });
+      try {
+        return await fetch(target, {
+          method: request.method,
+          headers,
+          body: request.body,
+        });
+      } catch {
+        return Response.json(
+          { detail: `Upstream API unavailable at ${api.origin}` },
+          { status: 502 },
+        );
+      }
     },
     "/*": index,
   },

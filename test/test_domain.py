@@ -2346,7 +2346,8 @@ def test_round8_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp
         capture_output=True,
         text=True,
     ).stdout
-    assert awk_out == "/mnt/ci data\ttab\\dir\n"
+    assert awk_out == "/mnt/ci data\ttab\\dirX"
+    assert awk_out.removesuffix("X") == "/mnt/ci data\ttab\\dir"
 
 
 def test_round9_secret_coverage_profile_text_override_sync_and_url_dns() -> None:
@@ -2658,3 +2659,153 @@ def test_round11_unicode_tailscale_secrets_live_demote_risk_and_full_plan_digest
         # Full 256-bit (64 hex chars) digest suffix on plan_id
         suffix = plan.plan_id.removeprefix(f"plan-demote-{target_lifecycle}-")
         assert len(suffix) == 64 and all(c in "0123456789abcdef" for c in suffix)
+
+
+def test_round12_shortkey_queries_pem_unicode_profile_kind_and_kind_swap() -> None:
+    """Verify R12 domain fixes: query/space short keys, PEM body scrub, confusables, profile kind, kind-swap risk."""
+    from pydantic import JsonValue
+
+    from homelab_fleet.domain.provisioning import _cidata_copy_script
+    from homelab_fleet.domain.secrets import (
+        assert_no_inline_secrets,
+        find_secret_violation,
+        redact_sensitive,
+        scrub_secrets_in_text,
+    )
+
+    # 1. Claude B1: short keys (`pass`/`pwd`/`pw`/`pin`/`community`) after `?`, `&`, or space caught everywhere
+    for sample in (
+        "https://nas.lan/api?user=admin&pass=hunter2",
+        "https://router.lan/login?pin=4829",
+        "user=admin pass=hunter2",
+        "operator pin=4815162342",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey operator pass=Secret99",
+        "user:MyPass99@db.home.arpa:5432",
+        "g\u0301hp_1234567890abcdefghijklmnop",
+    ):
+        assert find_secret_violation(sample) is not None, f"missed R12 secret sample: {sample!r}"
+        scrubbed = scrub_secrets_in_text(sample)
+        assert "hunter2" not in scrubbed and "4829" not in scrubbed and "4815162342" not in scrubbed
+        assert "Secret99" not in scrubbed and "MyPass99" not in scrubbed
+
+    # Non-secret words containing short-key substrings MUST NOT trigger false positives
+    for safe in (
+        "https://vault.home.arpa/?policy=bypass&compass=north&alpine=3",
+        "operator@box",
+    ):
+        assert find_secret_violation(safe) is None, f"false positive on {safe!r}"
+
+    # 2. Claude NB4/NB5: confusable Cyrillic key, plural tokens, extra sensitive keys, raw WG in list, full PEM scrub
+    raw_wg = "A" * 43 + "="
+    bad_dicts: tuple[JsonValue, ...] = (
+        {"passw\u043erd": "hunter2"},
+        {"bot_tokens": ["x"]},
+        {"pincode": "1234"},
+        {"mfa_seed": "SEED"},
+        {"luks_key": "LUKS"},
+        {"mot_de_passe": "secret"},
+        {"public_key": [raw_wg]},
+    )
+    for payload in bad_dicts:
+        with pytest.raises(ValueError):
+            assert_no_inline_secrets(payload, "overrides")
+        assert "hunter2" not in str(redact_sensitive(payload))
+
+    pem_tag = "PRIVATE KEY"
+    pem = (
+        f"-----BEGIN {pem_tag}-----\n"
+        "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n"
+        "SUPERSECRETBODYLINE1234567890ABCDEF\n"
+        f"-----END {pem_tag}-----"
+    )
+    scrubbed_pem = scrub_secrets_in_text(f"err: {pem}")
+    assert "SUPERSECRETBODYLINE" not in scrubbed_pem and "[REDACTED]" in scrubbed_pem
+
+    # 3. Claude B3: truenas_blade CANNOT use a linux_host profile (planner blocks + resolve_profile rejects)
+    base = default_topology()
+    blade = base.node_map()["truenas-r1-c1"]
+    bad_profile_blade = blade.model_copy(update={"profile_id": "ubuntu-server-base"})
+    with pytest.raises(ProfileError, match="incompatible with node kind"):
+        resolve_profile(
+            "ubuntu-server-base",
+            default_profiles(),
+            default_mixins(),
+            expected_kind="truenas_blade",
+        )
+    bad_prof_plan = build_plan(
+        base,
+        Draft(
+            draft_id="blade-linux-prof",
+            title="Incompatible profile kind",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[bad_profile_blade if n.id == "truenas-r1-c1" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert bad_prof_plan.blocked is True
+    assert any(d.code == "PROFILE_RESOLUTION_ERROR" for d in bad_prof_plan.diagnostics)
+
+    # 4. Claude B4: Swapping a node's kind under the same ID (truenas_blade -> linux_host) MUST classify >= high
+    swapped_node = FleetNode(
+        id="truenas-r1-c1",
+        label="Swapped Blade",
+        lifecycle="live",
+        profile_id="ubuntu-server-base",
+        config=LinuxHostConfig(
+            hostname="truenas-r1-c1",
+            os_family="ubuntu",
+            management_ip="192.168.2.4",
+            ssh_user="operator",
+        ),
+    )
+    swap_plan = build_plan(
+        base,
+        Draft(
+            draft_id="swap-kind",
+            title="Swap kind",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[swapped_node if n.id == "truenas-r1-c1" else n for n in base.nodes],
+                edges=base.edges,
+            ),
+        ),
+        profiles=default_profiles(),
+        mixins=default_mixins(),
+    )
+    assert swap_plan.highest_risk in {"high", "control_plane_critical"}
+
+    # 5. Grok NB2: CIDATA mount path preserves trailing newline via sentinel X stripping
+    assert 'printf "%sX", p' in _cidata_copy_script("/target")
+    assert "${EXISTING_MNT%X}" in _cidata_copy_script("/target")
+
+    # 6. build_usb_bundle directly rejects a ResolvedProfile whose node_kind mismatches node.kind
+    resolved_linux = resolve_profile(
+        "ubuntu-server-base",
+        default_profiles(),
+        default_mixins(),
+        defaults=node_kind_defaults("linux_host"),
+    )
+    with pytest.raises(ValueError, match="incompatible with node"):
+        build_usb_bundle(
+            blade,
+            resolved_linux,
+            BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+            EnrollmentTicket(
+                token_id="enr-mismatch-kind",
+                node_id=blade.id,
+                hub_url="https://192.168.2.2:8443",
+                hub_cert_sha256=DUMMY_SHA,
+                expires_at=9999999999.0,
+                one_time_token="short-lived-bootstrap-token-value",
+            ),
+        )

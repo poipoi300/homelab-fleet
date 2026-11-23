@@ -343,6 +343,7 @@ def _effective_profile_values(
                 params=node.params,
                 node_id=node.id,
                 defaults=node_kind_defaults(node.kind),
+                expected_kind=node.kind,
             )
             layer_by_key: dict[str, str] = {}
             for entry in resolved.provenance:
@@ -395,7 +396,6 @@ def _preflight(
         for node in graph.nodes
         if isinstance(node.config, GatewayConfig) and node.lifecycle == "live"
     ]
-    current_nodes = current.node_map()
     ip_owners: dict[str, list[str]] = defaultdict(list)
     for node in graph.nodes:
         if node.lifecycle == "decommissioned":
@@ -411,17 +411,11 @@ def _preflight(
                 )
             )
         else:
-            prev_node = current_nodes.get(node.id)
-            profile_changed = prev_node is None or prev_node.profile_id != node.profile_id
             for sync_field in _PROFILE_CONFIG_SYNC_FIELDS:
                 layer = explicit_layers.get(sync_field)
                 if layer is None or not hasattr(node.config, sync_field):
                     continue
-                if (
-                    sync_field not in _IDENTITY_PROFILE_SYNC_FIELDS
-                    and layer not in {"override", "mixin"}
-                    and not (sync_field == "os_family" and profile_changed)
-                ):
+                if sync_field not in _IDENTITY_PROFILE_SYNC_FIELDS and layer not in {"override", "mixin"}:
                     continue
                 resolved_val = effective_values.get(sync_field)
                 typed_val = getattr(node.config, sync_field)
@@ -896,8 +890,13 @@ def _classify_risk(
     if _is_pure_controllable_toggle(before, after, operation, changes):
         return "low"
     levels = [_classify_single(node, operation, cut_vertices) for node in candidates]
-    # Demoting or decommissioning any live node removes it from live production governance and requires approval.
-    if before is not None and after is not None and before.lifecycle == "live" and after.lifecycle != "live":
+    # Changing a node's kind replaces the resource class (equivalent to delete+create) and demoting
+    # a live node removes it from live production governance; both require human approval.
+    if (
+        before is not None
+        and after is not None
+        and (before.kind != after.kind or (before.lifecycle == "live" and after.lifecycle != "live"))
+    ):
         levels.append("high")
     return max(levels, key=lambda level: _RISK_RANK[level])
 

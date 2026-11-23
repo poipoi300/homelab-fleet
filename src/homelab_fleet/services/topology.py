@@ -143,8 +143,10 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
 
     def apply_snapshot(self, next_committed: TopologyGraph, next_drafts: dict[str, Draft]) -> TopologyGraph:
         """Update in-memory committed topology and drafts from one consistent SQLite WAL snapshot."""
-        changed = next_committed != self._committed or next_drafts != self._drafts
-        self._committed = next_committed
+        # Guard against background watcher snapshots rolling back a strictly monotonic local commit.
+        effective_committed = self._committed if next_committed.revision < self._committed.revision else next_committed
+        changed = effective_committed != self._committed or next_drafts != self._drafts
+        self._committed = effective_committed
         self._drafts = next_drafts
         if changed:
             self._publish()

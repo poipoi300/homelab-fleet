@@ -237,6 +237,7 @@ def resolve_profile(
     params: Mapping[str, str | int | bool] | None = None,
     node_id: str = "node",
     defaults: Mapping[str, JsonValue] | None = None,
+    expected_kind: NodeKind | None = None,
 ) -> ResolvedProfile:
     """Resolve layered profile inheritance, mixins, overrides, and template params."""
     chain_profiles: list[NodeProfile] = []
@@ -254,6 +255,10 @@ def resolve_profile(
     chain_profiles.reverse()
 
     root_kind = chain_profiles[-1].node_kind
+    if expected_kind is not None and root_kind != expected_kind:
+        raise ProfileError(
+            f"profile {profile_id!r} targets node kind {root_kind!r}, incompatible with node kind {expected_kind!r}"
+        )
     for profile in chain_profiles:
         if profile.node_kind != root_kind:
             raise ProfileError(f"profile {profile.id!r} has node_kind {profile.node_kind!r}, expected {root_kind!r}")

@@ -2461,4 +2461,195 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     // NodeCanvasView MUST stay on d2 and NOT bounce back to "committed"!
     expect((screen.getByLabelText("Active graph source") as HTMLSelectElement).value).toBe("d2");
   });
+
+  test("Round 12 fixes: FastAPI 422 array errors format cleanly, hello clears ghost drafts, and rapid edits survive stale WS patches", async () => {
+    // 1. Neon Defect 2: HTTP 422 array detail formats into readable text (NEVER "[object Object]")
+    globalThis.fetch = mock(async () => {
+      return new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: "value_error",
+              loc: ["body", "node", "config", "launch_url"],
+              msg: "Value error, url must use http:// or https://",
+            },
+          ],
+        }),
+        { status: 422, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    let actionErr = "";
+    try {
+      await callServiceAction("topology", "upsert-node", {});
+    } catch (err) {
+      actionErr = String(err);
+    }
+    expect(actionErr).not.toContain("[object Object]");
+    expect(actionErr).toContain("node.config.launch_url");
+    expect(actionErr).toContain("http:// or https://");
+
+    let cfgErr = "";
+    try {
+      await updateServiceConfig("profiles", {});
+    } catch (err) {
+      cfgErr = String(err);
+    }
+    expect(cfgErr).not.toContain("[object Object]");
+    expect(cfgErr).toContain("http:// or https://");
+
+    // 2. Neon Defect 4: WS hello clears ghost optimisticDrafts AND rapid H0->H1->H2 edits ignore stale H1 patch!
+    let wsR12: {
+      onopen: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      readyState: number;
+      send: ReturnType<typeof mock>;
+      close: ReturnType<typeof mock>;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsR12 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {});
+      constructor() {
+        wsR12 = this;
+      }
+    } as unknown as typeof WebSocket;
+
+    const h0 = "0".repeat(64);
+    const h1 = "1".repeat(64);
+    const h2 = "2".repeat(64);
+    const mkNode = (port: number) => ({
+      ...SAMPLE_NODES[0],
+      config: { ...SAMPLE_NODES[0]?.config, ssh_port: port },
+    });
+    const draftAt = (hash: string, port: number) => ({
+      draft_id: "rapid-d",
+      title: "Rapid Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 100,
+      topology_hash: hash,
+      graph: {
+        schema_version: 1,
+        revision: 1,
+        racks: [],
+        nodes: [mkNode(port), ...SAMPLE_NODES.slice(1)],
+        edges: [],
+      },
+    });
+    let upsertCalls = 0;
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify(draftAt(h0, 22)), { status: 200 });
+      }
+      if (url.includes("/actions/upsert-node")) {
+        upsertCalls += 1;
+        return new Response(
+          JSON.stringify(upsertCalls === 1 ? draftAt(h1, 2222) : draftAt(h2, 2223)),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsR12).not.toBeNull());
+    act(() => {
+      wsR12?.onopen?.();
+      wsR12?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "drivers", rev: 1, state: SAMPLE_STATES.drivers?.state ?? { drivers: [] } },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 1,
+                  racks: [],
+                  nodes: SAMPLE_NODES,
+                  edges: [],
+                },
+                drafts: [draftAt(h0, 22)],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            { service: "profiles", rev: 1, state: { profiles: [], mixins: [] } },
+          ],
+        }),
+      });
+    });
+
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "rapid-d" },
+    });
+    // Rapid Edit 1 (H1) then Edit 2 (H2) before WS rev 2 (H1) arrives
+    const saveBtn = screen.getByRole("button", { name: "Save node to draft" });
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(upsertCalls).toBe(1));
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(upsertCalls).toBe(2));
+
+    // Stale WS rev 2 delivers H1 (Edit 1) -> MUST NOT revert optimistic H2 (Edit 2)!
+    act(() => {
+      wsR12?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "topology",
+            rev: 2,
+            ops: [{ op: "replace", path: "/drafts/0", value: draftAt(h1, 2222) }],
+          },
+        }),
+      });
+    });
+    // Full authoritative WS hello resync with drafts=[] (e.g. external reset-seed) -> MUST clear ghost draft!
+    act(() => {
+      wsR12?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 2, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            { service: "drivers", rev: 1, state: SAMPLE_STATES.drivers?.state ?? { drivers: [] } },
+            {
+              service: "topology",
+              rev: 3,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 2,
+                  racks: [],
+                  nodes: SAMPLE_NODES,
+                  edges: [],
+                },
+                drafts: [],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            { service: "profiles", rev: 1, state: { profiles: [], mixins: [] } },
+          ],
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect((screen.getByLabelText("Active graph source") as HTMLSelectElement).value).toBe(
+        "committed",
+      ),
+    );
+  });
 });

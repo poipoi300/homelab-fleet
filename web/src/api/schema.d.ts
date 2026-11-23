@@ -69,7 +69,7 @@ export interface paths {
         put?: never;
         /**
          * List recent audit entries
-         * @description Read the latest recorded audit log entries.
+         * @description Read the latest recorded audit log entries without mutating shared WebSocket broadcast state.
          */
         post: operations["audit_list_recent"];
         delete?: never;

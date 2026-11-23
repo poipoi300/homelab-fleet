@@ -68,9 +68,6 @@ class AuditService(Service[AuditConfig, AuditState]):
 
     @action(title="List recent audit entries", query=True, min_tier="read_only")
     async def list_recent(self, request: ListAuditInput) -> AuditState:
-        """Read the latest recorded audit log entries."""
+        """Read the latest recorded audit log entries without mutating shared WebSocket broadcast state."""
         entries = await self.runtime.db.list_audit(request.limit)
-        self._recent = entries[: self.config.default_limit]
-        state = AuditState(recent=entries)
-        self.set_state(state)
-        return state
+        return AuditState(recent=entries)

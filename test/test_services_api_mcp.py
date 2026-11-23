@@ -2236,7 +2236,7 @@ def test_round10_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
                 )
             )
             tok_b = json.loads(bundle_b.files["enrollment.json"])["one_time_token"]
-            other_wg_pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+            other_wg_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
             with pytest.raises(ActionError) as rebind_err:
                 await prof1.redeem_enrollment_token(
                     RedeemEnrollmentInput(
@@ -2415,7 +2415,7 @@ def test_round11_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_
         tok_r2c2 = json.loads(b_r2c2.json()["files"]["enrollment.json"])["one_time_token"]
 
         # Enroll truenas-r1-c2 with WG key, then verify truenas-r2-c1 CANNOT bind the exact same WG key (409)
-        shared_wg = "W" * 43 + "="
+        shared_wg = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
         enr1 = client.post(
             "/api/enroll",
             json={"node_id": "truenas-r1-c2", "one_time_token": tok_c2, "wireguard_public_key": shared_wg},
@@ -2453,7 +2453,11 @@ def test_round11_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_
         assert r_apply_decom.status_code == 200
         enr_decom = client.post(
             "/api/enroll",
-            json={"node_id": "truenas-r2-c2", "one_time_token": tok_r2c2, "wireguard_public_key": "Z" * 43 + "="},
+            json={
+                "node_id": "truenas-r2-c2",
+                "one_time_token": tok_r2c2,
+                "wireguard_public_key": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+            },
         )
         assert enr_decom.status_code in {403, 409}
 
@@ -2722,3 +2726,332 @@ def test_round11_security_sync_enrollment_cli_discovery_and_dashboard_fixes(tmp_
             await rt.stop()
 
     asyncio.run(verify_unrevoked_decom_guard())
+
+
+def test_round12_keyless_enroll_422_redaction_xfh_reset_race_and_nonblocking(tmp_path: Path) -> None:
+    """Verify all R12 blocking and non-blocking security, concurrency, and API fixes end-to-end."""
+    import base64
+    import time
+
+    from pydantic import JsonValue
+
+    from homelab_fleet.domain.topology import Draft
+    from homelab_fleet.services.audit import AuditService, ListAuditInput
+    from homelab_fleet.services.profiles import ProfilesConfig, RedeemEnrollmentInput
+
+    app_data = tmp_path / "api-r12"
+    app = build_app(
+        paths=DataPaths(app_data),
+        allowed_hosts=["127.0.0.1", "localhost", "fleet.home.arpa"],
+        trusted_proxies=["192.168.2.2"],
+    )
+    proxied_headers = {"Remote-User": "operator", "Remote-Groups": "admins", "X-Forwarded-Proto": "https"}
+    bundle_req: dict[str, JsonValue] = {
+        "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyForHomelabFleetOnly operator@box"],
+        "arcus_sha256": "a" * 64,
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("192.168.2.2", 50000)) as client:
+        # 1. Neon Defect 3: OriginGuard rejects unauthorized, invalid-char, and bad comma-chain X-Forwarded-Host
+        for bad_xfh in (
+            "evil.example:443",
+            "evil.example",
+            "not!a!host:443",
+            "fleet.home.arpa, evil/bad",
+            "fleet.home.arpa, ",
+        ):
+            r_bad = client.get(
+                "/api/services",
+                headers={**proxied_headers, "X-Forwarded-Host": bad_xfh, "Origin": "https://fleet.home.arpa"},
+            )
+            assert r_bad.status_code == 403, f"expected 403 for XFH={bad_xfh!r}, got {r_bad.status_code}"
+
+        # Authorized X-Forwarded-Host with matching Origin succeeds
+        r_ok = client.get(
+            "/api/services",
+            headers={**proxied_headers, "X-Forwarded-Host": "fleet.home.arpa:443", "Origin": "https://fleet.home.arpa"},
+        )
+        assert r_ok.status_code == 200
+
+        # 2. Claude NB6: Unauthenticated request with invalid body returns 401 BEFORE 422 body validation!
+        r_unauth_bad = client.post(
+            "/api/services/topology/actions/upsert-node",
+            json={"draft_id": "missing", "node": {"bad": True}},
+        )
+        assert r_unauth_bad.status_code == 401
+
+        # 3. Claude B2: HTTP 422 on raw string passed to SecretRef field (`api_secret`) omits raw secret!
+        r_cd = client.post(
+            "/api/services/topology/actions/create-draft",
+            headers=proxied_headers,
+            json={"draft_id": "r12-sec", "title": "SecretRef 422"},
+        )
+        assert r_cd.status_code == 200
+        topo_state = client.get("/api/services/topology/state", headers=proxied_headers).json()["state"]
+        sw = dict(next(n for n in topo_state["committed"]["nodes"] if n["id"] == "unifi-sw-1"))
+        sw_cfg = dict(sw["config"])
+        sw_cfg["api_secret"] = "Tr0ub4dor&3-unifi-admin"
+        sw["config"] = sw_cfg
+        r_422 = client.post(
+            "/api/services/topology/actions/upsert-node",
+            headers=proxied_headers,
+            json={"draft_id": "r12-sec", "node": sw},
+        )
+        assert r_422.status_code == 422
+        assert "Tr0ub4dor&3-unifi-admin" not in r_422.text
+        assert "input" not in r_422.json()["detail"][0]
+
+        # 4. Claude B8: Non-canonical WireGuard base64 trailing bits rejected with 422
+        r_cfg = client.put(
+            "/api/services/profiles/config",
+            headers=proxied_headers,
+            json={"hub_url": "https://fleet.home.arpa", "hub_cert_sha256": "b" * 64, "enrollment_ttl_s": 3600},
+        )
+        assert r_cfg.status_code == 200
+        b_blade = client.post(
+            "/api/services/profiles/actions/build-usb-bundle",
+            headers=proxied_headers,
+            json={"node_id": "truenas-r1-c2", "bundle": bundle_req},
+        )
+        assert b_blade.status_code == 200
+        tok_blade = json.loads(b_blade.json()["files"]["enrollment.json"])["one_time_token"]
+        canon_wg = base64.b64encode(bytes(range(32))).decode("ascii")
+        # Flip the lowest unused bit of the 43rd base64 character (same decoded bytes, non-canonical encoding)
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        alt_char = alphabet[alphabet.index(canon_wg[42]) ^ 1]
+        noncanon_wg = canon_wg[:42] + alt_char + "="
+        assert base64.b64decode(noncanon_wg) == base64.b64decode(canon_wg)
+        r_noncanon = client.post(
+            "/api/enroll",
+            json={"node_id": "truenas-r1-c2", "one_time_token": tok_blade, "wireguard_public_key": noncanon_wg},
+        )
+        assert r_noncanon.status_code == 422
+
+        # 5. Claude B5: reset-seed revokes active enrollment tokens and clears enrolled_nodes!
+        r_reset = client.post("/api/services/topology/actions/reset-seed", headers=proxied_headers, json={})
+        assert r_reset.status_code == 200
+        r_after_reset = client.post(
+            "/api/enroll",
+            json={"node_id": "truenas-r1-c2", "one_time_token": tok_blade},
+        )
+        assert r_after_reset.status_code == 403
+        assert "revoked" in r_after_reset.text
+
+    async def verify_async_r12() -> None:
+        rt = build_runtime(DataPaths(app_data))
+        await rt.start()
+        try:
+            profs = rt.services["profiles"]
+            topo = rt.services["topology"]
+            audit = rt.services["audit"]
+            inv = rt.services["inventory"]
+            assert isinstance(profs, ProfilesService)
+            assert isinstance(topo, TopologyService)
+            assert isinstance(audit, AuditService)
+            assert isinstance(inv, InventoryService)
+
+            await profs.update_config(
+                ProfilesConfig(hub_url="https://fleet.home.arpa", hub_cert_sha256="b" * 64, enrollment_ttl_s=3600)
+            )
+            mcp = FleetMcpServer(rt, tier="full_operator", actor="mcp-r12")
+
+            # 6. Neon Defect 1 & Claude B7: Keyless TrueNAS enrollment records enrolled_nodes -> MCP re-mint gets 403!
+            b1 = await mcp.call_tool("profiles__build_usb_bundle", {"node_id": "truenas-r1-c2", "bundle": bundle_req})
+            b1_files = b1["files"]
+            assert isinstance(b1_files, dict) and isinstance(b1_files["enrollment.json"], str)
+            tok1 = json.loads(b1_files["enrollment.json"])["one_time_token"]
+            redeemed = await profs.redeem_enrollment_token(
+                RedeemEnrollmentInput(node_id="truenas-r1-c2", one_time_token=tok1)
+            )
+            assert redeemed.wireguard_public_key_stored is False
+            assert await rt.db.kv_get("enrolled_nodes", "truenas-r1-c2") is not None
+            with pytest.raises(ActionError) as re_mint_err:
+                await mcp.call_tool("profiles__build_usb_bundle", {"node_id": "truenas-r1-c2", "bundle": bundle_req})
+            assert re_mint_err.value.status == 403
+
+            # 7. Claude B2 (MCP): ValidationError over MCP NEVER echoes plaintext SecretRef or `pin` values!
+            await mcp.call_tool("topology__create_draft", {"draft_id": "mcp-leak", "title": "MCP Leak"})
+            sw_node = topo.committed.node_map()["unifi-sw-1"].model_dump(mode="json")
+            assert isinstance(sw_node["config"], dict)
+            sw_node["config"]["api_secret"] = "Tr0ub4dor&3-mcp-secret"
+            sw_node["overrides"] = {"pin": "4815162342"}
+            mcp_err_res = await mcp.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "topology__upsert_node",
+                        "arguments": {"draft_id": "mcp-leak", "node": sw_node},
+                    },
+                }
+            )
+            assert mcp_err_res is not None and mcp_err_res["result"]["isError"] is True
+            err_text = mcp_err_res["result"]["content"][0]["text"]
+            assert "Tr0ub4dor&3-mcp-secret" not in err_text
+            assert "4815162342" not in err_text
+
+            # 8. Claude B6: insert_enrollment_token_atomic fails 404/403/409 atomically against concurrent state
+            from homelab_fleet.core.db import EnrollmentError
+
+            with pytest.raises(EnrollmentError) as missing_tok_err:
+                await rt.db.insert_enrollment_token_atomic(
+                    token_id="enr-race-ghost",
+                    node_id="deleted-ghost-node",
+                    token_hash="f" * 64,
+                    created_at=1.0,
+                    expires_at=9999999999.0,
+                    forbid_live_or_enrolled=False,
+                )
+            assert missing_tok_err.value.status == 404
+
+            with pytest.raises(EnrollmentError) as live_tok_err:
+                await rt.db.insert_enrollment_token_atomic(
+                    token_id="enr-race-live",
+                    node_id="brain-1",
+                    token_hash="e" * 64,
+                    created_at=1.0,
+                    expires_at=9999999999.0,
+                    forbid_live_or_enrolled=True,
+                )
+            assert live_tok_err.value.status == 403
+
+            with pytest.raises(EnrollmentError) as enrolled_tok_err:
+                await rt.db.insert_enrollment_token_atomic(
+                    token_id="enr-race-enrolled",
+                    node_id="truenas-r1-c2",
+                    token_hash="d" * 64,
+                    created_at=1.0,
+                    expires_at=9999999999.0,
+                    forbid_live_or_enrolled=True,
+                )
+            assert enrolled_tok_err.value.status == 403
+
+            # Direct DB check: non-canonical WireGuard key rejected inside consume_enrollment_atomic too
+            b2 = await profs.build_usb_bundle(
+                BuildUsbBundleInput(
+                    node_id="truenas-r2-c1",
+                    bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+                )
+            )
+            tok2 = json.loads(b2.files["enrollment.json"])["one_time_token"]
+            import hashlib as _hashlib
+
+            tok2_hash = _hashlib.sha256(tok2.encode("utf-8")).hexdigest()
+            with pytest.raises(EnrollmentError) as noncanon_db_err:
+                await rt.db.consume_enrollment_atomic(
+                    token_hash=tok2_hash,
+                    node_id="truenas-r2-c1",
+                    now=time.time(),
+                    wireguard_public_key=noncanon_wg,
+                )
+            assert noncanon_db_err.value.status == 422
+
+            # Deleting an enrolled node clears its enrolled_nodes row & revokes active tokens atomically
+            await rt.invoke("topology", "create-draft", {"draft_id": "del-c2", "title": "Delete enrolled blade"})
+            remove_ids = {"truenas-r1-c2", "truenas-r1-c2-ipmi"}
+            del_graph = topo.committed.model_copy(
+                update={
+                    "nodes": [n for n in topo.committed.nodes if n.id not in remove_ids],
+                    "edges": [
+                        e
+                        for e in topo.committed.edges
+                        if e.source_node not in remove_ids and e.target_node not in remove_ids
+                    ],
+                }
+            )
+            await topo.save_draft(
+                Draft(
+                    draft_id="del-c2",
+                    title="Delete enrolled blade",
+                    base_revision=topo.committed.revision,
+                    source="ui",
+                    created_at=time.time(),
+                    graph=del_graph,
+                ),
+                update_only=True,
+            )
+            sim_del = await rt.invoke("planner", "simulate", {"draft_id": "del-c2"})
+            sim_del_dump = sim_del.model_dump()
+            del_receipt = await rt.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": "del-c2", "expected_topology_hash": sim_del_dump["topology_hash"]},
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            await rt.invoke(
+                "planner",
+                "apply",
+                {
+                    "draft_id": "del-c2",
+                    "expected_topology_hash": sim_del_dump["topology_hash"],
+                    "approval_token": del_receipt.model_dump()["approval_token"],
+                },
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            assert await rt.db.kv_get("enrolled_nodes", "truenas-r1-c2") is None
+
+            # Decommissioned node rejected atomically inside insert_enrollment_token_atomic
+            await rt.invoke("topology", "create-draft", {"draft_id": "decom-r2c2-r12", "title": "Decom"})
+            r2c2 = topo.committed.node_map()["truenas-r2-c2"]
+            await rt.invoke(
+                "topology",
+                "upsert-node",
+                {
+                    "draft_id": "decom-r2c2-r12",
+                    "node": r2c2.model_copy(update={"lifecycle": "decommissioned"}).model_dump(mode="json"),
+                },
+            )
+            sim_dec = await rt.invoke("planner", "simulate", {"draft_id": "decom-r2c2-r12"})
+            await rt.invoke(
+                "planner",
+                "apply",
+                {"draft_id": "decom-r2c2-r12", "expected_topology_hash": sim_dec.model_dump()["topology_hash"]},
+            )
+            with pytest.raises(EnrollmentError) as decom_tok_err:
+                await rt.db.insert_enrollment_token_atomic(
+                    token_id="enr-race-decom",
+                    node_id="truenas-r2-c2",
+                    token_hash="c" * 64,
+                    created_at=1.0,
+                    expires_at=9999999999.0,
+                    forbid_live_or_enrolled=False,
+                )
+            assert decom_tok_err.value.status == 409
+
+            # 9. Neon NB2: AuditService.list_recent(limit=1) does NOT mutate shared WS AuditState.recent!
+            before_count = len(audit.state.recent)
+            assert before_count >= 2
+            queried = await audit.list_recent(ListAuditInput(limit=1))
+            assert len(queried.recent) == 1
+            assert len(audit.state.recent) == before_count
+
+            # 10. Claude NB1: TopologyService.apply_snapshot ignores stale lower-revision snapshots
+            curr_rev = topo.committed.revision
+            stale_graph = topo.committed.model_copy(update={"revision": curr_rev - 1})
+            topo.apply_snapshot(stale_graph, topo.drafts_map())
+            assert topo.committed.revision == curr_rev
+
+            # 11. Grok NB1: `build/` directory is skipped during forge.project.toml discovery
+            scan_root = tmp_path / "skip-build-root"
+            for rel in ("pkg", "pkg/build"):
+                d = scan_root / rel
+                d.mkdir(parents=True)
+                (d / "forge.project.toml").write_text(
+                    'schema = 1\n[project]\nid = "built"\nname = "Built"\nsummary = "S"\nkind = "app"\n'
+                    'languages = ["python"]\n[v1]\nsource = "github-milestone"\ngithub_milestone = "V1"\n'
+                    '[[services]]\nid = "web"\nlabel = "Web"\nargv = ["python"]\n'
+                    'port = { policy = "pinned", port = 9903 }\nready = { kind = "http", path = "/health" }\n',
+                    encoding="utf-8",
+                )
+            await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(scan_root)]))
+            scanned = await inv.scan(NoInput())
+            assert [s.suggested_id for s in scanned.discovered_services] == ["built-web"]
+        finally:
+            await rt.stop()
+
+    asyncio.run(verify_async_r12())

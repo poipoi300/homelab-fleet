@@ -122,6 +122,32 @@ export async function fetchServiceConfig(
   return (await response.json()) as Record<string, unknown>;
 }
 
+function formatApiErrorDetail(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object") {
+          const rec = entry as { loc?: unknown; msg?: unknown };
+          const loc = Array.isArray(rec.loc)
+            ? rec.loc
+                .filter((seg) => seg !== "body")
+                .map((seg) => String(seg))
+                .join(".")
+            : "";
+          const msg = typeof rec.msg === "string" ? rec.msg : JSON.stringify(entry);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(entry);
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") return JSON.stringify(detail);
+  return fallback;
+}
+
 export async function updateServiceConfig(
   serviceId: string,
   config: Record<string, unknown>,
@@ -134,9 +160,9 @@ export async function updateServiceConfig(
   });
   if (!response.ok) {
     const body = (await response.json().catch(() => ({ detail: response.statusText }))) as {
-      detail?: string;
+      detail?: unknown;
     };
-    throw new ApiError(response.status, body.detail ?? response.statusText);
+    throw new ApiError(response.status, formatApiErrorDetail(body.detail, response.statusText));
   }
   return (await response.json()) as Record<string, unknown>;
 }
@@ -154,9 +180,9 @@ export async function callServiceAction<T = unknown>(
   });
   if (!response.ok) {
     const body = (await response.json().catch(() => ({ detail: response.statusText }))) as {
-      detail?: string;
+      detail?: unknown;
     };
-    throw new ApiError(response.status, body.detail ?? response.statusText);
+    throw new ApiError(response.status, formatApiErrorDetail(body.detail, response.statusText));
   }
   return (await response.json()) as T;
 }
