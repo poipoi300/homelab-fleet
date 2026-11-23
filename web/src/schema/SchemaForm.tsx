@@ -169,7 +169,7 @@ function renderControl(
         : {};
     const nestedSchema: JsonSchema = { ...field.schema, $defs: rootSchema.$defs };
     return (
-      <div className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-2.5">
+      <div className="border-l-2 border-[var(--fleet-border)] pl-3">
         <SchemaForm schema={nestedSchema} value={objValue} onChange={onChange} />
       </div>
     );
@@ -213,6 +213,7 @@ function renderControl(
       <input
         id={id}
         type="number"
+        required={!field.nullable}
         value={value === null || value === undefined ? "" : Number(value)}
         min={field.schema.minimum}
         max={field.schema.maximum}
@@ -270,7 +271,7 @@ function FieldRow({
       data-field={field.name}
       className={
         isBool
-          ? "flex items-center justify-between gap-4 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2"
+          ? "flex items-center justify-between gap-4 border-t border-[var(--fleet-border)] pt-3"
           : "flex flex-col gap-1"
       }
     >

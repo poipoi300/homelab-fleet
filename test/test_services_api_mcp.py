@@ -240,7 +240,30 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
         )
         assert del_host.status_code == 422
 
-        # Mint a real USB bundle, then redeem it from a non-loopback booting node via POST /api/enroll!
+        # Placeholder all-zero hub_cert_sha256 is allowed for preview-usb-bundle (200) but refused on HTTPS build (422)
+        preview_resp = client.post(
+            "/api/services/profiles/actions/preview-usb-bundle",
+            json={
+                "node_id": "truenas-r1-c2",
+                "bundle": {"ssh_authorized_keys": [DUMMY_PUBKEY], "arcus_sha256": DUMMY_SHA},
+            },
+        )
+        assert preview_resp.status_code == 200
+        placeholder_build = client.post(
+            "/api/services/profiles/actions/build-usb-bundle",
+            json={
+                "node_id": "truenas-r1-c2",
+                "bundle": {"ssh_authorized_keys": [DUMMY_PUBKEY], "arcus_sha256": DUMMY_SHA},
+            },
+        )
+        assert placeholder_build.status_code == 422
+
+        # Configure real hub TLS pin, mint a real USB bundle, then redeem from a non-loopback node via POST /api/enroll
+        set_pin = client.put(
+            "/api/services/profiles/config",
+            json={"hub_url": "https://fleet.home.arpa", "hub_cert_sha256": DUMMY_SHA, "enrollment_ttl_s": 86400},
+        )
+        assert set_pin.status_code == 200
         bundle_resp = client.post(
             "/api/services/profiles/actions/build-usb-bundle",
             json={
@@ -769,6 +792,7 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         await profiles.upsert_mixin(UpsertMixinInput(mixin=custom_mixin))
 
         # Enrollment token redeem stores wireguard_public_key and burns atomically; revoke blocks redemption
+        await profiles.update_config(profiles.config.model_copy(update={"hub_cert_sha256": DUMMY_SHA}))
         bundle_req = BuildUsbBundleInput(
             node_id="truenas-r1-c2",
             bundle=BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
@@ -1565,3 +1589,313 @@ def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
         assert "error (500): database schema user_version 99" in capsys.readouterr().out
     assert cli_main(["--data-dir", str(tmp_path / "future-cli"), "mcp"]) == 1
     assert "error (500): database schema user_version 99" in capsys.readouterr().err
+
+
+def test_round8_atomic_planning_snapshot_and_profile_cas_races(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deterministic two-runtime race tests for atomic planning snapshots (B2) and profile/mixin CAS (B3)."""
+
+    async def verify_races() -> None:
+        data_dir = tmp_path / "r8-races"
+        rt1 = build_runtime(DataPaths(data_dir))
+        rt2 = build_runtime(DataPaths(data_dir))
+        await rt1.start()
+        await rt2.start()
+        topo1 = rt1.services["topology"]
+        prof1 = rt1.services["profiles"]
+        planner1 = rt1.services["planner"]
+        prof2 = rt2.services["profiles"]
+        assert isinstance(topo1, TopologyService)
+        assert isinstance(prof1, ProfilesService)
+        assert isinstance(planner1, PlannerService)
+        assert isinstance(prof2, ProfilesService)
+        try:
+            # Seed a clean mixin for both race scenarios
+            vm_mixin = HardwareMixin(
+                id="mixin-vm-extras",
+                title="VM Extras",
+                applies_to=["linux_host"],
+                values={"timezone": "UTC"},
+            )
+            tz_mixin = HardwareMixin(
+                id="mixin-tz",
+                title="Timezone",
+                applies_to=["linux_host"],
+                values={"timezone": "UTC"},
+            )
+            await prof1.upsert_mixin(UpsertMixinInput(mixin=vm_mixin))
+            await prof1.upsert_mixin(UpsertMixinInput(mixin=tz_mixin))
+
+            # B2: Concurrent profile mutation between _build_plan_fresh and commit_topology_atomic MUST 409
+            await topo1.create_draft(CreateDraftInput(draft_id="add-vm-1", title="Add VM 1"))
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="add-vm-1",
+                    node=FleetNode(
+                        id="vm-1",
+                        label="Compute VM 1",
+                        lifecycle="planned",
+                        profile_id="ubuntu-server-base",
+                        mixins=["mixin-vm-extras"],
+                        config=LinuxHostConfig(
+                            hostname="vm-1",
+                            os_family="ubuntu",
+                            management_ip="192.168.2.60",
+                            host_node_id="truenas-r1-c1",
+                        ),
+                    ),
+                )
+            )
+            sim_vm = await planner1.simulate(SimulateInput(draft_id="add-vm-1"))
+            assert sim_vm.blocked is False
+
+            orig_commit = topo1.commit_draft
+
+            async def _commit_after_concurrent_mixin_write(*args: object, **kwargs: object) -> object:
+                # rt2 mutates mixin-vm-extras to collide with brain-1 (.2) AFTER rt1 planned, BEFORE rt1 commits
+                await prof2.upsert_mixin(
+                    UpsertMixinInput(mixin=vm_mixin.model_copy(update={"values": {"management_ip": "192.168.2.2"}}))
+                )
+                return await orig_commit(*args, **kwargs)  # type: ignore[arg-type]
+
+            with monkeypatch.context() as mp:
+                mp.setattr(topo1, "commit_draft", _commit_after_concurrent_mixin_write)
+                with pytest.raises(ActionError) as b2_err:
+                    await rt1.invoke(
+                        "planner",
+                        "apply",
+                        {"draft_id": "add-vm-1", "expected_topology_hash": sim_vm.topology_hash},
+                        actor="operator",
+                        channel="cli",
+                        tier="full_operator",
+                    )
+            assert b2_err.value.status == 409
+            assert "profiles/mixins changed concurrently" in b2_err.value.message
+            assert "vm-1" not in (await topo1.reload_from_db()).node_map()
+
+            # B3: Concurrent approved apply attaching mixin-tz to live hub brain-1 during MCP upsert_mixin MUST 409
+            await topo1.create_draft(CreateDraftInput(draft_id="brain-add-tz", title="Attach tz mixin to brain-1"))
+            brain = topo1.committed.node_map()["brain-1"]
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="brain-add-tz",
+                    node=brain.model_copy(update={"mixins": [*brain.mixins, "mixin-tz"]}),
+                )
+            )
+            brain_plan = await planner1.simulate(SimulateInput(draft_id="brain-add-tz"))
+            receipt = await rt1.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": "brain-add-tz", "expected_topology_hash": brain_plan.topology_hash},
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            assert hasattr(receipt, "approval_token")
+
+            orig_put_mixin = rt2.db.put_profile_or_mixin_atomic
+
+            async def _put_after_concurrent_brain_commit(*args: object, **kwargs: object) -> int:
+                # Commit brain-add-tz AFTER MCP's preflight snapshot, BEFORE MCP writes mixin-tz!
+                await rt1.invoke(
+                    "planner",
+                    "apply",
+                    {
+                        "draft_id": "brain-add-tz",
+                        "expected_topology_hash": brain_plan.topology_hash,
+                        "approval_token": receipt.approval_token,
+                    },
+                    actor="operator",
+                    channel="cli",
+                    tier="full_operator",
+                )
+                return await orig_put_mixin(*args, **kwargs)  # type: ignore[arg-type]
+
+            mcp_full = FleetMcpServer(rt2, tier="full_operator", actor="agent-r8")
+            with monkeypatch.context() as mp:
+                mp.setattr(rt2.db, "put_profile_or_mixin_atomic", _put_after_concurrent_brain_commit)
+                with pytest.raises(ActionError) as b3_err:
+                    await mcp_full.call_tool(
+                        "profiles__upsert_mixin",
+                        {
+                            "mixin": tz_mixin.model_copy(
+                                update={"values": {"packages": ["ca-certificates", "netcat-openbsd"]}}
+                            ).model_dump(mode="json")
+                        },
+                    )
+            assert b3_err.value.status == 409
+            assert "committed topology changed concurrently" in b3_err.value.message
+            # And retrying now fails with 403 because brain-1 is live and uses mixin-tz!
+            with pytest.raises(ActionError) as b3_retry_err:
+                await mcp_full.call_tool(
+                    "profiles__upsert_mixin",
+                    {
+                        "mixin": tz_mixin.model_copy(
+                            update={"values": {"packages": ["ca-certificates", "netcat-openbsd"]}}
+                        ).model_dump(mode="json")
+                    },
+                )
+            assert b3_retry_err.value.status == 403
+
+            # Profile upsert CAS also rejects concurrent profile version bumps with 409
+            base_prof = prof1.profiles_map()["ubuntu-server-base"]
+            orig_put_prof = rt1.db.put_profile_or_mixin_atomic
+
+            async def _put_after_concurrent_profile_bump(*args: object, **kwargs: object) -> int:
+                await rt2.db.put_profile_or_mixin_atomic(
+                    "mixins",
+                    "side-mixin",
+                    HardwareMixin(
+                        id="side-mixin",
+                        title="Side Mixin",
+                        applies_to=["linux_host"],
+                        values={"timezone": "UTC"},
+                    ).model_dump(mode="json"),
+                    now=200.0,
+                )
+                return await orig_put_prof(*args, **kwargs)  # type: ignore[arg-type]
+
+            with monkeypatch.context() as mp:
+                mp.setattr(rt1.db, "put_profile_or_mixin_atomic", _put_after_concurrent_profile_bump)
+                with pytest.raises(ActionError) as prof_cas_err:
+                    await prof1.upsert_profile(
+                        UpsertProfileInput(profile=base_prof.model_copy(update={"description": "Updated desc"}))
+                    )
+            assert prof_cas_err.value.status == 409
+            assert "profiles/mixins changed concurrently" in prof_cas_err.value.message
+        finally:
+            await rt2.stop()
+            await rt1.stop()
+
+    asyncio.run(verify_races())
+
+
+def test_round8_security_mcp_dashboard_and_plan_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Origin hardening, issued_by redaction, draft source derivation, MCP JSON-RPC 2.0, and Authelia URL."""
+    from homelab_fleet.api.access import origin_scheme_host_port
+    from homelab_fleet.domain.topology import HttpUpstreamEdgeData, PiholeDnsConfig
+
+    # 1. Origin parser rejects ?, #, tabs, spaces, and control characters
+    for bad_origin in (
+        "http://127.0.0.1:8780?",
+        "http://127.0.0.1:8780#",
+        "http://127.0.0.1:8780\t",
+        "http://127.0.0.1:8780 ",
+        "http://127.0.0.1:8780\r\n",
+    ):
+        assert origin_scheme_host_port(bad_origin) is None, f"expected None for {bad_origin!r}"
+    assert origin_scheme_host_port("http://127.0.0.1:8780") == ("http", "127.0.0.1", 8780)
+
+    async def verify_runtime_hardening() -> None:
+        rt = build_runtime(DataPaths(tmp_path / "r8-hardening"))
+        await rt.start()
+        topo = rt.services["topology"]
+        prof = rt.services["profiles"]
+        planner = rt.services["planner"]
+        dash = rt.services["dashboard"]
+        assert isinstance(topo, TopologyService)
+        assert isinstance(prof, ProfilesService)
+        assert isinstance(planner, PlannerService)
+        assert isinstance(dash, DashboardService)
+        try:
+            # 2. PlannerService clears last_plan immediately when ProfilesService publishes a change
+            await topo.create_draft(CreateDraftInput(draft_id="prof-inval", title="Plan invalidation test"))
+            await planner.simulate(SimulateInput(draft_id="prof-inval"))
+            assert planner.state.last_plan is not None
+            await prof.upsert_mixin(
+                UpsertMixinInput(
+                    mixin=HardwareMixin(
+                        id="mixin-inval-check",
+                        title="Invalidation Check",
+                        applies_to=["linux_host"],
+                        values={"timezone": "UTC"},
+                    )
+                )
+            )
+            assert planner.state.last_plan is None
+
+            # 3. Draft.source is derived authoritatively from invocation channel (MCP cannot spoof "ui")
+            mcp_srv = FleetMcpServer(rt, tier="plan_only", actor="agent-src")
+            created_mcp = await mcp_srv.call_tool(
+                "topology__create_draft",
+                {"draft_id": "mcp-src-draft", "title": "Spoof attempt", "source": "ui"},
+            )
+            assert created_mcp["source"] == "mcp"
+
+            # 4. Approval receipt and SQLite issued_by redact secret-shaped actor headers
+            plan_mcp = await planner.simulate(SimulateInput(draft_id="mcp-src-draft"))
+            receipt_obj = await rt.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": "mcp-src-draft", "expected_topology_hash": plan_mcp.topology_hash},
+                actor="ghp_1234567890abcdefghijklmnop",
+                channel="api",
+                tier="full_operator",
+            )
+            assert getattr(receipt_obj, "issued_by", None) == "[REDACTED]"
+
+            # 5. MCP enforces jsonrpc == "2.0", includes HTTP status on ActionError, and sanitizes -32603
+            bad_ver = await mcp_srv.handle_jsonrpc({"jsonrpc": "1.0", "id": 7, "method": "ping"})
+            assert bad_ver is not None and bad_ver["error"]["code"] == -32600
+
+            denied_resp = await mcp_srv.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "planner__mint_approval", "arguments": {}},
+                }
+            )
+            assert denied_resp is not None
+            assert denied_resp["result"]["isError"] is True
+            assert "[HTTP 403]" in denied_resp["result"]["content"][0]["text"]
+
+            async def _explode(_req: object) -> object:
+                raise RuntimeError("secret-internal-path /var/lib/private")
+
+            stdin_buf = io.StringIO('{"jsonrpc":"2.0","id":9,"method":"ping"}\n')
+            stdout_buf = io.StringIO()
+            with monkeypatch.context() as mp:
+                mp.setattr(mcp_srv, "handle_jsonrpc", _explode)
+                await mcp_srv.serve_stdio(stdin=stdin_buf, stdout=stdout_buf)
+            err_line = json.loads(stdout_buf.getvalue().strip())
+            assert err_line["error"]["code"] == -32603
+            assert err_line["error"]["message"] == "Internal server error"
+            assert "secret-internal-path" not in err_line["error"]["message"]
+
+            # 6. Dashboard derives Authelia launch_url from explicit http_upstream route or pihole local_domain
+            await topo.create_draft(CreateDraftInput(draft_id="auth-url-test", title="Custom Authelia domain"))
+            pi = topo.committed.node_map()["pihole-1"]
+            assert isinstance(pi.config, PiholeDnsConfig)
+            await topo.upsert_node(
+                UpsertNodeInput(
+                    draft_id="auth-url-test",
+                    node=pi.model_copy(
+                        update={"config": pi.config.model_copy(update={"local_domain": "lab.internal"})}
+                    ),
+                )
+            )
+            await topo.commit_draft("auth-url-test")
+            cards_local = {card.node_id: card for card in (await dash.refresh(NoInput())).cards}
+            assert cards_local["authelia-1"].launch_url == "https://auth.lab.internal"
+
+            await topo.create_draft(CreateDraftInput(draft_id="auth-edge-test", title="Explicit Authelia route"))
+            await topo.upsert_edge(
+                UpsertEdgeInput(
+                    draft_id="auth-edge-test",
+                    edge=TopologyEdge(
+                        id="http-authelia-route",
+                        source_node="caddy-1",
+                        source_socket="upstreams",
+                        target_node="authelia-1",
+                        target_socket="http-in",
+                        data=HttpUpstreamEdgeData(hostname="sso.lab.internal", upstream_port=9091),
+                    ),
+                )
+            )
+            await topo.commit_draft("auth-edge-test")
+            cards_routed = {card.node_id: card for card in (await dash.refresh(NoInput())).cards}
+            assert cards_routed["authelia-1"].launch_url == "https://sso.lab.internal"
+        finally:
+            await rt.stop()
+
+    asyncio.run(verify_runtime_hardening())

@@ -135,6 +135,37 @@ export function NodeCanvasView({
     [activeEdges, selected],
   );
 
+  const compatibleSourceNodes = useMemo(() => {
+    if (driverMap.size === 0) return activeNodes;
+    const filtered = activeNodes.filter(
+      (node) => findSocket(driverMap, node, edgeKind, "out") !== null,
+    );
+    return filtered.length > 0 ? filtered : activeNodes;
+  }, [activeNodes, driverMap, edgeKind]);
+  const compatibleTargetNodes = useMemo(() => {
+    if (driverMap.size === 0) return activeNodes;
+    const filtered = activeNodes.filter(
+      (node) => findSocket(driverMap, node, edgeKind, "in") !== null,
+    );
+    return filtered.length > 0 ? filtered : activeNodes;
+  }, [activeNodes, driverMap, edgeKind]);
+  const effectiveSourceNode =
+    compatibleSourceNodes.some((node) => node.id === edgeSourceNode) &&
+    compatibleTargetNodes.some((target) => target.id !== edgeSourceNode)
+      ? edgeSourceNode
+      : (compatibleSourceNodes.find((node) =>
+          compatibleTargetNodes.some((target) => target.id !== node.id),
+        )?.id ??
+        compatibleSourceNodes[0]?.id ??
+        "");
+  const effectiveTargetNode =
+    compatibleTargetNodes.some((node) => node.id === edgeTargetNode) &&
+    edgeTargetNode !== effectiveSourceNode
+      ? edgeTargetNode
+      : (compatibleTargetNodes.find((node) => node.id !== effectiveSourceNode)?.id ??
+        compatibleTargetNodes[0]?.id ??
+        "");
+
   const selectNode = (node: FleetNode) => {
     setSelectedId(node.id);
     setEditedConfig(null);
@@ -144,8 +175,8 @@ export function NodeCanvasView({
 
   const buildTypedEdge = (): TopologyEdge | null => {
     const id = edgeId.trim();
-    const srcId = edgeSourceNode || activeNodes[0]?.id || "";
-    const dstId = edgeTargetNode || activeNodes[1]?.id || "";
+    const srcId = effectiveSourceNode;
+    const dstId = effectiveTargetNode;
     if (!id || !srcId || !dstId || srcId === dstId) return null;
     const srcNode = nodeMap.get(srcId);
     const dstNode = nodeMap.get(dstId);
@@ -369,7 +400,7 @@ export function NodeCanvasView({
                     y={labelY}
                     textAnchor="middle"
                     fill="var(--fleet-edge-label)"
-                    fontSize={11}
+                    fontSize={12}
                   >
                     {edge.data.kind}
                   </text>
@@ -398,12 +429,12 @@ export function NodeCanvasView({
                       {node.label}
                     </span>
                   </div>
-                  <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--fleet-muted)]">
+                  <div className="mt-1 flex items-center justify-between text-xs text-[var(--fleet-muted)]">
                     <span className="font-mono">{node.config.kind}</span>
                     <span>{node.lifecycle}</span>
                   </div>
                   {inSockets.length > 0 || outSockets.length > 0 ? (
-                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-[11px]">
+                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-xs">
                       <div className="flex flex-col gap-0.5 text-[var(--fleet-good-text)]">
                         {inSockets.map((sock) => (
                           <span key={sock.id} data-socket={`in:${sock.id}`}>
@@ -522,11 +553,11 @@ export function NodeCanvasView({
                   <h3 className="text-xs font-semibold text-[var(--fleet-text)]">
                     Connected Edges ({selectedEdges.length})
                   </h3>
-                  <ul className="flex flex-col gap-1">
+                  <ul className="divide-y divide-[var(--fleet-border)]">
                     {selectedEdges.map((edge) => (
                       <li
                         key={edge.id}
-                        className="flex items-center justify-between gap-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-[11px]"
+                        className="flex items-center justify-between gap-2 py-1.5 text-xs"
                       >
                         <span className="truncate font-mono text-[var(--fleet-text)]">
                           {edge.id} ({edge.data.kind})
@@ -543,7 +574,7 @@ export function NodeCanvasView({
                                 setSaveError(String(err));
                               });
                           }}
-                          className="rounded border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--fleet-bad-text)] hover:brightness-95"
+                          className="rounded border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-2 py-0.5 text-xs font-medium text-[var(--fleet-bad-text)] hover:brightness-95"
                         >
                           Remove
                         </button>
@@ -605,11 +636,11 @@ export function NodeCanvasView({
               <div className="grid grid-cols-2 gap-1.5">
                 <select
                   aria-label="Edge source node"
-                  value={edgeSourceNode || activeNodes[0]?.id || ""}
+                  value={effectiveSourceNode}
                   onChange={(event) => setEdgeSourceNode(event.target.value)}
                   className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                 >
-                  {activeNodes.map((node) => (
+                  {compatibleSourceNodes.map((node) => (
                     <option key={node.id} value={node.id}>
                       {node.id}
                     </option>
@@ -617,11 +648,11 @@ export function NodeCanvasView({
                 </select>
                 <select
                   aria-label="Edge target node"
-                  value={edgeTargetNode || activeNodes[1]?.id || ""}
+                  value={effectiveTargetNode}
                   onChange={(event) => setEdgeTargetNode(event.target.value)}
                   className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                 >
-                  {activeNodes.map((node) => (
+                  {compatibleTargetNodes.map((node) => (
                     <option key={node.id} value={node.id}>
                       {node.id}
                     </option>
@@ -697,7 +728,7 @@ export function NodeCanvasView({
                     onChange={(event) => setEdgeUpstreamPort(event.target.value)}
                     className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
                   />
-                  <div className="flex flex-wrap gap-3 text-[11px] text-[var(--fleet-text)]">
+                  <div className="flex flex-wrap gap-3 text-xs text-[var(--fleet-text)]">
                     <label className="inline-flex items-center gap-1">
                       <input
                         type="checkbox"

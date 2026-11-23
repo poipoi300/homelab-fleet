@@ -105,24 +105,24 @@ export function PlanView({
           }}
           className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4"
         >
-          <label className="flex flex-col gap-1 text-xs text-[var(--fleet-muted)]">
+          <label className="flex w-full flex-col gap-1 text-xs text-[var(--fleet-muted)] sm:w-auto">
             <span>Draft ID</span>
             <input
               type="text"
               placeholder="add-caddy-route"
               value={newDraftId}
               onChange={(event) => setNewDraftId(event.target.value)}
-              className="w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+              className="w-full rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)] sm:w-48"
             />
           </label>
-          <label className="flex flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
+          <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
             <span>Title</span>
             <input
               type="text"
               placeholder="Describe the change..."
               value={newTitle}
               onChange={(event) => setNewTitle(event.target.value)}
-              className="min-w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+              className="w-full min-w-0 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)] sm:min-w-48"
             />
           </label>
           <button
@@ -161,7 +161,7 @@ export function PlanView({
             No staged drafts yet. Create a draft above or via CLI/MCP (`topology__create_draft`).
           </p>
         ) : (
-          <ul className="mt-3 flex flex-col gap-2">
+          <ul className="mt-3 divide-y divide-[var(--fleet-border)]">
             {drafts.map((draft) => {
               const isSelected = activeDraftId === draft.draft_id;
               return (
@@ -170,8 +170,8 @@ export function PlanView({
                   aria-current={isSelected ? "true" : undefined}
                   className={
                     isSelected
-                      ? "flex items-center justify-between rounded-lg border border-sky-600 bg-sky-50/40 px-3 py-2 dark:border-sky-500 dark:bg-sky-950/20"
-                      : "flex items-center justify-between rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2"
+                      ? "flex flex-wrap items-center justify-between gap-2 border-l-2 border-sky-600 bg-sky-50/40 px-3 py-2.5 dark:border-sky-500 dark:bg-sky-950/20"
+                      : "flex flex-wrap items-center justify-between gap-2 px-1 py-2.5"
                   }
                 >
                   <div>
@@ -301,11 +301,11 @@ export function PlanView({
           ) : null}
 
           {activePlan.diagnostics.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2 border-t border-[var(--fleet-border)] pt-3">
               {activePlan.diagnostics.map((diag) => (
                 <div
                   key={`${diag.code}:${diag.severity}:${diag.message}`}
-                  className="flex items-start gap-2 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2 text-xs"
+                  className="flex items-start gap-2 border-l-2 border-[var(--fleet-border)] py-0.5 pl-3 text-xs"
                 >
                   <StatusBadge
                     label={diag.severity}
@@ -317,24 +317,23 @@ export function PlanView({
                           : "info"
                     }
                   />
-                  <span className="text-[var(--fleet-text)]">{diag.message}</span>
+                  <span className="max-w-prose min-w-0 break-words text-[var(--fleet-text)]">
+                    {diag.message}
+                  </span>
                 </div>
               ))}
             </div>
           ) : null}
 
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-4">
             {activePlan.phases.length === 0 ? (
-              <p className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-3 py-2 text-xs text-[var(--fleet-muted)]">
+              <p className="border-t border-[var(--fleet-border)] pt-3 text-xs text-[var(--fleet-muted)]">
                 No changes relative to committed revision {activePlan.committed_revision}.
               </p>
             ) : null}
             {activePlan.phases.map((phase) => (
-              <div
-                key={phase.phase_id}
-                className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3"
-              >
-                <div className="flex items-center justify-between text-xs font-semibold text-[var(--fleet-text)]">
+              <div key={phase.phase_id} className="border-t border-[var(--fleet-border)] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[var(--fleet-text)]">
                   <span>
                     Phase {phase.order}: {phase.title}
                   </span>
@@ -342,17 +341,17 @@ export function PlanView({
                     {phase.parallel_safe ? "parallel-safe" : "ordered"}
                   </span>
                 </div>
-                <ul className="mt-2 flex flex-col gap-2">
+                <ul className="mt-2 divide-y divide-[var(--fleet-border)]">
                   {phase.steps.map((step) => (
                     <li
                       key={step.step_id}
-                      className="flex flex-col gap-1.5 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2 text-xs text-[var(--fleet-text)]"
+                      className="flex min-w-0 flex-col gap-1.5 py-2.5 text-xs text-[var(--fleet-text)]"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span>{step.summary}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="min-w-0 font-medium break-words">{step.summary}</span>
                         <StatusBadge label={step.risk} tone={RISK_TONE[step.risk]} />
                       </div>
-                      <div className="flex flex-wrap gap-3 font-mono text-[11px] text-[var(--fleet-muted)]">
+                      <div className="flex flex-wrap gap-3 font-mono text-xs text-[var(--fleet-muted)]">
                         <span>driver: {step.driver}</span>
                         <span>verify: {step.verification.check_kind}</span>
                         {step.rollback ? (
@@ -365,9 +364,12 @@ export function PlanView({
                         ) : null}
                       </div>
                       {step.changes.length > 0 ? (
-                        <ul className="space-y-0.5 border-t border-[var(--fleet-border)] pt-1 font-mono text-[11px] text-[var(--fleet-muted)]">
+                        <ul className="mt-1 max-w-full space-y-1 border-l-2 border-[var(--fleet-border)] pl-3 font-mono text-xs text-[var(--fleet-muted)]">
                           {step.changes.map((change) => (
-                            <li key={change.field}>
+                            <li
+                              key={change.field}
+                              className="max-w-prose min-w-0 break-words whitespace-pre-wrap [overflow-wrap:anywhere]"
+                            >
                               {change.field}: {JSON.stringify(change.before)} -&gt;{" "}
                               {JSON.stringify(change.after)}
                             </li>

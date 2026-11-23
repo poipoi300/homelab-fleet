@@ -106,6 +106,7 @@ class Database:
         self._read_connection = read_connection
         self.path = path
         self._writing = asyncio.Lock()
+        self._reading = asyncio.Lock()
         self._audit_listeners: list[AuditListener] = []
 
     def on_audit(self, callback: AuditListener) -> None:
@@ -182,13 +183,63 @@ class Database:
                 raise
 
     async def fetch_all(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
-        async with self._read_connection.execute(sql, params) as cursor:
+        async with self._reading, self._read_connection.execute(sql, params) as cursor:
             return list(await cursor.fetchall())
 
     async def fetch_one(self, sql: str, params: SqlParams = ()) -> sqlite3.Row | None:
-        async with self._read_connection.execute(sql, params) as cursor:
+        async with self._reading, self._read_connection.execute(sql, params) as cursor:
             row: sqlite3.Row | None = await cursor.fetchone()
             return row
+
+    async def read_planning_snapshot(
+        self,
+    ) -> tuple[
+        JsonValue | None,
+        dict[str, JsonValue],
+        dict[str, JsonValue],
+        dict[str, JsonValue],
+        int,
+    ]:
+        """Atomically read committed topology, drafts, profiles, mixins, and profile version in one WAL snapshot."""
+        async with self._reading:
+            await self._read_connection.execute("BEGIN")
+            try:
+                async with self._read_connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as cursor:
+                    topo_row = await cursor.fetchone()
+                committed: JsonValue | None = None if topo_row is None else json.loads(topo_row["value"])
+
+                async with self._read_connection.execute(
+                    "SELECT key, value FROM kv WHERE namespace = 'drafts'"
+                ) as cursor:
+                    draft_rows = await cursor.fetchall()
+                drafts = {str(row["key"]): json.loads(row["value"]) for row in draft_rows}
+
+                async with self._read_connection.execute(
+                    "SELECT key, value FROM kv WHERE namespace = 'profiles'"
+                ) as cursor:
+                    prof_rows = await cursor.fetchall()
+                profiles = {str(row["key"]): json.loads(row["value"]) for row in prof_rows}
+
+                async with self._read_connection.execute(
+                    "SELECT key, value FROM kv WHERE namespace = 'mixins'"
+                ) as cursor:
+                    mixin_rows = await cursor.fetchall()
+                mixins = {str(row["key"]): json.loads(row["value"]) for row in mixin_rows}
+
+                async with self._read_connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+                ) as cursor:
+                    ver_row = await cursor.fetchone()
+                raw_ver = None if ver_row is None else json.loads(ver_row["value"])
+                prof_ver = int(raw_ver) if isinstance(raw_ver, int) else 0
+
+                await self._read_connection.execute("COMMIT")
+                return committed, drafts, profiles, mixins, prof_ver
+            except BaseException:
+                await self._read_connection.execute("ROLLBACK")
+                raise
 
     async def kv_get(self, namespace: str, key: str) -> JsonValue | None:
         row = await self.fetch_one("SELECT value FROM kv WHERE namespace = ? AND key = ?", (namespace, key))
@@ -277,17 +328,36 @@ class Database:
         key: str,
         value: JsonValue,
         *,
+        expected_topology_revision: int | None = None,
+        expected_profile_version: int | None = None,
         now: float,
     ) -> int:
-        """Atomically persist a profile/mixin entry and bump `profiles_meta.version` inside BEGIN IMMEDIATE."""
+        """Atomically verify topology/profile CAS, persist a profile/mixin entry, and bump `profiles_meta.version`."""
         async with self._writing:
             await self._connection.execute("BEGIN IMMEDIATE")
             try:
+                if expected_topology_revision is not None:
+                    async with self._connection.execute(
+                        "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                    ) as topo_cursor:
+                        topo_row = await topo_cursor.fetchone()
+                    stored_rev = int(json.loads(topo_row["value"]).get("revision", 0)) if topo_row is not None else 0
+                    if stored_rev != expected_topology_revision:
+                        raise TopologyConflictError(
+                            f"committed topology changed concurrently during profile/mixin preflight "
+                            f"(expected revision {expected_topology_revision}, found {stored_rev}); retry"
+                        )
                 async with self._connection.execute(
                     "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
                 ) as cursor:
                     row = await cursor.fetchone()
-                next_ver = (int(json.loads(row["value"])) if row is not None else 0) + 1
+                stored_ver = int(json.loads(row["value"])) if row is not None else 0
+                if expected_profile_version is not None and stored_ver != expected_profile_version:
+                    raise TopologyConflictError(
+                        f"profiles/mixins changed concurrently during preflight "
+                        f"(expected version {expected_profile_version}, found {stored_ver}); retry"
+                    )
+                next_ver = stored_ver + 1
                 await self._connection.execute(
                     "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT (namespace, key) DO UPDATE SET "

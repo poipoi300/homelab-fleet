@@ -754,9 +754,9 @@ class HttpUpstreamEdgeData(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _check_hostname(cls, value: str) -> str:
-        cleaned = validate_no_control_chars(value, "http_upstream.hostname")
+        cleaned = validate_no_control_chars(value, "http_upstream.hostname").strip().rstrip(".")
         assert_no_inline_secrets(cleaned, "http_upstream.hostname")
-        return cleaned
+        return validate_hostname(cleaned)
 
 
 class AuthPolicyEdgeData(BaseModel):

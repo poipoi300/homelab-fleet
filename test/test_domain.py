@@ -1786,6 +1786,9 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
     # Generate internal CA, valid hub leaf signed by CA, and attacker self-signed leaf
     ext_cfg = work / "san.cnf"
     ext_cfg.write_text("subjectAltName=IP:127.0.0.1\n", encoding="utf-8")
+    # Generate internal Root CA -> Intermediate CA (Caddy `tls internal` / ACME chain) + attacker CA
+    ca_ext = work / "ca.cnf"
+    ca_ext.write_text("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n", encoding="utf-8")
     subprocess.run(
         [
             "openssl",
@@ -1801,7 +1804,153 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
             "-days",
             "1",
             "-subj",
-            "/CN=Homelab-Test-CA",
+            "/CN=Homelab-Test-Root-CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "inter.key"),
+            "-out",
+            str(work / "inter.csr"),
+            "-subj",
+            "/CN=Homelab-Test-Intermediate-CA",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(work / "inter.csr"),
+            "-CA",
+            str(work / "ca.crt"),
+            "-CAkey",
+            str(work / "ca.key"),
+            "-CAcreateserial",
+            "-out",
+            str(work / "inter.crt"),
+            "-days",
+            "1",
+            "-extfile",
+            str(ca_ext),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "inter-leaf.key"),
+            "-out",
+            str(work / "inter-leaf.csr"),
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(work / "inter-leaf.csr"),
+            "-CA",
+            str(work / "inter.crt"),
+            "-CAkey",
+            str(work / "inter.key"),
+            "-CAcreateserial",
+            "-out",
+            str(work / "inter-leaf.crt"),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext_cfg),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    # Attacker CA (injected via SSL_CERT_FILE / SSL_CERT_DIR to simulate a rogue system-store CA)
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "sys-ca.key"),
+            "-out",
+            str(work / "sys-ca.crt"),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Simulated-System-Store-CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(work / "sys-leaf.key"),
+            "-out",
+            str(work / "sys-leaf.csr"),
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(work / "sys-leaf.csr"),
+            "-CA",
+            str(work / "sys-ca.crt"),
+            "-CAkey",
+            str(work / "sys-ca.key"),
+            "-CAcreateserial",
+            "-out",
+            str(work / "sys-leaf.crt"),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext_cfg),
         ],
         check=True,
         capture_output=True,
@@ -1878,11 +2027,32 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
         (work / "evil.crt").read_text(encoding="utf-8") + (work / "ca.crt").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
+    caddy_inter_chain = work / "caddy-inter-chain.pem"
+    caddy_inter_chain.write_text(
+        (work / "inter-leaf.crt").read_text(encoding="utf-8") + (work / "inter.crt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    sys_spoof_chain = work / "sys-spoof-chain.pem"
+    sys_spoof_chain.write_text(
+        (work / "sys-leaf.crt").read_text(encoding="utf-8") + (work / "ca.crt").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
 
     ca_der = subprocess.run(
         ["openssl", "x509", "-in", str(work / "ca.crt"), "-outform", "DER"], check=True, capture_output=True
     ).stdout
     ca_sha = hashlib.sha256(ca_der).hexdigest()
+    inter_der = subprocess.run(
+        ["openssl", "x509", "-in", str(work / "inter.crt"), "-outform", "DER"], check=True, capture_output=True
+    ).stdout
+    inter_sha = hashlib.sha256(inter_der).hexdigest()
+    inter_pub = subprocess.run(
+        ["openssl", "x509", "-in", str(work / "inter.crt"), "-pubkey", "-noout"], check=True, capture_output=True
+    ).stdout
+    inter_spki_der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"], input=inter_pub, check=True, capture_output=True
+    ).stdout
+    inter_spki_sha = hashlib.sha256(inter_spki_der).hexdigest()
     hub_pub = subprocess.run(
         ["openssl", "x509", "-in", str(work / "hub.crt"), "-pubkey", "-noout"], check=True, capture_output=True
     ).stdout
@@ -1890,6 +2060,16 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
         ["openssl", "pkey", "-pubin", "-outform", "DER"], input=hub_pub, check=True, capture_output=True
     ).stdout
     hub_spki_sha = hashlib.sha256(hub_spki_der).hexdigest()
+
+    fake_sys_capath = work / "sys-capath"
+    fake_sys_capath.mkdir()
+    sys_hash = subprocess.run(
+        ["openssl", "x509", "-hash", "-noout", "-in", str(work / "sys-ca.crt")],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (fake_sys_capath / f"{sys_hash}.0").write_text((work / "sys-ca.crt").read_text(encoding="utf-8"), encoding="utf-8")
 
     class _OkHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -1903,7 +2083,15 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
         def log_message(self, format: str, *args: object) -> None:
             del format, args
 
-    def _run_probe(chain_file: Path, key_file: Path, pin_sha: str) -> subprocess.CompletedProcess[str]:
+    def _run_probe(
+        chain_file: Path,
+        key_file: Path,
+        pin_sha: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        import os
+
         httpd = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=str(chain_file), keyfile=str(key_file))
@@ -1921,7 +2109,8 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
                 f"{snippet}"
                 f'curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{url}/api/enroll"\n'
             )
-            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
+            env = {**os.environ, **(extra_env or {})}
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15, env=env)
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1931,12 +2120,167 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
     assert evil_res.returncode != 0
     assert "ENROLL_OK" not in evil_res.stdout
 
-    # 2. Valid hub leaf signed by pinned CA MUST succeed (survives Caddy leaf renewal)
+    # 2. Attacker leaf signed by a system-trusted CA (SSL_CERT_FILE/SSL_CERT_DIR) + real CA MUST be rejected!
+    sys_spoof_res = _run_probe(
+        sys_spoof_chain,
+        work / "sys-leaf.key",
+        ca_sha,
+        extra_env={"SSL_CERT_FILE": str(work / "sys-ca.crt"), "SSL_CERT_DIR": str(fake_sys_capath)},
+    )
+    assert sys_spoof_res.returncode != 0
+    assert "ENROLL_OK" not in sys_spoof_res.stdout
+
+    # 3. Valid hub leaf signed by pinned root CA MUST succeed (survives Caddy leaf renewal)
     ca_ok = _run_probe(hub_chain, work / "hub.key", ca_sha)
     assert ca_ok.returncode == 0, ca_ok.stderr
     assert "ENROLL_OK" in ca_ok.stdout
 
-    # 3. Valid hub leaf under direct leaf SPKI pin MUST succeed
+    # 4. Caddy `tls internal` / ACME [leaf, intermediate] chain pinned by intermediate cert OR SPKI MUST succeed!
+    inter_cert_ok = _run_probe(caddy_inter_chain, work / "inter-leaf.key", inter_sha)
+    assert inter_cert_ok.returncode == 0, inter_cert_ok.stderr
+    assert "ENROLL_OK" in inter_cert_ok.stdout
+
+    inter_spki_ok = _run_probe(caddy_inter_chain, work / "inter-leaf.key", inter_spki_sha)
+    assert inter_spki_ok.returncode == 0, inter_spki_ok.stderr
+    assert "ENROLL_OK" in inter_spki_ok.stdout
+
+    # 5. Valid hub leaf under direct leaf SPKI pin MUST succeed
     spki_ok = _run_probe(hub_chain, work / "hub.key", hub_spki_sha)
     assert spki_ok.returncode == 0, spki_ok.stderr
     assert "ENROLL_OK" in spki_ok.stdout
+
+
+def test_round8_secret_scanners_hardware_allowlist_hostname_and_cidata_octal(tmp_path: pytest.TempPathFactory) -> None:
+    """Verify PHC/TrueNAS/CLI/raw-key scanners, hardware allowlist, trailing-dot HTTP routes, and /proc/mounts."""
+    import subprocess
+    from pathlib import Path
+
+    from homelab_fleet.domain.provisioning import _cidata_copy_script
+    from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, redact_sensitive
+
+    # 1. Domain-native secret formats rejected & redacted
+    raw_wg_priv = "yAnz5Rg+l3xK9mN2pQ8rS4tU6vW0xY1zA2bC3dE4fG0="
+    secret_samples = [
+        "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+        "$scrypt$ln=16384,r=8,p=1$c29tZXNhbHQ$hashvalue123456",
+        "pbkdf2_sha256$260000$somesalt$hashedoutputvalue123456",
+        "1-" + "AbCdEf0123456789" * 4,
+        "smbclient //192.168.2.4/tank -U operator%SuperSecret99",
+        "pihole setpassword SuperSecret99",
+        "pihole -a -p SuperSecret99",
+    ]
+    for sample in secret_samples:
+        assert find_secret_violation(sample) is not None, f"missed secret sample: {sample}"
+        assert redact_sensitive(sample) == "[REDACTED]"
+
+    with pytest.raises(ValueError, match="raw cryptographic key material"):
+        assert_no_inline_secrets({"wg": {"key": raw_wg_priv}}, "hardware")
+    assert redact_sensitive({"wg": {"key": raw_wg_priv}}) == {"wg": {"key": "[REDACTED]"}}
+    # Public keys remain permitted
+    assert_no_inline_secrets({"wireguard_public_key": raw_wg_priv, "ssh_authorized_keys": [DUMMY_PUBKEY]}, "enroll")
+
+    # 2. Strict hardware allowlist strips arbitrary nested keys from both profile.resolved.json and truenas-seed.json
+    base = default_topology()
+    blade = base.node_map()["truenas-r1-c2"]
+    resolved_blade = resolve_profile(
+        "blade-truenas-scale",
+        default_profiles(),
+        default_mixins(),
+        overrides={
+            "hardware": {
+                "fan_policy": "balanced",
+                "nics": [{"id": "sfp0", "speed_mbps": 10000, "extra_field": "drop-me"}],
+                "unlisted_section": {"note": "should-be-stripped"},
+            },
+            "slog_device": "/dev/nvme0n1",
+        },
+        params={"row": 1, "col": 2, "mgmt_ip": "192.168.2.6"},
+        defaults=node_kind_defaults("truenas_blade"),
+    )
+    blade_bundle = build_usb_bundle(
+        blade,
+        resolved_blade,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-blade-r8",
+            node_id="truenas-r1-c2",
+            hub_url="https://192.168.2.2:8443",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="short-lived-bootstrap-token-value",
+        ),
+    )
+    assert "unlisted_section" not in blade_bundle.files["profile.resolved.json"]
+    assert "extra_field" not in blade_bundle.files["profile.resolved.json"]
+    assert "unlisted_section" not in blade_bundle.files["truenas-seed.json"]
+    assert "extra_field" not in blade_bundle.files["truenas-seed.json"]
+    assert '"fan_policy": "balanced"' in blade_bundle.files["truenas-seed.json"]
+
+    # Invalid ZFS pool name rejected cleanly
+    bad_pool_resolved = resolve_profile(
+        "blade-truenas-scale",
+        default_profiles(),
+        default_mixins(),
+        overrides={"zfs_pools": ["tank; rm -rf /"]},
+        params={"row": 1, "col": 2, "mgmt_ip": "192.168.2.6"},
+        defaults=node_kind_defaults("truenas_blade"),
+    )
+    with pytest.raises(ValueError, match="invalid ZFS pool name"):
+        build_usb_bundle(
+            blade,
+            bad_pool_resolved,
+            BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+            EnrollmentTicket(
+                token_id="enr-blade-bad",
+                node_id="truenas-r1-c2",
+                hub_url="https://192.168.2.2:8443",
+                hub_cert_sha256=DUMMY_SHA,
+                expires_at=9999999999.0,
+                one_time_token="short-lived-bootstrap-token-value",
+            ),
+        )
+
+    # 3. HttpUpstreamEdgeData normalizes trailing dots and rejects non-RFC1123 hostnames
+    edge_dot = HttpUpstreamEdgeData(hostname="Tavern.Home.Arpa.", upstream_port=8000)
+    assert edge_dot.hostname == "tavern.home.arpa"
+    with pytest.raises(ValueError, match="RFC 1123"):
+        HttpUpstreamEdgeData(hostname="bad host/name", upstream_port=8000)
+
+    dup_dot_edge = TopologyEdge(
+        id="http-dup-dot",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="comfyui-app",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(hostname="tavern.home.arpa.", upstream_port=8188),
+    )
+    dup_plan = build_plan(
+        base,
+        Draft(
+            draft_id="dup-dot",
+            title="Duplicate trailing-dot hostname",
+            base_revision=base.revision,
+            source="ui",
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=[*base.edges, dup_dot_edge]),
+        ),
+    )
+    assert any(d.code == "DUPLICATE_HTTP_HOSTNAME" for d in dup_plan.diagnostics)
+
+    # 4. /proc/mounts octal unescaping handles mountpoints containing spaces (\040), tabs (\011), and \ (\134)
+    work = Path(str(tmp_path))
+    fake_mounts = work / "mounts"
+    fake_mounts.write_text("/dev/sdb1 /mnt/ci\\040data\\011tab\\134dir vfat ro 0 0\n", encoding="utf-8")
+    script = _cidata_copy_script("/target")
+    assert "\\040" in script and "\\011" in script and "\\134" in script
+    # Execute the exact awk extraction from `_cidata_copy_script` against `fake_mounts`
+    start = script.index("awk -v d=")
+    end = script.index(" /proc/mounts", start)
+    awk_cmd = f"REAL_DEV=/dev/sdb1; {script[start:end]} {fake_mounts}"
+    awk_out = subprocess.run(
+        ["/bin/sh", "-c", awk_cmd],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert awk_out == "/mnt/ci data\ttab\\dir\n"

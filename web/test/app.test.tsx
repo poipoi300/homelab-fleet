@@ -13,7 +13,13 @@ import {
   safeHttpUrl,
   updateServiceConfig,
 } from "@/api/client";
-import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "@/api/devOrigin";
+import {
+  buildAllowedDevHosts,
+  buildAllowedDevOrigins,
+  isAllowedDevHost,
+  isAllowedDevOrigin,
+  isLoopbackHost,
+} from "@/api/devOrigin";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView, StatusBadge } from "@/schema/SchemaView";
 import {
@@ -1717,5 +1723,281 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(inspectBtn).toBeDefined();
     if (inspectBtn) fireEvent.click(inspectBtn);
     await waitFor(() => expect(screen.getByText("2500")).toBeTruthy());
+  });
+
+  test("Round 8 fixes: dev Host guard, mobile drawer, profile-change plan invalidation, socket-filtered edges, required numeric inputs", async () => {
+    // 1. buildAllowedDevHosts / isAllowedDevHost blocks DNS rebinding Host headers
+    const allowedHosts = buildAllowedDevHosts("127.0.0.1", 5180);
+    expect(isAllowedDevHost("127.0.0.1:5180", allowedHosts)).toBe(true);
+    expect(isAllowedDevHost("localhost:5180", allowedHosts)).toBe(true);
+    expect(isAllowedDevHost("[::1]:5180", allowedHosts)).toBe(true);
+    expect(isAllowedDevHost("evil.rebind:5180", allowedHosts)).toBe(false);
+    expect(isAllowedDevHost("127.0.0.1:8780", allowedHosts)).toBe(false);
+    expect(isAllowedDevHost(null, allowedHosts)).toBe(false);
+    const port80Hosts = buildAllowedDevHosts("localhost", 80);
+    expect(isAllowedDevHost("localhost", port80Hosts)).toBe(true);
+    expect(() => buildAllowedDevHosts("0.0.0.0", 5180)).toThrow("loopback HOST");
+
+    // 2. Mobile sidebar opens as dismissible drawer with backdrop and auto-closes on mobile nav click
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    render(
+      <App
+        initialStates={SAMPLE_STATES}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{}}
+        disableLiveFetch
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    expect(screen.getByLabelText("Dismiss operator sidebar")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Dismiss operator sidebar"));
+    expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Rack Map" }));
+    expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+    Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+    cleanup();
+
+    // 3. WebSocket profiles state patch invalidates cached PlanView plan immediately
+    let wsMock: {
+      onopen: (() => void) | null;
+      onmessage: ((event: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      readyState: number;
+      send: ReturnType<typeof mock>;
+      close: ReturnType<typeof mock>;
+    } | null = null;
+    globalThis.WebSocket = class FakeWsR8 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      send = mock(() => {});
+      close = mock(() => {});
+      constructor() {
+        wsMock = this;
+      }
+    } as unknown as typeof WebSocket;
+
+    const draftForProfileTest = {
+      draft_id: "prof-watch-draft",
+      title: "Profile Watch Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 100,
+      topology_hash: "a".repeat(64),
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: SAMPLE_NODES, edges: [] },
+    };
+    const simulatedPlan = {
+      plan_id: "plan-prof-watch",
+      draft_id: "prof-watch-draft",
+      base_revision: 1,
+      committed_revision: 1,
+      generated_at: 150,
+      topology_hash: "a".repeat(64),
+      diagnostics: [],
+      blocked: false,
+      cut_vertices: [],
+      highest_risk: "low",
+      phases: [],
+    };
+    globalThis.fetch = mock(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/services")) {
+        return new Response(JSON.stringify(SAMPLE_DESCRIPTORS), { status: 200 });
+      }
+      if (url.includes("/config")) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (url.includes("/actions/simulate")) {
+        return new Response(JSON.stringify(simulatedPlan), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(wsMock).not.toBeNull());
+    act(() => {
+      wsMock?.onopen?.();
+      wsMock?.onmessage?.({
+        data: JSON.stringify({
+          kind: "hello",
+          states: [
+            { service: "dashboard", rev: 1, state: SAMPLE_STATES.dashboard?.state ?? {} },
+            {
+              service: "topology",
+              rev: 1,
+              state: {
+                committed: {
+                  schema_version: 1,
+                  revision: 1,
+                  racks: [],
+                  nodes: SAMPLE_NODES,
+                  edges: [],
+                },
+                drafts: [draftForProfileTest],
+              },
+            },
+            { service: "planner", rev: 1, state: { applied_count: 0, last_plan: null } },
+            {
+              service: "profiles",
+              rev: 1,
+              state: {
+                profiles: [],
+                mixins: [
+                  {
+                    id: "m1",
+                    title: "M1",
+                    description: "",
+                    applies_to: ["linux_host"],
+                    values: { timezone: "UTC" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      });
+    });
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByText("plan-prof-watch")).toBeTruthy());
+
+    // Mutate profiles over WS -> cached plan MUST clear and stale warning MUST appear!
+    act(() => {
+      wsMock?.onmessage?.({
+        data: JSON.stringify({
+          kind: "state",
+          patch: {
+            service: "profiles",
+            rev: 2,
+            ops: [{ op: "replace", path: "/mixins/0/values/timezone", value: "America/Toronto" }],
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("plan-prof-watch")).toBeNull());
+    expect(screen.getByRole("alert").textContent).toContain("changed after the last plan run");
+    cleanup();
+
+    // 4. NodeCanvasView filters edge source/target dropdowns by compatible sockets
+    const mockDrivers = [
+      {
+        node_kind: "ipmi_bmc",
+        title: "IPMI BMC",
+        description: "BMC",
+        config_schema: { type: "object", properties: {} },
+        sockets: [
+          { id: "manages", label: "Manages", kind: "manages_bmc", direction: "out", multi: false },
+        ],
+      },
+      {
+        node_kind: "truenas_blade",
+        title: "TrueNAS Blade",
+        description: "Blade",
+        config_schema: { type: "object", properties: {} },
+        sockets: [{ id: "bmc", label: "BMC", kind: "manages_bmc", direction: "in", multi: false }],
+      },
+      {
+        node_kind: "app_service",
+        title: "App",
+        description: "App",
+        config_schema: { type: "object", properties: {} },
+        sockets: [
+          { id: "dep-in", label: "Dep In", kind: "depends_on", direction: "in", multi: true },
+        ],
+      },
+    ];
+    const mockNodes = [
+      {
+        id: "bmc-1",
+        label: "BMC 1",
+        lifecycle: "live",
+        profile_id: null,
+        mixins: [],
+        overrides: {},
+        params: {},
+        rack_placement: null,
+        canvas_pos: { x: 0, y: 0 },
+        tags: [],
+        control_plane_role: "workload",
+        config: { kind: "ipmi_bmc" },
+      },
+      {
+        id: "blade-1",
+        label: "Blade 1",
+        lifecycle: "live",
+        profile_id: null,
+        mixins: [],
+        overrides: {},
+        params: {},
+        rack_placement: null,
+        canvas_pos: { x: 300, y: 0 },
+        tags: [],
+        control_plane_role: "workload",
+        config: { kind: "truenas_blade" },
+      },
+      {
+        id: "app-1",
+        label: "App 1",
+        lifecycle: "live",
+        profile_id: null,
+        mixins: [],
+        overrides: {},
+        params: {},
+        rack_placement: null,
+        canvas_pos: { x: 600, y: 0 },
+        tags: [],
+        control_plane_role: "workload",
+        config: { kind: "app_service" },
+      },
+    ];
+    const mockDraft = {
+      draft_id: "sock-draft",
+      title: "Socket Filter",
+      base_revision: 1,
+      source: "ui",
+      created_at: 1,
+      topology_hash: "b".repeat(64),
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: mockNodes, edges: [] },
+    };
+    render(
+      <NodeCanvasView
+        nodes={mockNodes as never}
+        edges={[]}
+        drafts={[mockDraft as never]}
+        drivers={mockDrivers as never}
+        onSaveEdgeToDraft={async () => {}}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "sock-draft" },
+    });
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "manages_bmc" } });
+    const srcSelect = screen.getByLabelText("Edge source node") as HTMLSelectElement;
+    const dstSelect = screen.getByLabelText("Edge target node") as HTMLSelectElement;
+    expect(Array.from(srcSelect.options).map((o) => o.value)).toEqual(["bmc-1"]);
+    expect(Array.from(dstSelect.options).map((o) => o.value)).toEqual(["blade-1"]);
+    cleanup();
+
+    // 5. SchemaForm sets required on non-nullable integer inputs and omits it on nullable integer inputs
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            ssh_port: { type: "integer", minimum: 1, maximum: 65535 },
+            optional_port: { anyOf: [{ type: "integer" }, { type: "null" }] },
+          },
+        }}
+        value={{ ssh_port: 22, optional_port: null }}
+        onChange={() => {}}
+      />,
+    );
+    expect((screen.getByLabelText("Ssh port") as HTMLInputElement).required).toBe(true);
+    expect((screen.getByLabelText("Optional port") as HTMLInputElement).required).toBe(false);
   });
 });

@@ -37,10 +37,18 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)(?:Authorization\s*:\s*Bearer\s+\S+|(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,})"),
     ),
     ("basic-auth-header", _BASIC_AUTH_RE),
+    ("truenas-api-key", re.compile(r"(?<![A-Za-z0-9_-])[1-9][0-9]{0,4}-[A-Za-z0-9]{40,}(?![A-Za-z0-9])")),
     ("jwt-token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     (
         "password-hash",
-        re.compile(r"(?:\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}|\$apr1\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{22}|\$[56]\$[^\s:]+)"),
+        re.compile(
+            r"(?:\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}"
+            r"|\$apr1\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{22}"
+            r"|\$[56]\$[^\s:]+"
+            r"|\$argon2(?:id|i|d)\$(?:v=\d+\$)?m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=._-]+\$[A-Za-z0-9+/=._-]+"
+            r"|\$scrypt\$[^\s:$]+\$[A-Za-z0-9+/=._-]+\$[A-Za-z0-9+/=._-]+"
+            r"|\$?pbkdf2(?:[-_][a-z0-9]+)?\$\d+\$[^\s:$]+\$[^\s:$]+)"
+        ),
     ),
     (
         "cli-inline-password",
@@ -51,6 +59,8 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|sshpass\b[^\r\n]*?-p\s*\S+"
             r"|curl\b[^\r\n]*?(?:-u|--user)(?:\s+|=)[^\s:]+:[^\s]+"
             r"|wg\s+set\b[^\r\n]*?\b(?:private-key|preshared-key)\s+\S+"
+            r"|smbclient\b[^\r\n]*?(?:-U|--user)(?:\s+|=)[^\s%]+%[^\s]+"
+            r"|pihole\b[^\r\n]*?(?:\bsetpassword\b\s+\S+|-a\s+-p\s+\S+)"
             r")"
         ),
     ),
@@ -95,6 +105,29 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _SENSITIVE_KEY_SEGMENTS: frozenset[str] = frozenset({"pass", "pwd", "pw", "pin", "community"})
+_PUBLIC_OR_META_KEY_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "pub",
+        "public",
+        "pubkey",
+        "authorized",
+        "ssh",
+        "sshpubkey",
+        "fingerprint",
+        "sha256",
+        "hash",
+        "name",
+        "type",
+        "id",
+        "ref",
+        "label",
+        "lookup",
+        "mode",
+        "path",
+        "file",
+    }
+)
+_RAW_B64_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 # Strictly opaque structural token-identifier fields (never secret_ref, api_token_id, password_token_id, etc.).
@@ -123,6 +156,16 @@ def is_sensitive_key(key: str) -> bool:
     if any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS):
         return True
     return any(seg in _SENSITIVE_KEY_SEGMENTS for seg in _key_segments(key))
+
+
+def _is_raw_key_in_key_field(key: str, value: object) -> bool:
+    """Return True when a non-public `*key` field holds a raw 32-byte base64 cryptographic key (e.g. WireGuard)."""
+    if not isinstance(value, str) or _RAW_B64_KEY_RE.fullmatch(value.strip()) is None:
+        return False
+    segs = _key_segments(key)
+    if "key" not in segs and "keys" not in segs:
+        return False
+    return not any(seg in _PUBLIC_OR_META_KEY_SEGMENTS for seg in segs)
 
 
 def _is_safe_token_meta_value(key_norm: str, value: object) -> bool:
@@ -212,6 +255,10 @@ def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: fro
                         f"{child_path} cannot store an inline secret; model credentials with SecretRef instead"
                     )
                 continue
+            if _is_raw_key_in_key_field(key_str, item):
+                raise ValueError(
+                    f"{child_path} contains raw cryptographic key material; model credentials with SecretRef instead"
+                )
             assert_no_inline_secrets(item, child_path, allow_keys=allow_keys)
         return
     if isinstance(value, list):
@@ -234,7 +281,7 @@ def redact_sensitive(value: JsonValue) -> JsonValue:
             norm_key = _normalize_key(key)
             if norm_key in _SAFE_TOKEN_META_KEYS and not _is_safe_token_meta_value(norm_key, item):
                 redacted[key] = "[REDACTED]"
-            elif is_sensitive_key(key) and not is_secret_ref_dict(item):
+            elif (is_sensitive_key(key) and not is_secret_ref_dict(item)) or _is_raw_key_in_key_field(key, item):
                 redacted[key] = "[REDACTED]" if item is not None else None
             else:
                 redacted[key] = redact_sensitive(item)

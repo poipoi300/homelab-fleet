@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from homelab_fleet.core.db import ApprovalConsumedError, TopologyConflictError
 from homelab_fleet.core.events import Event, Severity
+from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.seed import default_topology
 from homelab_fleet.domain.topology import (
@@ -139,18 +140,21 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         for callback in self._listeners:
             callback(self._committed)
 
-    async def reload_from_db(self) -> TopologyGraph:
-        """Reload committed topology and drafts from SQLite to stay synchronized across processes."""
-        stored = await self.runtime.db.kv_get("topology", "committed")
-        next_committed = TopologyGraph.model_validate(stored) if stored is not None else self._committed
-        raw_drafts = await self.runtime.db.kv_all("drafts")
-        next_drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
+    def apply_snapshot(self, next_committed: TopologyGraph, next_drafts: dict[str, Draft]) -> TopologyGraph:
+        """Update in-memory committed topology and drafts from one consistent SQLite WAL snapshot."""
         changed = next_committed != self._committed or next_drafts != self._drafts
         self._committed = next_committed
         self._drafts = next_drafts
         if changed:
             self._publish()
         return self._committed
+
+    async def reload_from_db(self) -> TopologyGraph:
+        """Reload committed topology and drafts from SQLite at one consistent WAL snapshot."""
+        stored, raw_drafts, _profiles, _mixins, _ver = await self.runtime.db.read_planning_snapshot()
+        next_committed = TopologyGraph.model_validate(stored) if stored is not None else self._committed
+        next_drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
+        return self.apply_snapshot(next_committed, next_drafts)
 
     @override
     async def start(self) -> None:
@@ -290,12 +294,21 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             raise ActionError(str(error), status=422) from error
         if draft_id in self._drafts:
             raise ActionError(f"draft {draft_id!r} already exists", status=409)
+        ctx = current_invocation()
+        effective_source: Literal["ui", "cli", "mcp", "inventory_import"] = request.source
+        if ctx is not None:
+            if ctx.channel == "mcp":
+                effective_source = "mcp"
+            elif ctx.channel == "cli":
+                effective_source = "cli"
+            elif ctx.channel == "api" and request.source != "inventory_import":
+                effective_source = "ui"
         try:
             draft = Draft(
                 draft_id=draft_id,
                 title=request.title,
                 base_revision=self._committed.revision,
-                source=request.source,
+                source=effective_source,
                 created_at=time.time(),
                 graph=self._committed.model_copy(deep=True),
             )

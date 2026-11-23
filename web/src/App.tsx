@@ -109,6 +109,7 @@ export function App({
     const topo = states.topology?.state as Partial<TopologyState> | undefined;
     const rawDrafts = topo?.drafts ?? [];
     const committedRevision = topo?.committed?.revision ?? 0;
+    const profilesSnapshot = states.profiles?.state ?? null;
     const nextSigs: Record<string, string> = {};
     const changed: string[] = [];
     for (const draft of rawDrafts) {
@@ -116,6 +117,7 @@ export function App({
         committed_revision: committedRevision,
         base_revision: draft.base_revision,
         graph: draft.graph,
+        profiles: profilesSnapshot,
       });
       nextSigs[draft.draft_id] = sig;
       const prevSig = draftSignaturesRef.current[draft.draft_id];
@@ -319,47 +321,60 @@ export function App({
   return (
     <div className="flex min-h-screen bg-[var(--fleet-bg)] text-[var(--fleet-text)] transition-colors duration-150">
       {sidebarOpen ? (
-        <aside
-          id="operator-sidebar"
-          aria-label="Operator navigation"
-          className="flex w-60 shrink-0 flex-col border-r border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-3"
-        >
-          <div className="flex items-center justify-between px-2 py-1.5">
-            <span className="font-mono text-xs font-semibold tracking-wider text-[var(--fleet-text)] uppercase">
-              homelab-fleet
-            </span>
-            <button
-              type="button"
-              aria-label="Close sidebar"
-              onClick={() => setSidebarOpen(false)}
-              className="rounded p-1 text-[var(--fleet-muted)] transition-colors duration-150 hover:bg-slate-100 hover:text-[var(--fleet-text)] dark:hover:bg-zinc-800"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          <nav className="mt-3 flex flex-col gap-1">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const current = activeView === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-current={current ? "page" : undefined}
-                  onClick={() => setActiveView(item.id)}
-                  className={
-                    current
-                      ? "flex items-center gap-2.5 rounded-md bg-slate-200/80 px-2.5 py-2 text-left text-sm font-medium text-[var(--fleet-text)] dark:bg-zinc-800"
-                      : "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-[var(--fleet-muted)] transition-colors duration-150 hover:bg-slate-100 hover:text-[var(--fleet-text)] dark:hover:bg-zinc-800/60"
-                  }
-                >
-                  <Icon aria-hidden className="h-4 w-4" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
-        </aside>
+        <>
+          <button
+            type="button"
+            aria-label="Dismiss operator sidebar"
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-30 bg-black/40 md:hidden"
+          />
+          <aside
+            id="operator-sidebar"
+            aria-label="Operator navigation"
+            className="fixed inset-y-0 left-0 z-40 flex w-60 shrink-0 flex-col border-r border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-3 shadow-xl md:static md:z-auto md:shadow-none"
+          >
+            <div className="flex items-center justify-between px-2 py-1.5">
+              <span className="font-mono text-xs font-semibold tracking-wider text-[var(--fleet-text)] uppercase">
+                homelab-fleet
+              </span>
+              <button
+                type="button"
+                aria-label="Close sidebar"
+                onClick={() => setSidebarOpen(false)}
+                className="rounded p-1 text-[var(--fleet-muted)] transition-colors duration-150 hover:bg-slate-100 hover:text-[var(--fleet-text)] dark:hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <nav className="mt-3 flex flex-col gap-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const current = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={current ? "page" : undefined}
+                    onClick={() => {
+                      setActiveView(item.id);
+                      if (typeof window !== "undefined" && window.innerWidth < 768) {
+                        setSidebarOpen(false);
+                      }
+                    }}
+                    className={
+                      current
+                        ? "flex items-center gap-2.5 rounded-md bg-slate-200/80 px-2.5 py-2 text-left text-sm font-medium text-[var(--fleet-text)] dark:bg-zinc-800"
+                        : "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-[var(--fleet-muted)] transition-colors duration-150 hover:bg-slate-100 hover:text-[var(--fleet-text)] dark:hover:bg-zinc-800/60"
+                    }
+                  >
+                    <Icon aria-hidden className="h-4 w-4" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </aside>
+        </>
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -378,13 +393,13 @@ export function App({
             </button>
             <span className="font-mono text-xs text-[var(--fleet-muted)]">homelab-fleet</span>
             {connectionState === "reconnecting" ? (
-              <span className="rounded border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--fleet-warn-text)]">
+              <span className="rounded border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-2 py-0.5 text-xs font-medium text-[var(--fleet-warn-text)]">
                 reconnecting
               </span>
             ) : null}
           </div>
           <div className="flex items-center gap-3">
-            <span className="text-xs text-[var(--fleet-muted)]">
+            <span className="hidden text-xs text-[var(--fleet-muted)] sm:inline">
               Press [ to toggle operator tools
             </span>
             <button

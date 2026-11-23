@@ -1,4 +1,10 @@
-import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "./src/api/devOrigin";
+import {
+  buildAllowedDevHosts,
+  buildAllowedDevOrigins,
+  isAllowedDevHost,
+  isAllowedDevOrigin,
+  isLoopbackHost,
+} from "./src/api/devOrigin";
 import index from "./src/index.html";
 
 const apiUrl = process.env.API_URL ?? "http://127.0.0.1:8780";
@@ -11,6 +17,7 @@ if (!isLoopbackHost(devHost)) {
   );
   process.exit(1);
 }
+const allowedHosts = buildAllowedDevHosts(devHost, devPort);
 const allowedOrigins = buildAllowedDevOrigins(devHost, devPort);
 
 const STRIPPED_PROXY_HEADERS = [
@@ -22,7 +29,7 @@ const STRIPPED_PROXY_HEADERS = [
   "x-forwarded-port",
 ];
 
-type Upstream = { upstream: WebSocket | null; pending: string[] };
+type Upstream = { upstream: WebSocket | null; pending: (string | Uint8Array)[] };
 
 const server = Bun.serve<Upstream>({
   hostname: devHost,
@@ -30,6 +37,9 @@ const server = Bun.serve<Upstream>({
   development: { hmr: true, console: true },
   routes: {
     "/api/events": (request: Request, bunServer: Bun.Server<Upstream>) => {
+      if (!isAllowedDevHost(request.headers.get("host"), allowedHosts)) {
+        return new Response("Invalid host header", { status: 400 });
+      }
       if (!isAllowedDevOrigin(request.headers.get("origin"), allowedOrigins)) {
         return new Response("Forbidden origin", { status: 403 });
       }
@@ -37,6 +47,9 @@ const server = Bun.serve<Upstream>({
       return new Response("expected a WebSocket upgrade", { status: 426 });
     },
     "/api/*": (request: Request) => {
+      if (!isAllowedDevHost(request.headers.get("host"), allowedHosts)) {
+        return new Response("Invalid host header", { status: 400 });
+      }
       if (!isAllowedDevOrigin(request.headers.get("origin"), allowedOrigins)) {
         return new Response("Forbidden origin", { status: 403 });
       }
@@ -64,14 +77,25 @@ const server = Bun.serve<Upstream>({
         for (const message of socket.data.pending) upstream.send(message);
         socket.data.pending = [];
       };
-      upstream.onmessage = (event) => socket.send(String(event.data));
-      upstream.onclose = () => socket.close();
+      upstream.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          socket.send(new Uint8Array(event.data));
+        } else {
+          socket.send(String(event.data));
+        }
+      };
+      upstream.onerror = () => socket.close();
+      upstream.onclose = (event) => {
+        const code =
+          event.code >= 1000 && event.code !== 1005 && event.code !== 1006 ? event.code : 1000;
+        socket.close(code, event.reason);
+      };
     },
     message(socket, message) {
       const upstream = socket.data.upstream;
-      const text = String(message);
-      if (upstream?.readyState === WebSocket.OPEN) upstream.send(text);
-      else socket.data.pending.push(text);
+      const payload = message instanceof Uint8Array ? message : String(message);
+      if (upstream?.readyState === WebSocket.OPEN) upstream.send(payload);
+      else socket.data.pending.push(payload);
     },
     close(socket) {
       socket.data.upstream?.close();

@@ -118,12 +118,9 @@ export function ProfilesView({
           <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
             Base Profiles ({profiles.length})
           </h2>
-          <ul className="mt-3 flex flex-col gap-2">
+          <ul className="mt-3 divide-y divide-[var(--fleet-border)]">
             {profiles.map((profile) => (
-              <li
-                key={profile.id}
-                className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs"
-              >
+              <li key={profile.id} className="py-3 text-xs first:pt-0 last:pb-0">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-[var(--fleet-text)]">{profile.title}</span>
                   <code className="font-mono text-[var(--fleet-muted)]">{profile.node_kind}</code>
@@ -145,7 +142,7 @@ export function ProfilesView({
                         .then(setResolved)
                         .catch((err: unknown) => setActionError(String(err)));
                     }}
-                    className="mt-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-[11px] font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                    className="mt-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
                   >
                     Inspect provenance
                   </button>
@@ -159,13 +156,10 @@ export function ProfilesView({
           <h2 className="text-sm font-semibold text-[var(--fleet-text)]">
             Hardware Mixins ({mixins.length})
           </h2>
-          <ul className="mt-3 flex flex-col gap-2">
+          <ul className="mt-3 divide-y divide-[var(--fleet-border)]">
             {mixins.map((mixin) => (
-              <li
-                key={mixin.id}
-                className="rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs"
-              >
-                <div className="flex items-center justify-between">
+              <li key={mixin.id} className="py-3 text-xs first:pt-0 last:pb-0">
+                <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-[var(--fleet-text)]">{mixin.title}</span>
                   <code className="font-mono text-[var(--fleet-muted)]">
                     {mixin.applies_to.join(", ")}
@@ -188,7 +182,7 @@ export function ProfilesView({
               chain: {resolved.chain.join(" -> ")}
             </span>
           </div>
-          <ul className="mt-3 grid gap-1.5 sm:grid-cols-2">
+          <ul className="mt-3 grid gap-x-4 gap-y-2 sm:grid-cols-2">
             {resolved.provenance.map((entry) => {
               const resolvedValue = formatResolvedValue(
                 lookupResolvedValue(resolved.values as Record<string, unknown>, entry.path),
@@ -196,11 +190,13 @@ export function ProfilesView({
               return (
                 <li
                   key={entry.path}
-                  className="flex items-center justify-between gap-2 rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-2 text-xs"
                 >
-                  <div className="min-w-0">
-                    <code className="font-mono text-[var(--fleet-text)]">{entry.path}</code>
-                    <div className="truncate font-mono text-[11px] text-[var(--fleet-muted)]">
+                  <div className="min-w-0 flex-1">
+                    <code className="block break-all font-mono text-[var(--fleet-text)]">
+                      {entry.path}
+                    </code>
+                    <div className="truncate font-mono text-xs text-[var(--fleet-muted)]">
                       {resolvedValue}
                     </div>
                   </div>
@@ -236,14 +232,14 @@ export function ProfilesView({
                 ))}
               </select>
             </label>
-            <label className="flex flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
               <span>SSH public key</span>
               <input
                 type="text"
                 aria-label="USB SSH public key"
                 value={sshKey}
                 onChange={(event) => setSshKey(event.target.value)}
-                className="min-w-64 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+                className="w-full min-w-0 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)] sm:min-w-64"
               />
             </label>
             <button
@@ -264,7 +260,7 @@ export function ProfilesView({
             </button>
           </div>
           {bundle ? (
-            <div className="mt-3 flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">
+            <div className="mt-4 flex flex-col gap-3 border-t border-[var(--fleet-border)] pt-4 text-xs">
               <div className="font-mono text-[var(--fleet-good-text)]">
                 {bundle.node_id} ({bundle.target_os}) · token: {bundle.enrollment_token_id}
               </div>
@@ -282,8 +278,8 @@ export function ProfilesView({
                       onClick={() => setSelectedFile(file)}
                       className={
                         selected
-                          ? "rounded border border-sky-600 bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-900 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-200"
-                          : "rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-600"
+                          ? "rounded border border-sky-600 bg-sky-50 px-2.5 py-1 font-mono text-xs font-medium text-sky-900 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-200"
+                          : "rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2.5 py-1 font-mono text-xs text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-600"
                       }
                     >
                       {file}
@@ -293,7 +289,7 @@ export function ProfilesView({
               </fieldset>
               {activeBundleFile ? (
                 <section aria-label={`Preview of ${activeBundleFile}`}>
-                  <pre className="max-h-72 overflow-auto rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-3 font-mono text-[11px] leading-relaxed text-[var(--fleet-text)]">
+                  <pre className="max-h-72 overflow-auto rounded-md bg-[var(--fleet-surface-subtle)] p-3 font-mono text-xs leading-relaxed text-[var(--fleet-text)]">
                     {bundle.files[activeBundleFile]}
                   </pre>
                 </section>

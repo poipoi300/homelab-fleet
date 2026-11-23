@@ -124,9 +124,7 @@ export function DashboardView({
                   </div>
                   <div className="flex flex-col items-end gap-1">
                     <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
-                    <span className="text-[11px] text-[var(--fleet-muted)]">
-                      {card.status_source}
-                    </span>
+                    <span className="text-xs text-[var(--fleet-muted)]">{card.status_source}</span>
                   </div>
                 </div>
 

@@ -142,8 +142,8 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                       <div
                         className={
                           port.target_node_id
-                            ? "truncate text-[11px] text-[var(--fleet-info-text)]"
-                            : "truncate text-[11px] text-[var(--fleet-muted)]"
+                            ? "truncate text-xs text-[var(--fleet-info-text)]"
+                            : "truncate text-xs text-[var(--fleet-muted)]"
                         }
                       >
                         {port.target_node_id ?? "free"}

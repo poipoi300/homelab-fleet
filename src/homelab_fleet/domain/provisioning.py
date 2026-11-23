@@ -240,15 +240,129 @@ _SAFE_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
         "slog_device",
     }
 )
+_ZFS_POOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}$")
+_DEV_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9/_.-]{1,64}$")
+_HW_NIC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_HW_PROV_PATH_RE = re.compile(
+    r"^hardware(?:\.(?:fan_policy|nics(?:\[[A-Za-z0-9][A-Za-z0-9._-]{0,31}\](?:\.(?:id|speed_mbps))?)?))?$"
+)
+_FAN_POLICIES: frozenset[str] = frozenset({"quiet", "balanced", "performance"})
+_OS_FAMILIES: frozenset[str] = frozenset({"arch", "ubuntu", "debian", "raspbian"})
+
+
+def _is_plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_zfs_pools(pools: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for pool in pools:
+        validate_no_control_chars(pool, "zfs_pools")
+        if not _ZFS_POOL_RE.fullmatch(pool):
+            raise ValueError(f"invalid ZFS pool name {pool!r} (must match ^[A-Za-z][A-Za-z0-9._-]{{0,63}}$)")
+        cleaned.append(pool)
+    return cleaned
+
+
+def _sanitize_bundle_hardware(raw: object) -> dict[str, object]:
+    """Emit strictly typed hardware fields (`nics` and `fan_policy`) and drop any unknown nested keys."""
+    if not isinstance(raw, dict):
+        return {}
+    safe: dict[str, object] = {}
+    fan_policy = raw.get("fan_policy")
+    if isinstance(fan_policy, str) and fan_policy in _FAN_POLICIES:
+        safe["fan_policy"] = fan_policy
+    raw_nics = raw.get("nics")
+    if isinstance(raw_nics, list):
+        safe_nics: list[dict[str, object]] = []
+        for entry in raw_nics:
+            if not isinstance(entry, dict):
+                continue
+            nic_id = entry.get("id")
+            if not isinstance(nic_id, str) or not _HW_NIC_ID_RE.fullmatch(nic_id):
+                continue
+            nic_doc: dict[str, object] = {"id": nic_id}
+            speed = entry.get("speed_mbps")
+            if _is_plain_int(speed) and isinstance(speed, int) and 1 <= speed <= 400000:
+                nic_doc["speed_mbps"] = speed
+            safe_nics.append(nic_doc)
+        safe["nics"] = safe_nics
+    return safe
+
+
+def _sanitize_bundle_profile_value(key: str, val: object) -> tuple[bool, object]:
+    """Validate and narrow one allowlisted profile value before writing it into USB media."""
+    try:
+        if key == "hostname" and isinstance(val, str):
+            return True, validate_hostname(val)
+        if key == "os_family" and isinstance(val, str) and val in _OS_FAMILIES:
+            return True, val
+        if key == "management_ip" and isinstance(val, str):
+            return True, validate_ip(val)
+        if key == "ssh_user" and isinstance(val, str):
+            return True, validate_linux_user(val)
+        if key == "ssh_port" and _is_plain_int(val) and isinstance(val, int) and 1 <= val <= 65535:
+            return True, val
+        if key == "arcus_profile" and isinstance(val, str):
+            return True, validate_slug(val, "arcus_profile")
+        if key in {"keep_lightweight", "custom_hostname", "gpu_passthrough"} and isinstance(val, bool):
+            return True, val
+        if key == "packages" and isinstance(val, list) and all(isinstance(p, str) for p in val):
+            return True, [p for p in val if _DEBIAN_PACKAGE_RE.fullmatch(p)]
+        if key == "timezone" and isinstance(val, str) and _TIMEZONE_RE.fullmatch(val):
+            return True, val
+        if key == "zfs_pools" and isinstance(val, list) and all(isinstance(p, str) for p in val):
+            return True, [p for p in val if _ZFS_POOL_RE.fullmatch(p)]
+        if key == "hardware" and isinstance(val, dict):
+            return True, _sanitize_bundle_hardware(val)
+        if key == "api_url" and isinstance(val, str):
+            _scheme, _host, _port, _path, query, fragment = parse_http_url(val, "api_url")
+            if not query and not fragment:
+                return True, val
+            return False, None
+        if key == "bmc_node_id":
+            if val is None:
+                return True, None
+            if isinstance(val, str):
+                return True, validate_slug(val, "bmc_node_id")
+            return False, None
+        if key == "vlans" and isinstance(val, list):
+            clean_vlans = [v for v in val if _is_plain_int(v) and isinstance(v, int) and 1 <= v <= 4094]
+            if len(clean_vlans) == len(val):
+                return True, clean_vlans
+            return False, None
+        if key == "port_count" and _is_plain_int(val) and isinstance(val, int) and 1 <= val <= 96:
+            return True, val
+        if key == "slog_device" and isinstance(val, str) and _DEV_PATH_RE.fullmatch(val) and ".." not in val:
+            return True, val
+    except ValueError:
+        return False, None
+    return False, None
+
+
+def _is_allowed_provenance_path(path: str, safe_values: dict[str, object]) -> bool:
+    top_key = path.split(".", 1)[0].split("[", 1)[0]
+    if top_key not in safe_values:
+        return False
+    if top_key == "hardware":
+        return _HW_PROV_PATH_RE.fullmatch(path) is not None
+    return True
 
 
 def _allowlisted_resolved_dump(resolved: ResolvedProfile) -> dict[str, object]:
-    """Emit only known provisioning/hardware profile fields into USB `profile.resolved.json`."""
-    safe_values = {key: val for key, val in resolved.values.items() if key in _SAFE_BUNDLE_PROFILE_KEYS}
+    """Emit only strictly validated provisioning/hardware profile fields into USB `profile.resolved.json`."""
+    safe_values: dict[str, object] = {}
+    for key, val in resolved.values.items():
+        if key not in _SAFE_BUNDLE_PROFILE_KEYS:
+            continue
+        ok, sanitized = _sanitize_bundle_profile_value(key, val)
+        if ok:
+            safe_values[key] = sanitized
     safe_provenance = [
         entry.model_dump(mode="json")
         for entry in resolved.provenance
-        if entry.path.split(".", 1)[0].split("[", 1)[0] in _SAFE_BUNDLE_PROFILE_KEYS
+        if _is_allowed_provenance_path(entry.path, safe_values)
     ]
     return {
         "profile_id": resolved.profile_id,
@@ -275,6 +389,7 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         f"HUB_TLS_HOST={shlex.quote(host)}\n"
         f"HUB_TLS_CONNECT={shlex.quote(connect_target)}\n"
         f"HUB_CERT_SHA256={shlex.quote(cert_sha256)}\n"
+        'mkdir -p "$TLS_DIR/empty-capath"\n'
         'openssl s_client -showcerts -connect "$HUB_TLS_CONNECT" -servername "$HUB_TLS_HOST" '
         "</dev/null 2>/dev/null | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' > \"$TLS_DIR/chain.pem\"\n"
         'test -s "$TLS_DIR/chain.pem"\n'
@@ -290,7 +405,8 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         "| sha256sum | awk '{print $1}')\n"
         'if [[ "$LEAF_SHA" == "$HUB_CERT_SHA256" || "$LEAF_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
         "  PIN_MATCHED=1\n"
-        '  CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
+        '  CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --capath "$TLS_DIR/empty-capath" '
+        '--pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
         "else\n"
         '  for cert_file in "$TLS_DIR"/cert-*.pem; do\n'
         '    [[ "$cert_file" == "$TLS_DIR/cert-1.pem" ]] && continue\n'
@@ -304,14 +420,15 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         '        [[ "$other_file" == "$TLS_DIR/cert-1.pem" || "$other_file" == "$cert_file" ]] && continue\n'
         '        cat "$other_file" >> "$TLS_DIR/untrusted.pem"\n'
         "      done\n"
-        '      VERIFY_ARGS=(-CAfile "$TLS_DIR/pinned-ca.pem" '
+        '      VERIFY_ARGS=(-no-CApath -no-CAstore -partial_chain -CAfile "$TLS_DIR/pinned-ca.pem" '
         f'{verify_host_flag} "$HUB_TLS_HOST")\n'
         '      if [[ -s "$TLS_DIR/untrusted.pem" ]]; then\n'
         '        VERIFY_ARGS+=(-untrusted "$TLS_DIR/untrusted.pem")\n'
         "      fi\n"
         '      if openssl verify "${VERIFY_ARGS[@]}" "$TLS_DIR/leaf.pem" >/dev/null 2>&1; then\n'
         "        PIN_MATCHED=1\n"
-        '        CURL_TLS_ARGS=(--cacert "$TLS_DIR/pinned-ca.pem")\n'
+        '        CURL_TLS_ARGS=(--cacert "$TLS_DIR/pinned-ca.pem" --capath "$TLS_DIR/empty-capath" '
+        '--pinnedpubkey "$TLS_DIR/pubkey.pem")\n'
         "        break\n"
         "      fi\n"
         "    fi\n"
@@ -336,7 +453,9 @@ def _cidata_copy_script(target_prefix: str) -> str:
         'if [ -z "$DEV" ] && [ -e /dev/disk/by-label/cidata ]; then DEV=/dev/disk/by-label/cidata; fi; '
         'if [ -n "$DEV" ]; then '
         'REAL_DEV=$(readlink -f "$DEV" 2>/dev/null || printf "%s" "$DEV"); '
-        "EXISTING_MNT=$(awk -v d=\"$REAL_DEV\" '$1 == d {print $2; exit}' /proc/mounts 2>/dev/null || true); "
+        'EXISTING_MNT=$(awk -v d="$REAL_DEV" \'$1 == d {p=$2; gsub(/\\\\040/, " ", p); '
+        'gsub(/\\\\011/, "\\t", p); gsub(/\\\\134/, "\\\\", p); print p; exit}\' '
+        "/proc/mounts 2>/dev/null || true); "
         'if [ -n "$EXISTING_MNT" ] && [ -f "$EXISTING_MNT/enrollment.json" ]; then SRC="$EXISTING_MNT"; '
         'elif mkdir -p "$MNT" && mount -o ro "$DEV" "$MNT" && [ -f "$MNT/enrollment.json" ]; then SRC="$MNT"; fi; '
         "fi; fi; "
@@ -576,7 +695,7 @@ def build_usb_bundle(
         target_os = "truenas_scale"
         hostname = validate_hostname(_resolved_str(resolved, "hostname", node.config.hostname))
         management_ip = validate_ip(_resolved_str(resolved, "management_ip", node.config.management_ip))
-        zfs_pools = _resolved_str_list(resolved, "zfs_pools", node.config.zfs_pools)
+        zfs_pools = _validate_zfs_pools(_resolved_str_list(resolved, "zfs_pools", node.config.zfs_pools))
         seed_json = (
             json.dumps(
                 {
@@ -588,7 +707,7 @@ def build_usb_bundle(
                     "dns_ip": request.dns_ip,
                     "ssh_authorized_keys": request.ssh_authorized_keys,
                     "expected_zfs_pools": zfs_pools,
-                    "hardware": resolved.values.get("hardware", {}),
+                    "hardware": _sanitize_bundle_hardware(resolved.values.get("hardware")),
                     "profile_id": resolved.profile_id,
                     "mixins": resolved.applied_mixins,
                 },

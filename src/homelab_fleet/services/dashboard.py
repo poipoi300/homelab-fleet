@@ -242,13 +242,26 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             elif isinstance(cfg, AutheliaAuthConfig):
                 host = nodes.get(cfg.host_node_id)
                 status, source = self._infra_status(cfg.host_node_id, node.lifecycle)
+                auth_route = next(
+                    (
+                        edge.data.hostname
+                        for edge in graph.edges
+                        if edge.target_node == node.id and edge.data.kind == "http_upstream"
+                    ),
+                    None,
+                )
+                local_domain = next(
+                    (other.config.local_domain for other in graph.nodes if isinstance(other.config, PiholeDnsConfig)),
+                    "home.arpa",
+                )
+                auth_url = f"https://{auth_route}" if auth_route else f"https://auth.{local_domain}"
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
                         title=node.label,
                         category="Network & Core",
                         host_label=host.label if host else cfg.host_node_id,
-                        launch_url="https://auth.home.arpa",
+                        launch_url=auth_url,
                         port=cfg.port,
                         status=status,
                         status_source=source,

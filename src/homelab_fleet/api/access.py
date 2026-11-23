@@ -65,6 +65,10 @@ def origin_host(origin: str) -> str | None:
 
 def origin_scheme_host_port(origin: str) -> tuple[str, str, int] | None:
     """Extract `(scheme, normalized_host, effective_port)` from an http(s) Origin header."""
+    if any(ch in origin for ch in ("?", "#", " ", "\t", "\r", "\n")) or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in origin
+    ):
+        return None
     try:
         parts = urlsplit(origin)
         host = parts.hostname

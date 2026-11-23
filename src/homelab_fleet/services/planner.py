@@ -14,7 +14,8 @@ from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
-from homelab_fleet.domain.topology import Draft
+from homelab_fleet.domain.secrets import redact_sensitive
+from homelab_fleet.domain.topology import Draft, TopologyGraph
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
@@ -147,23 +148,38 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         ):
             self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
 
+    def _on_profiles_changed(self) -> None:
+        if self.state.last_plan is not None:
+            self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
+
     @override
     async def start(self) -> None:
         self._topology.listen(self._on_topology_changed)
+        if self._profiles is not None:
+            self._profiles.listen(self._on_profiles_changed)
         self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
 
     async def _build_plan_fresh(self, draft_id: str) -> tuple[Draft, ExecutionPlan, int | None]:
-        await self._topology.reload_from_db()
+        committed_raw, drafts_raw, profiles_raw, mixins_raw, snap_ver = await self.runtime.db.read_planning_snapshot()
+        committed = (
+            TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
+        )
+        drafts = {key: Draft.model_validate(value) for key, value in drafts_raw.items()}
+        self._topology.apply_snapshot(committed, drafts)
         profile_version: int | None = None
+        profiles_map = None
+        mixins_map = None
         if self._profiles is not None:
-            await self._profiles.reload_from_db()
-            profile_version = await self._profiles.profile_version()
-        draft = self._topology.get_draft(draft_id)
+            profiles_map, mixins_map = self._profiles.apply_snapshot(profiles_raw, mixins_raw)
+            profile_version = snap_ver
+        draft = drafts.get(draft_id)
+        if draft is None:
+            raise ActionError(f"unknown draft {draft_id!r}", status=404)
         plan = build_plan(
-            self._topology.committed,
+            committed,
             draft,
-            profiles=self._profiles.profiles_map() if self._profiles is not None else None,
-            mixins=self._profiles.mixins_map() if self._profiles is not None else None,
+            profiles=profiles_map,
+            mixins=mixins_map,
         )
         return draft, plan, profile_version
 
@@ -211,7 +227,9 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         )
         if plan.blocked:
             raise ActionError("cannot approve a blocked plan with preflight errors", status=409)
-        issued_by = ctx.actor.strip() if ctx is not None and ctx.actor.strip() else "operator"
+        raw_actor = ctx.actor.strip() if ctx is not None and ctx.actor.strip() else "operator"
+        safe_actor = redact_sensitive(raw_actor)
+        issued_by = safe_actor if isinstance(safe_actor, str) and safe_actor else "operator"
         now = time.time()
         raw_token = f"apr_{secrets.token_urlsafe(24)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()

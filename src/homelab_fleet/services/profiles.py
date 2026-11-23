@@ -6,11 +6,12 @@ import hashlib
 import re
 import secrets
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, override
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
-from homelab_fleet.core.db import EnrollmentError
+from homelab_fleet.core.db import EnrollmentError, TopologyConflictError
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Done, Service, action
 from homelab_fleet.domain.planner import build_plan, find_cut_vertices
@@ -30,12 +31,14 @@ from homelab_fleet.domain.provisioning import (
     validate_hub_url,
 )
 from homelab_fleet.domain.seed import default_mixins, default_profiles
-from homelab_fleet.domain.topology import Draft, node_kind_defaults, validate_slug
+from homelab_fleet.domain.topology import Draft, TopologyGraph, node_kind_defaults, validate_slug
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
+
+ProfilesListener = Callable[[], None]
 
 _PREVIEW_CERT_PIN = "0" * 64
 _WG_PUBKEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
@@ -151,6 +154,10 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         self._topology = topology
         self._profiles: dict[str, NodeProfile] = {}
         self._mixins: dict[str, HardwareMixin] = {}
+        self._listeners: list[ProfilesListener] = []
+
+    def listen(self, callback: ProfilesListener) -> None:
+        self._listeners.append(callback)
 
     def profiles_map(self) -> dict[str, NodeProfile]:
         return dict(self._profiles)
@@ -165,11 +172,15 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 mixins=sorted(self._mixins.values(), key=lambda m: m.id),
             )
         )
+        for callback in self._listeners:
+            callback()
 
-    async def reload_from_db(self) -> None:
-        """Reload profiles and mixins from SQLite to stay synchronized across processes."""
-        stored_profiles = await self.runtime.db.kv_all("profiles")
-        stored_mixins = await self.runtime.db.kv_all("mixins")
+    def apply_snapshot(
+        self,
+        stored_profiles: dict[str, JsonValue],
+        stored_mixins: dict[str, JsonValue],
+    ) -> tuple[dict[str, NodeProfile], dict[str, HardwareMixin]]:
+        """Update in-memory profile/mixin maps from one consistent SQLite WAL snapshot."""
         next_profiles = (
             {key: NodeProfile.model_validate(val) for key, val in stored_profiles.items()}
             if stored_profiles
@@ -185,6 +196,12 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         self._mixins = next_mixins
         if changed:
             self._publish()
+        return dict(self._profiles), dict(self._mixins)
+
+    async def reload_from_db(self) -> None:
+        """Reload profiles and mixins from SQLite at one consistent WAL snapshot."""
+        _committed, _drafts, stored_profiles, stored_mixins, _ver = await self.runtime.db.read_planning_snapshot()
+        self.apply_snapshot(stored_profiles, stored_mixins)
 
     @override
     async def start(self) -> None:
@@ -229,14 +246,15 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     async def profile_version(self) -> int:
         return await self.runtime.db.profile_version()
 
-    async def _preflight_committed_nodes(
+    def _preflight_committed_nodes(
         self,
+        committed: TopologyGraph,
+        base_profiles: dict[str, NodeProfile],
+        base_mixins: dict[str, HardwareMixin],
         candidate_profiles: dict[str, NodeProfile],
         candidate_mixins: dict[str, HardwareMixin],
     ) -> None:
         """Ensure shared profile/mixin edits cannot bypass critical-node controls or violate fleet invariants."""
-        await self._topology.reload_from_db()
-        committed = self._topology.committed
         cut_set = set(find_cut_vertices(committed))
         ctx = current_invocation()
 
@@ -261,8 +279,8 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             try:
                 before_res = resolve_profile(
                     node.profile_id,
-                    self._profiles,
-                    self._mixins,
+                    base_profiles,
+                    base_mixins,
                     mixin_ids=node.mixins,
                     overrides=node.overrides,
                     params=node.params,
@@ -345,8 +363,18 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @action(title="Save node profile", min_tier="full_operator")
     async def upsert_profile(self, request: UpsertProfileInput) -> NodeProfile:
         """Create or update a base or derived node profile, validating inheritance and committed fleet preflight."""
-        await self.reload_from_db()
-        candidate = {**self._profiles, request.profile.id: request.profile}
+        (
+            committed_raw,
+            _drafts,
+            stored_profiles,
+            stored_mixins,
+            snap_ver,
+        ) = await self.runtime.db.read_planning_snapshot()
+        committed = (
+            TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
+        )
+        base_profiles, base_mixins = self.apply_snapshot(stored_profiles, stored_mixins)
+        candidate = {**base_profiles, request.profile.id: request.profile}
         seen: set[str] = set()
         cursor: str | None = request.profile.id
         while cursor is not None:
@@ -370,24 +398,52 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                     f"cannot change node_kind to {request.profile.node_kind!r}",
                     status=422,
                 )
-        await self._preflight_committed_nodes(candidate, self._mixins)
+        self._preflight_committed_nodes(committed, base_profiles, base_mixins, candidate, base_mixins)
+        try:
+            await self.runtime.db.put_profile_or_mixin_atomic(
+                "profiles",
+                request.profile.id,
+                request.profile.model_dump(mode="json"),
+                expected_topology_revision=committed.revision,
+                expected_profile_version=snap_ver,
+                now=time.time(),
+            )
+        except TopologyConflictError as error:
+            await self.reload_from_db()
+            raise ActionError(str(error), status=409) from error
         self._profiles[request.profile.id] = request.profile
-        await self.runtime.db.put_profile_or_mixin_atomic(
-            "profiles", request.profile.id, request.profile.model_dump(mode="json"), now=time.time()
-        )
         self._publish()
         return request.profile
 
     @action(title="Save hardware mixin", min_tier="full_operator")
     async def upsert_mixin(self, request: UpsertMixinInput) -> HardwareMixin:
         """Create or update a reusable hardware or role mixin after verifying committed fleet preflight."""
-        await self.reload_from_db()
-        candidate_mixins = {**self._mixins, request.mixin.id: request.mixin}
-        await self._preflight_committed_nodes(self._profiles, candidate_mixins)
-        self._mixins[request.mixin.id] = request.mixin
-        await self.runtime.db.put_profile_or_mixin_atomic(
-            "mixins", request.mixin.id, request.mixin.model_dump(mode="json"), now=time.time()
+        (
+            committed_raw,
+            _drafts,
+            stored_profiles,
+            stored_mixins,
+            snap_ver,
+        ) = await self.runtime.db.read_planning_snapshot()
+        committed = (
+            TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
         )
+        base_profiles, base_mixins = self.apply_snapshot(stored_profiles, stored_mixins)
+        candidate_mixins = {**base_mixins, request.mixin.id: request.mixin}
+        self._preflight_committed_nodes(committed, base_profiles, base_mixins, base_profiles, candidate_mixins)
+        try:
+            await self.runtime.db.put_profile_or_mixin_atomic(
+                "mixins",
+                request.mixin.id,
+                request.mixin.model_dump(mode="json"),
+                expected_topology_revision=committed.revision,
+                expected_profile_version=snap_ver,
+                now=time.time(),
+            )
+        except TopologyConflictError as error:
+            await self.reload_from_db()
+            raise ActionError(str(error), status=409) from error
+        self._mixins[request.mixin.id] = request.mixin
         self._publish()
         return request.mixin
 
@@ -436,6 +492,12 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @action(title="Build USB provisioning bundle", confirm=True, min_tier="full_operator")
     async def build_usb_bundle(self, request: BuildUsbBundleInput) -> ProvisioningBundle:
         """Compile and verify a zero-secret USB bundle, then persist its hashed single-use token."""
+        if self.config.hub_url.startswith("https://") and self.config.hub_cert_sha256 == _PREVIEW_CERT_PIN:
+            raise ActionError(
+                "profiles.hub_cert_sha256 is set to the all-zero preview placeholder; configure the real hub TLS "
+                "certificate, SPKI, or CA SHA-256 fingerprint before minting a USB enrollment bundle",
+                status=422,
+            )
         resolved, node_id = await self._resolve_for_node(request.node_id)
         node = self._topology.committed.node_map()[node_id]
         now = time.time()

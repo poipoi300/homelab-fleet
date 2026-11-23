@@ -155,6 +155,12 @@ class FleetMcpServer:
         method = request.get("method")
         has_id = "id" in request
         req_id = request.get("id")
+        if request.get("jsonrpc") != "2.0":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id if has_id else None,
+                "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+            }
         # JSON-RPC 2.0 notifications omit `id` and must never receive a response.
         if not has_id:
             return None
@@ -208,7 +214,7 @@ class FleetMcpServer:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": error.message}],
+                        "content": [{"type": "text", "text": f"[HTTP {error.status}] {error.message}"}],
                         "isError": True,
                     },
                 }
@@ -246,12 +252,12 @@ class FleetMcpServer:
                 else:
                     try:
                         response = await self.handle_jsonrpc(parsed)
-                    except Exception as error:
+                    except Exception:
                         response = (
                             {
                                 "jsonrpc": "2.0",
                                 "id": parsed.get("id"),
-                                "error": {"code": -32603, "message": f"Internal error: {error}"},
+                                "error": {"code": -32603, "message": "Internal server error"},
                             }
                             if "id" in parsed
                             else None
