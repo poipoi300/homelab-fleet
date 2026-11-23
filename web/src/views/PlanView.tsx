@@ -36,9 +36,10 @@ export function PlanView({
   const [applyBanner, setApplyBanner] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
-  const activePlan =
-    (selectedDraftId ? plansByDraft[selectedDraftId] : undefined) ??
-    (lastPlan && (!selectedDraftId || lastPlan.draft_id === selectedDraftId) ? lastPlan : lastPlan);
+  const activePlan = selectedDraftId
+    ? (plansByDraft[selectedDraftId] ??
+      (lastPlan && lastPlan.draft_id === selectedDraftId ? lastPlan : null))
+    : null;
 
   const needsApproval =
     activePlan !== null &&
@@ -134,34 +135,43 @@ export function PlanView({
           </p>
         ) : (
           <ul className="mt-3 flex flex-col gap-2">
-            {drafts.map((draft) => (
-              <li
-                key={draft.draft_id}
-                className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-950"
-              >
-                <div>
-                  <div className="text-sm font-medium text-slate-900 dark:text-zinc-100">
-                    {draft.title}
-                  </div>
-                  <div className="figures font-mono text-xs text-slate-500 dark:text-zinc-400">
-                    {draft.draft_id} · base rev {draft.base_revision} · {draft.source}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPlanError(null);
-                    setSelectedDraftId(draft.draft_id);
-                    void onSimulate(draft.draft_id).catch((err: unknown) =>
-                      setPlanError(String(err)),
-                    );
-                  }}
-                  className="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500"
+            {drafts.map((draft) => {
+              const isSelected = selectedDraftId === draft.draft_id;
+              return (
+                <li
+                  key={draft.draft_id}
+                  aria-current={isSelected ? "true" : undefined}
+                  className={
+                    isSelected
+                      ? "flex items-center justify-between rounded-lg border border-sky-500 bg-sky-50/40 px-3 py-2 dark:border-sky-600 dark:bg-sky-950/20"
+                      : "flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-950"
+                  }
                 >
-                  Run fleet plan
-                </button>
-              </li>
-            ))}
+                  <div>
+                    <div className="text-sm font-medium text-slate-900 dark:text-zinc-100">
+                      {draft.title}
+                    </div>
+                    <div className="figures font-mono text-xs text-slate-500 dark:text-zinc-400">
+                      {draft.draft_id} · base rev {draft.base_revision} · {draft.source}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlanError(null);
+                      setApplyBanner(null);
+                      setSelectedDraftId(draft.draft_id);
+                      void onSimulate(draft.draft_id).catch((err: unknown) =>
+                        setPlanError(String(err)),
+                      );
+                    }}
+                    className="rounded-md bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500"
+                  >
+                    Run fleet plan
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

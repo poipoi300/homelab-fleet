@@ -27,6 +27,21 @@ def _ip_literal(name: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         return None
 
 
+def normalize_peer_ip(client_host: str | None) -> str | None:
+    """Normalize IP literals, unwrapping IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1` -> `127.0.0.1`)."""
+    if not client_host:
+        return None
+    cleaned = client_host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    literal = _ip_literal(cleaned)
+    if literal is None:
+        return cleaned
+    if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped is not None:
+        return literal.ipv4_mapped.compressed
+    return literal.compressed
+
+
 def parse_host_name(text: str) -> str:
     """Validate and normalize one plain hostname or IP literal (no wildcards, ports, or schemes)."""
     name = text.strip().lower()
@@ -34,6 +49,8 @@ def parse_host_name(text: str) -> str:
         name = name[1:-1]
     literal = _ip_literal(name)
     if literal is not None:
+        if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped is not None:
+            return literal.ipv4_mapped.compressed
         return literal.compressed
     if name and all(_DNS_LABEL.fullmatch(label) for label in name.split(".")):
         return name
@@ -52,12 +69,24 @@ def origin_host(origin: str) -> str | None:
 
 def is_loopback_peer(client_host: str | None) -> bool:
     """Return True strictly when the direct TCP peer is local loopback."""
-    if not client_host:
+    normalized = normalize_peer_ip(client_host)
+    if not normalized:
         return False
-    if client_host in _LOOPBACK_PEERS:
+    if normalized in _LOOPBACK_PEERS:
         return True
-    literal = _ip_literal(client_host)
+    literal = _ip_literal(normalized)
     return literal is not None and literal.is_loopback
+
+
+def _is_trusted_proxy_peer(peer: str | None, trusted_proxies: frozenset[str]) -> bool:
+    if not peer or not trusted_proxies:
+        return False
+    normalized_proxies = {normalize_peer_ip(proxy) for proxy in trusted_proxies}
+    if peer in normalized_proxies:
+        return True
+    # Fail-closed loopback proxy rule: if any loopback proxy is configured (e.g. --trusted-proxy 127.0.0.1),
+    # ALL loopback peers (::1, ::ffff:127.0.0.1, 127.0.0.2) must authenticate as proxied requests.
+    return is_loopback_peer(peer) and any(is_loopback_peer(proxy) for proxy in normalized_proxies)
 
 
 def resolve_http_identity(
@@ -67,17 +96,18 @@ def resolve_http_identity(
 ) -> tuple[str, CapabilityTier]:
     """Authenticate an HTTP caller into `(actor, tier)` enforcing fail-closed trusted-proxy SSO boundaries.
 
-    - Direct peer in `trusted_proxies`: requires non-empty `Remote-User` (else 401); maps
-      `Remote-Groups` fail-closed:
+    - Direct peer matching `trusted_proxies` (including any loopback address when a loopback proxy is configured):
+      requires non-empty `Remote-User` (else 401); maps `Remote-Groups` fail-closed:
       - `fleet-operator` or `admins` -> `full_operator`
       - `fleet-apply-safe` -> `apply_safe`
       - `fleet-planner` -> `plan_only`
       - missing or unrecognized group -> `read_only`
-    - Direct local loopback peer (`127.0.0.1` / `::1`) NOT listed in `trusted_proxies`:
+    - Direct local loopback peer (`127.0.0.1` / `::1`) when NO loopback proxy is configured:
       `("local", "full_operator")`.
     - Untrusted non-loopback peer: rejected with HTTP 403.
     """
-    if client_host and client_host in trusted_proxies:
+    peer = normalize_peer_ip(client_host)
+    if _is_trusted_proxy_peer(peer, trusted_proxies):
         remote_user = headers.get("remote-user", "").strip()
         if not remote_user:
             raise ActionError("trusted proxy request missing Remote-User header", status=401)
@@ -89,14 +119,15 @@ def resolve_http_identity(
         if "fleet-planner" in groups:
             return remote_user, "plan_only"
         return remote_user, "read_only"
-    if is_loopback_peer(client_host):
+    if is_loopback_peer(peer):
         return "local", "full_operator"
     raise ActionError("direct non-loopback requests require an authenticated trusted reverse proxy", status=403)
 
 
 def resolve_actor(headers: Headers, client_host: str | None, trusted_proxies: frozenset[str]) -> str:
-    """Honor `Remote-User` strictly when the direct TCP peer is in `trusted_proxies`."""
-    if client_host and client_host in trusted_proxies:
+    """Honor `Remote-User` strictly when the direct TCP peer matches `trusted_proxies`."""
+    peer = normalize_peer_ip(client_host)
+    if _is_trusted_proxy_peer(peer, trusted_proxies):
         remote_user = headers.get("remote-user", "").strip()
         if remote_user:
             return remote_user

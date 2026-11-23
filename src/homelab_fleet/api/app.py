@@ -53,23 +53,42 @@ _SCHEMA_REF = "#/components/schemas/"
 
 
 class _SlidingWindowRateLimiter:
-    """Simple per-key sliding-window rate limiter for unauthenticated token-bootstrap endpoints."""
+    """Bounded per-key sliding-window rate limiter with deduplicated audit signaling."""
 
-    def __init__(self, *, max_requests: int = 10, window_s: float = 60.0) -> None:
+    def __init__(self, *, max_requests: int = 10, window_s: float = 60.0, max_keys: int = 512) -> None:
         self._max_requests = max_requests
         self._window_s = window_s
+        self._max_keys = max_keys
         self._hits: dict[str, deque[float]] = {}
+        self._audited_limited: set[str] = set()
 
-    def allow(self, key: str, *, now: float | None = None) -> bool:
+    def _evict_expired(self, ts: float) -> None:
+        cutoff = ts - self._window_s
+        stale = [key for key, bucket in self._hits.items() if not bucket or bucket[-1] <= cutoff]
+        for key in stale:
+            self._hits.pop(key, None)
+            self._audited_limited.discard(key)
+        while len(self._hits) >= self._max_keys:
+            oldest = next(iter(self._hits))
+            self._hits.pop(oldest, None)
+            self._audited_limited.discard(oldest)
+
+    def check(self, key: str, *, now: float | None = None) -> tuple[bool, bool]:
+        """Return `(allowed, should_audit_denial)`."""
         ts = time.monotonic() if now is None else now
+        if key not in self._hits and len(self._hits) >= self._max_keys:
+            self._evict_expired(ts)
         bucket = self._hits.setdefault(key, deque())
         cutoff = ts - self._window_s
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
         if len(bucket) >= self._max_requests:
-            return False
+            first_denial = key not in self._audited_limited
+            self._audited_limited.add(key)
+            return False, first_denial
+        self._audited_limited.discard(key)
         bucket.append(ts)
-        return True
+        return True, False
 
 
 def _refs(node: object) -> Iterator[str]:
@@ -173,6 +192,7 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
     async def get_state(http_request: Request) -> BaseModel:
         client_host = http_request.client.host if http_request.client else None
         resolve_http_identity(http_request.headers, client_host, trusted_proxies)
+        await service.runtime.sync_external_changes()
         service.runtime.states.flush()
         return snapshot_model(rev=service.runtime.states.snapshot(service.id).rev, state=service.state)
 
@@ -327,15 +347,17 @@ def create_app(
     async def enroll_node(http_request: Request, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:
         """Token-authenticated bootstrap endpoint for booting nodes redeeming USB enrollment tickets."""
         peer = http_request.client.host if http_request.client else "unknown"
-        if not enroll_limiter.allow(peer):
-            await runtime.record_audit(
-                actor=f"node:{request.node_id}",
-                channel="enroll",
-                tier="enroll",
-                action="profiles.enroll",
-                summary=f"Rate-limited enrollment attempt from {peer}",
-                outcome="denied:429",
-            )
+        allowed, audit_denial = enroll_limiter.check(peer)
+        if not allowed:
+            if audit_denial:
+                await runtime.record_audit(
+                    actor=f"node:{request.node_id}",
+                    channel="enroll",
+                    tier="enroll",
+                    action="profiles.enroll",
+                    summary=f"Rate-limited enrollment attempt from {peer}",
+                    outcome="denied:429",
+                )
             raise ActionError("too many enrollment attempts; retry later", status=429)
         profiles_service = runtime.services.get("profiles")
         if not isinstance(profiles_service, ProfilesService):

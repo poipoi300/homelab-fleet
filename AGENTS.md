@@ -61,6 +61,7 @@ Python hygiene, lint, type, policy, and ≥90% diff-coverage gates run through `
 
 ## Where code lives
 
+- `PRODUCT.md` — durable product context for `impeccable` Operate-mode UI work (`impeccable:product-schema 1`).
 - `docs/SPEC.md` — product and protocol specification.
 - `docs/ARCHITECTURE.md` — design decisions and enforced module boundaries.
 - `src/homelab_fleet/domain/` — pure core models, profile resolver, `fleet plan` preflight/reachability planner, USB bundle compiler, default seed topology.

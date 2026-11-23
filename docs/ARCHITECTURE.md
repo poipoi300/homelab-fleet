@@ -18,11 +18,13 @@
 
 ## Key decisions
 
-### 1. Reusing `forge-dashboard`'s schema-driven UI pattern
+### 1. Reusing `forge-dashboard`'s schema-driven UI pattern with `impeccable` Operate mode
 
 Every backend service and node driver emits JSON Schema annotated with `x-ui` display hints. Generic React components under `web/src/schema/` (`schema.ts`, `SchemaForm.tsx`, `SchemaView.tsx`) render settings forms and draft node editors directly from those descriptors.
 
 `require_output_fields` marks every property required on response-only OpenAPI schemas because Pydantic always serializes defaulted fields. Input schemas keep optional fields intact. `bun run --cwd web gen:api` regenerates `web/openapi.json`, `web/test/fixtures/services.json`, and `web/src/api/schema.d.ts` from the live app. `web/src/api/client.ts` imports generated types straight from `schema.d.ts`, and both `test/test_api_schema_drift.py` and CI `web-gates` fail on drift.
+
+UI/UX craft follows `impeccable` in **Operate** mode: `PRODUCT.md` captures durable product truth, `web/src/index.html` and `web/src/styles.css` deliver flash-free dark/light parity and themed browser surfaces, `impeccable detect` checks mechanical craft rules on edits, and Phase 2 captures `DESIGN.md` with live-browser `/impeccable polish` and `/impeccable audit`.
 
 ### 2. Splitting TrueNAS SCALE blades into appliance and VM layers
 
@@ -32,11 +34,11 @@ TrueNAS SCALE boots an immutable appliance root filesystem where host `apt` is u
 
 Raw text patches break during schema updates and hide value origins. `domain/profiles.py` merges Layer 0 schema defaults (`node_kind_defaults`), profile `extends` chains, ordered hardware mixins, and per-node overrides with template parameters, checking both raw parameters and resolved outputs against `assert_no_inline_secrets`. Named-item lists merge by `id`, and `{"id": "...", "$remove": true}` drops inherited entries while pruning stale child provenance entries without leaving tombstones.
 
-### 4. Control-plane safety, atomic commits, and human-only approvals
+### 4. Control-plane safety, atomic commits, cross-process sync, and human-only approvals
 
-`domain/planner.py` builds the undirected live physical underlay strictly from `lifecycle == "live"` nodes across `ethernet` and `hosts_workload` edges (excluding planned switches, logical `dns_record`, overlay `wireguard_peer`, and sideband `manages_bmc` links). BFS from live hub roots emits `CONTROL_PLANE_STRANDED` (`error`) whenever a draft leaves any live node unreachable or removes the last hub. Articulation points cover the union of `current` and `draft.graph`, and risk classification inspects both `before` and `after` node snapshots so drafts cannot downgrade critical nodes.
+`domain/planner.py` builds the undirected live physical underlay strictly from `lifecycle == "live"` nodes across explicit `ethernet` and `hosts_workload` edges (excluding planned switches, implicit `host_node_id` shortcuts, logical `dns_record`, overlay `wireguard_peer`, and sideband `manages_bmc` links). BFS from the primary live hub root emits `CONTROL_PLANE_STRANDED` (`error`) whenever a draft isolates any live node, splits live hubs into disconnected islands, or removes the last hub. Cut vertices are computed as the union of the cut-vertex sets of `current` and `draft.graph`, and risk classification inspects both `before` and `after` node snapshots plus before/after edge endpoint risk floors so edge-ID rebinding or node demotion cannot downgrade critical changes.
 
-Kahn topological sort orders steps across all real dependency edges with transitive reachability checks on expand-before-contract rules and emits `DEPENDENCY_CYCLE` (`error`) if a cycle remains. Full-graph diffing covers nodes, every edge kind, and rack definitions. `Database.commit_topology_atomic` runs compare-and-swap revision verification, approval token consumption, topology write, and draft deletion inside one SQLite `BEGIN IMMEDIATE` transaction so cross-process CLI and HTTP writers cannot overwrite each other or leave unconsumed approvals. Critical actions (`planner.mint-approval`, `topology.reset-seed`, `profiles.revoke-enrollment`) carry `interactive_only=True`, and `PlannerService.apply` enforces the positive `apply_safe` single-step toggle predicate across all channels.
+Kahn topological sort orders steps across all real dependency edges with stage-consistent `dns_record` orientation and transitive reachability checks on expand-before-contract rules, while preflight verifies global `depends_on` acyclicity across the entire draft graph (`DEPENDENCY_CYCLE`). Full-graph diffing covers nodes, every edge kind, and rack definitions. `Database.commit_topology_atomic` runs revision CAS, stored draft `topology_hash` verification (defeating TOCTOU draft swaps), `(token_hash, plan_id, topology_hash)` approval consumption, topology write, and draft deletion inside one SQLite `BEGIN IMMEDIATE` transaction. `Runtime` polls SQLite `PRAGMA data_version` so CLI and MCP writes push live topology and audit patches over WebSocket. Critical actions (`planner.mint-approval`, `topology.reset-seed`, `profiles.revoke-enrollment`) carry `interactive_only=True`, and `PlannerService.apply` enforces the positive `apply_safe` single-step toggle predicate across all channels.
 
 ### 5. Zero-secret, injection-hardened USB provisioning and `/api/enroll`
 

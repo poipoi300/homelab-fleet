@@ -229,8 +229,14 @@ def _upstream_ports_of(node: FleetNode) -> set[int] | None:
     return None
 
 
+def canonical_topology_hash(graph: TopologyGraph) -> str:
+    """Compute the deterministic 16-hex SHA-256 digest of a serialized TopologyGraph."""
+    canonical = json.dumps(graph.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
 def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[str]], list[str]]:
-    """Build the undirected physical underlay connectivity subgraph strictly over `lifecycle == 'live'` nodes."""
+    """Build the undirected physical underlay strictly over live nodes via `ethernet` and `hosts_workload` edges."""
     live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
     adjacency: dict[str, set[str]] = {node_id: set() for node_id in live_ids}
     for edge in graph.edges:
@@ -240,14 +246,6 @@ def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[st
             adjacency[edge.source_node].add(edge.target_node)
             adjacency[edge.target_node].add(edge.source_node)
 
-    for node in graph.nodes:
-        if node.id not in live_ids:
-            continue
-        host_id = getattr(node.config, "host_node_id", None)
-        if isinstance(host_id, str) and host_id in live_ids:
-            adjacency[node.id].add(host_id)
-            adjacency[host_id].add(node.id)
-
     roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "hub")
     if not roots:
         roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "operator")
@@ -255,10 +253,12 @@ def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[st
 
 
 def reachable_live_nodes(graph: TopologyGraph) -> set[str]:
-    """Return all live node IDs reachable from live hub/operator roots over the physical underlay."""
+    """Return live nodes reachable from the primary live hub root (detecting multi-hub split-brain islands)."""
     _live_ids, adjacency, roots = _live_connectivity(graph)
+    if not roots:
+        return set()
     visited: set[str] = set()
-    queue: deque[str] = deque(roots)
+    queue: deque[str] = deque([roots[0]])
     while queue:
         node_id = queue.popleft()
         if node_id in visited:
@@ -362,11 +362,11 @@ def _preflight(
             )
         )
 
-    # 1. IP collisions, gateway LAN CIDR checks, and resolved profile/override/param consistency
+    # 1. IP collisions, live gateway LAN CIDR checks, and resolved profile/override/param consistency
     lan_networks = [
         ipaddress.ip_network(node.config.lan_cidr, strict=False)
         for node in graph.nodes
-        if isinstance(node.config, GatewayConfig) and node.lifecycle != "decommissioned"
+        if isinstance(node.config, GatewayConfig) and node.lifecycle == "live"
     ]
     ip_owners: dict[str, list[str]] = defaultdict(list)
     for node in graph.nodes:
@@ -656,6 +656,41 @@ def _preflight(
             )
         )
 
+    # 6. Global `depends_on` acyclicity check across the entire draft graph (catches cycles closed across drafts)
+    dep_adj: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.edges:
+        if isinstance(edge.data, DependsOnEdgeData):
+            dep_adj[edge.source_node].append(edge.target_node)
+    color: dict[str, int] = {}
+    cycle_nodes_set: set[str] = set()
+
+    def _dfs_dep(node_id: str, trail: list[str]) -> None:
+        color[node_id] = 1
+        trail.append(node_id)
+        for nxt in sorted(dep_adj.get(node_id, ())):
+            state = color.get(nxt, 0)
+            if state == 1:
+                idx = trail.index(nxt)
+                cycle_nodes_set.update(trail[idx:])
+            elif state == 0:
+                _dfs_dep(nxt, trail)
+        trail.pop()
+        color[node_id] = 2
+
+    for start_id in sorted(dep_adj):
+        if color.get(start_id, 0) == 0:
+            _dfs_dep(start_id, [])
+    if cycle_nodes_set:
+        ordered_cycle = sorted(cycle_nodes_set)
+        diagnostics.append(
+            PreflightDiagnostic(
+                code="DEPENDENCY_CYCLE",
+                severity="error",
+                message=f"Topology depends_on graph contains a dependency cycle involving: {', '.join(ordered_cycle)}.",
+                node_ids=ordered_cycle,
+            )
+        )
+
     return diagnostics
 
 
@@ -748,10 +783,14 @@ def _step_for(
     operation: StepOperation,
     changes: list[FieldChange],
     cut_vertices: set[str],
+    *,
+    risk_floor: RiskLevel | None = None,
 ) -> PlanStep:
     primary = after if after is not None else before
     assert primary is not None
     risk = _classify_risk(before, after, operation, cut_vertices, changes)
+    if risk_floor is not None and _RISK_RANK[risk_floor] > _RISK_RANK[risk]:
+        risk = risk_floor
     if risk == "control_plane_critical":
         rollback = RollbackSpec(
             strategy="deadman_revert",
@@ -812,6 +851,7 @@ def _step_dependencies(
         deps[second.step_id].add(first.step_id)
 
     # 1. Dependency edges for creates/updates (using target graph)
+    target_nodes = target.node_map()
     for edge in target.edges:
         src_step = steps_by_node.get(edge.source_node)
         dst_step = steps_by_node.get(edge.target_node)
@@ -825,12 +865,19 @@ def _step_dependencies(
                 HostsWorkloadEdgeData,
                 EthernetEdgeData,
                 ManagesBmcEdgeData,
-                DnsRecordEdgeData,
                 AuthPolicyEdgeData,
                 WireGuardPeerEdgeData,
             ),
         ):
             add_dep(edge.source_node, edge.target_node)
+        elif isinstance(edge.data, DnsRecordEdgeData):
+            dst_node = target_nodes.get(edge.target_node)
+            dst_stage = _CREATE_STAGE_ORDER[dst_node.kind][0] if dst_node is not None else 0
+            # DNS records expand before ingress/auth cutover, after host/storage/workloads exist
+            if dst_stage >= _CREATE_STAGE_ORDER["pihole_dns"][0]:
+                add_dep(edge.source_node, edge.target_node)
+            else:
+                add_dep(edge.target_node, edge.source_node)
         elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
             # source depends on target (or caddy proxies to target) -> target runs before source
             add_dep(edge.target_node, edge.source_node)
@@ -950,25 +997,64 @@ def build_plan(
     before_edges = current.edge_map()
     after_edges = draft.graph.edge_map()
 
-    # Track ALL edge changes (never drop hosts_workload, manages_bmc, or depends_on mutations).
+    # Track ALL edge changes across BOTH before and after owners with endpoint risk floors
+    # (prevents edge-ID rebinding from downgrading critical spine/auth/ingress edge mutations).
     edge_changes_by_node: dict[str, list[FieldChange]] = defaultdict(list)
+    edge_risk_floor: dict[str, RiskLevel] = {}
+    critical_edge_kinds = {"ethernet", "auth_policy", "http_upstream", "dns_record", "wireguard_peer", "manages_bmc"}
     for edge_id in sorted(set(before_edges) | set(after_edges)):
         b_edge = before_edges.get(edge_id)
         a_edge = after_edges.get(edge_id)
         if b_edge == a_edge:
             continue
-        ref_edge = a_edge or b_edge
-        assert ref_edge is not None
-        owner_node_id = ref_edge.source_node
-        if owner_node_id not in after_nodes and ref_edge.target_node in after_nodes:
-            owner_node_id = ref_edge.target_node
-        edge_changes_by_node[owner_node_id].append(
-            FieldChange(
-                field=f"edge:{edge_id}",
-                before=_redact(b_edge.model_dump(mode="json")) if b_edge else None,
-                after=_redact(a_edge.model_dump(mode="json")) if a_edge else None,
-            )
+        endpoints = {
+            nid for edge in (b_edge, a_edge) if edge is not None for nid in (edge.source_node, edge.target_node)
+        }
+        floor: RiskLevel = "medium"
+        for nid in endpoints:
+            for snap in (before_nodes.get(nid), after_nodes.get(nid)):
+                if snap is None:
+                    continue
+                if (
+                    snap.kind in _SPINE_KINDS
+                    or snap.control_plane_role in {"hub", "operator", "critical_path"}
+                    or snap.id in cut_set
+                ):
+                    floor = "control_plane_critical"
+                elif _RISK_RANK["high"] > _RISK_RANK[floor] and (
+                    (isinstance(snap.config, AppServiceConfig) and not snap.config.controllable)
+                    or snap.kind in {"truenas_blade", "ipmi_bmc"}
+                ):
+                    floor = "high"
+        if _RISK_RANK["high"] > _RISK_RANK[floor] and any(
+            edge is not None and edge.data.kind in critical_edge_kinds for edge in (b_edge, a_edge)
+        ):
+            floor = "high"
+
+        owners: list[str] = []
+        for edge in (b_edge, a_edge):
+            if edge is None:
+                continue
+            owner = edge.source_node
+            if owner not in after_nodes and edge.target_node in after_nodes:
+                owner = edge.target_node
+            if owner in after_nodes and owner not in owners:
+                owners.append(owner)
+        if not owners:
+            ref_edge = a_edge or b_edge
+            assert ref_edge is not None
+            owners.append(ref_edge.source_node)
+
+        change = FieldChange(
+            field=f"edge:{edge_id}",
+            before=_redact(b_edge.model_dump(mode="json")) if b_edge else None,
+            after=_redact(a_edge.model_dump(mode="json")) if a_edge else None,
         )
+        for owner_node_id in owners:
+            edge_changes_by_node[owner_node_id].append(change)
+            prior = edge_risk_floor.get(owner_node_id)
+            if prior is None or _RISK_RANK[floor] > _RISK_RANK[prior]:
+                edge_risk_floor[owner_node_id] = floor
 
     steps_by_node: dict[str, PlanStep] = {}
 
@@ -982,6 +1068,7 @@ def build_plan(
                 "create",
                 [FieldChange(field="node", before=None, after=after.id), *edge_changes_by_node.get(node_id, [])],
                 cut_set,
+                risk_floor=edge_risk_floor.get(node_id),
             )
             steps_by_node[node_id] = step
             continue
@@ -1001,7 +1088,9 @@ def build_plan(
             diff_keys = {k for k in set(before_cfg) | set(after_cfg) if before_cfg.get(k) != after_cfg.get(k)}
             if diff_keys == {"enabled"}:
                 operation = "start" if after.config.enabled else "stop"
-        steps_by_node[node_id] = _step_for(before, after, operation, changes, cut_set)
+        steps_by_node[node_id] = _step_for(
+            before, after, operation, changes, cut_set, risk_floor=edge_risk_floor.get(node_id)
+        )
 
     for node_id in sorted(before_nodes):
         if node_id in after_nodes:
@@ -1123,8 +1212,7 @@ def build_plan(
         if _RISK_RANK[step.risk] > _RISK_RANK[highest]:
             highest = step.risk
 
-    canonical = json.dumps(draft.graph.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    topo_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    topo_hash = canonical_topology_hash(draft.graph)
     plan_id = f"plan-{draft.draft_id}-{topo_hash[:8]}"
     blocked = any(diag.severity == "error" for diag in diagnostics)
 

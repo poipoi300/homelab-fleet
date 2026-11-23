@@ -226,7 +226,13 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     )
                 token_hash = await self._verify_approval(request.approval_token, plan)
 
-            committed = await self._topology.commit_draft(draft.draft_id, approval_token_hash=token_hash)
+            committed = await self._topology.commit_draft(
+                draft.draft_id,
+                expected_graph=draft.graph,
+                expected_topology_hash=plan.topology_hash,
+                approval_token_hash=token_hash,
+                approval_plan_id=plan.plan_id,
+            )
 
             steps = len(all_steps)
             self._applied_count += 1

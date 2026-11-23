@@ -10,6 +10,7 @@ from pydantic import JsonValue
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("wireguard-private-key", re.compile(r"(?im)^\s*PrivateKey\s*=\s*\S+")),
+    ("url-embedded-credentials", re.compile(r"(?i)\bhttps?://[^/\s:@]+:[^/\s@]+@")),
     ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}")),
     ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
     ("xai-key", re.compile(r"\bxai-[A-Za-z0-9_-]{16,}")),
@@ -21,14 +22,15 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "inline-secret-assignment",
         re.compile(
-            r"(?im)(?:^|[\s{,])[\"']?([a-z0-9_-]*?(?:password|passwd|private[_-]?key|api[_-]?key|"
-            r"api[_-]?token|client[_-]?secret|jwt[_-]?secret|master[_-]?key|auth[_-]?token|"
-            r"access[_-]?token|secret[_-]?key|webpassword|credential|bearer))[\"']?\s*[:=]\s*[\"']?([^\s\"',}]+)",
+            r"(?im)(?:^|[\s{,&?;])[\"']?([a-z0-9_.-]*?(?:password|passwd|private[_-]?key|api[_-]?key|"
+            r"token|secret|credentials?|bearer|master[_-]?key|webpassword))[\"']?\s*[:=]\s*[\"']?([^\s\"',}&;]+)",
         ),
     ),
 )
 
-_LOCKED_ACCOUNT_LITERALS: frozenset[str] = frozenset({"!", "*", "!!", "[REDACTED]"})
+_NON_SECRET_ASSIGNMENT_LITERALS: frozenset[str] = frozenset(
+    {"!", "*", "!!", "[REDACTED]", "{", "[", "null", "None", "true", "false", "True", "False"}
+)
 
 _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
@@ -43,7 +45,7 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "bearer",
 )
 
-_SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid", "onetimetoken", "approvaltokenid"})
+_SAFE_TOKEN_META_KEYS: frozenset[str] = frozenset({"tokenid", "enrollmenttokenid", "approvaltokenid", "secretref"})
 
 _SECRET_REF_PROVIDERS: frozenset[str] = frozenset({"bitwarden", "onepassword", "keyring", "env"})
 
@@ -55,9 +57,9 @@ def _normalize_key(key: str) -> str:
 def is_sensitive_key(key: str) -> bool:
     """Return True when a field/dict key name denotes a credential or secret (case/camelCase/hyphen-insensitive)."""
     norm = _normalize_key(key)
-    if not norm or norm in _SAFE_TOKEN_META_KEYS:
+    if not norm or norm in _SAFE_TOKEN_META_KEYS or norm.endswith("tokenid"):
         return False
-    if norm == "token" or (norm.endswith("token") and not norm.endswith("tokenid")):
+    if norm == "token" or norm.endswith("token"):
         return True
     return any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS)
 
@@ -72,14 +74,21 @@ def is_secret_ref_dict(value: object) -> bool:
     )
 
 
-def find_secret_violation(text: str) -> str | None:
+def find_secret_violation(text: str, *, allow_keys: frozenset[str] = frozenset()) -> str | None:
     """Return the first matching secret rule name if `text` looks like raw secret material."""
+    allowed_norm = {_normalize_key(key) for key in allow_keys}
     for label, pattern in _SECRET_VALUE_PATTERNS:
         for match in pattern.finditer(text):
             if label == "inline-secret-assignment":
                 key_name = match.group(1)
                 val = match.group(2)
-                if _normalize_key(key_name) in _SAFE_TOKEN_META_KEYS or val in _LOCKED_ACCOUNT_LITERALS:
+                norm_key = _normalize_key(key_name)
+                if (
+                    norm_key in _SAFE_TOKEN_META_KEYS
+                    or norm_key.endswith("tokenid")
+                    or norm_key in allowed_norm
+                    or val in _NON_SECRET_ASSIGNMENT_LITERALS
+                ):
                     continue
             return label
     return None
@@ -88,20 +97,21 @@ def find_secret_violation(text: str) -> str | None:
 def assert_no_inline_secrets(value: Any, path: str = "value", *, allow_keys: frozenset[str] = frozenset()) -> None:
     """Recursively reject raw secret values and sensitive plaintext keys in structured data."""
     if is_secret_ref_dict(value):
-        hit = find_secret_violation(value["ref"])
+        hit = find_secret_violation(value["ref"], allow_keys=allow_keys)
         if hit is not None:
             raise ValueError(f"{path}.ref must hold a SecretRef lookup key, not raw secret material ({hit})")
         return
     if isinstance(value, str):
-        hit = find_secret_violation(value)
+        hit = find_secret_violation(value, allow_keys=allow_keys)
         if hit is not None:
             raise ValueError(f"{path} contains raw secret material ({hit}); use a SecretRef instead")
         return
     if isinstance(value, dict):
+        allowed_norm = {_normalize_key(key) for key in allow_keys}
         for key, item in value.items():
             key_str = str(key)
             child_path = f"{path}.{key_str}" if path else key_str
-            if key_str in allow_keys:
+            if key_str in allow_keys or _normalize_key(key_str) in allowed_norm:
                 continue
             if is_sensitive_key(key_str) and not is_secret_ref_dict(item):
                 if item is not None:

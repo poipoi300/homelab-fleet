@@ -38,6 +38,19 @@ class BundleSecurityError(ValueError):
     """Raised when a provisioning bundle would leak long-lived secret material."""
 
 
+def validate_hub_url(value: str) -> str:
+    """Validate an HTTPS hub URL (or loopback HTTP for local development/testing)."""
+    validate_no_control_chars(value, "hub_url")
+    trimmed = value.rstrip("/")
+    match = _HUB_URL_RE.fullmatch(trimmed)
+    if not match:
+        raise ValueError(f"invalid hub_url {value!r}")
+    scheme, host = match.group(1), match.group(2)
+    if scheme == "http" and host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("hub_url must use https:// (or loopback http:// for local testing)")
+    return trimmed
+
+
 class EnrollmentTicket(BaseModel):
     """Short-lived, single-use, node-bound bootstrap credential placed on USB media."""
 
@@ -53,15 +66,7 @@ class EnrollmentTicket(BaseModel):
     @field_validator("hub_url")
     @classmethod
     def _check_hub_url(cls, value: str) -> str:
-        validate_no_control_chars(value, "hub_url")
-        trimmed = value.rstrip("/")
-        match = _HUB_URL_RE.fullmatch(trimmed)
-        if not match:
-            raise ValueError(f"invalid hub_url {value!r}")
-        scheme, host = match.group(1), match.group(2)
-        if scheme == "http" and host not in {"127.0.0.1", "localhost"}:
-            raise ValueError("hub_url must use https:// (or loopback http:// for local testing)")
-        return trimmed
+        return validate_hub_url(value)
 
 
 class ProvisioningBundle(BaseModel):
@@ -132,7 +137,12 @@ class BundleRequest(BaseModel):
 def scan_bundle_for_secrets(files: dict[str, str]) -> None:
     """Abort if any generated file contains private keys, passwords, or long-lived secret material."""
     for path, content in sorted(files.items()):
-        hit = find_secret_violation(content)
+        allowed = (
+            frozenset({"one_time_token"})
+            if path in {"enrollment.json", "bootstrap/install.sh", "bootstrap/register-blade.sh"}
+            else frozenset()
+        )
+        hit = find_secret_violation(content, allow_keys=allowed)
         if hit is not None:
             raise BundleSecurityError(f"refusing to emit USB bundle: {path!r} matched secret rule {hit!r}")
         if path.endswith(".json"):
@@ -140,7 +150,6 @@ def scan_bundle_for_secrets(files: dict[str, str]) -> None:
                 parsed = json.loads(content)
             except json.JSONDecodeError:
                 continue
-            allowed = frozenset({"one_time_token"}) if path == "enrollment.json" else frozenset()
             try:
                 assert_no_inline_secrets(parsed, path, allow_keys=allowed)
             except ValueError as error:

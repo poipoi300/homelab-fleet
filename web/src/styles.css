@@ -9,6 +9,7 @@
     --fleet-border: #e2e8f0;
     --fleet-text: #0f172a;
     --fleet-muted: #475569;
+    --fleet-accent: #0284c7;
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
@@ -20,6 +21,7 @@
     --fleet-border: #27272a;
     --fleet-text: #f4f4f5;
     --fleet-muted: #a1a1aa;
+    --fleet-accent: #38bdf8;
   }
 
   :root[data-theme="light"] {
@@ -29,11 +31,27 @@
     --fleet-border: #e2e8f0;
     --fleet-text: #0f172a;
     --fleet-muted: #475569;
+    --fleet-accent: #0284c7;
   }
 
   body {
     background-color: var(--fleet-bg);
     color: var(--fleet-text);
+    caret-color: var(--fleet-accent);
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--fleet-accent) 26%, transparent);
+    color: var(--fleet-text);
+  }
+
+  :where(a, button, input, select, textarea):focus-visible {
+    outline: 2px solid var(--fleet-accent);
+    outline-offset: 2px;
+  }
+
+  a {
+    text-underline-offset: 3px;
   }
 
   .figures {

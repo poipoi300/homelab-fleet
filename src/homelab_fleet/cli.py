@@ -87,16 +87,17 @@ async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> in
         await runtime.stop()
 
 
-async def _run_approve(draft_id: str, issued_by: str, data_dir: Path | None) -> int:
+async def _run_approve(draft_id: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     await runtime.start()
     try:
+        actor = getpass.getuser()
         receipt = await runtime.invoke(
             "planner",
             "mint-approval",
             {"draft_id": draft_id},
-            actor=issued_by,
+            actor=actor,
             channel="cli",
             tier="full_operator",
         )
@@ -169,7 +170,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     approve_cmd = sub.add_parser("approve", help="Mint an interactive single-use human approval token for a draft.")
     approve_cmd.add_argument("--draft-id", required=True)
-    approve_cmd.add_argument("--issued-by", default=getpass.getuser())
 
     apply_cmd = sub.add_parser("apply", help="Apply a staged draft through preflight and approval gates.")
     apply_cmd.add_argument("--draft-id", required=True)
@@ -194,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "plan":
         return asyncio.run(_run_plan(args.draft_id, args.format, args.data_dir))
     if args.command == "approve":
-        return asyncio.run(_run_approve(args.draft_id, args.issued_by, args.data_dir))
+        return asyncio.run(_run_approve(args.draft_id, args.data_dir))
     if args.command == "apply":
         return asyncio.run(_run_apply(args.draft_id, args.approval_token, args.actor, args.data_dir))
     if args.command == "mcp":

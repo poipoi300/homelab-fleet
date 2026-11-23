@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ServiceDescriptor } from "@/api/client";
 import { SchemaForm } from "@/schema/SchemaForm";
 import type { JsonSchema } from "@/schema/schema";
@@ -17,8 +17,21 @@ export function SettingsView({
     return props && Object.keys(props).length > 0;
   });
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>(configs);
+  const dirtyRef = useRef<Set<string>>(new Set());
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const [serviceId, value] of Object.entries(configs)) {
+        if (!dirtyRef.current.has(serviceId)) {
+          next[serviceId] = value;
+        }
+      }
+      return next;
+    });
+  }, [configs]);
 
   return (
     <section className="mx-auto flex w-full max-w-3xl flex-col gap-6">
@@ -53,7 +66,10 @@ export function SettingsView({
               event.preventDefault();
               setError(null);
               void onSave(desc.id, current)
-                .then(() => setStatus(`Saved ${desc.title} settings.`))
+                .then(() => {
+                  dirtyRef.current.delete(desc.id);
+                  setStatus(`Saved ${desc.title} settings.`);
+                })
                 .catch((err: unknown) => {
                   setStatus(null);
                   setError(`Failed to save ${desc.title}: ${String(err)}`);
@@ -70,7 +86,10 @@ export function SettingsView({
             <SchemaForm
               schema={desc.config_schema as JsonSchema}
               value={current}
-              onChange={(next) => setDrafts((prev) => ({ ...prev, [desc.id]: next }))}
+              onChange={(next) => {
+                dirtyRef.current.add(desc.id);
+                setDrafts((prev) => ({ ...prev, [desc.id]: next }));
+              }}
             />
             <button
               type="submit"

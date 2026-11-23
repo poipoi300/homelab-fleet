@@ -22,6 +22,7 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.services.inventory import InventoryService
+from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
@@ -103,9 +104,11 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         runtime: Runtime,
         topology: TopologyService,
         inventory: InventoryService | None = None,
+        profiles: ProfilesService | None = None,
     ) -> None:
         super().__init__(runtime)
         self._topology = topology
+        self._profiles = profiles
         self._observations: dict[str, NodeObservation] = {}
         topology.listen(self._rebuild)
         if inventory is not None:
@@ -270,6 +273,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
     async def toggle_service(self, request: ToggleServiceInput) -> ServiceCard:
         """Start or stop a controllable non-critical app service via full `build_plan` preflight."""
         await self._topology.reload_from_db()
+        if self._profiles is not None:
+            await self._profiles.reload_from_db()
         graph = self._topology.committed
         node = graph.node_map().get(request.node_id)
         if node is None:
@@ -278,6 +283,12 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             raise ActionError(f"node {request.node_id!r} is not a toggleable app_service", status=400)
         if not node.config.controllable:
             raise ActionError(f"service {request.node_id!r} is marked non-controllable", status=403)
+        if node.config.enabled == request.enabled:
+            self._rebuild(graph)
+            for card in self.state.cards:
+                if card.node_id == node.id:
+                    return card
+            raise ActionError(f"card for {node.id!r} unavailable", status=404)
 
         updated_node = node.model_copy(update={"config": node.config.model_copy(update={"enabled": request.enabled})})
         next_nodes = [updated_node if item.id == node.id else item for item in graph.nodes]
@@ -288,7 +299,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             nodes=next_nodes,
             edges=graph.edges,
         )
-        draft_id = f"toggle-{node.id}-{int(time.time())}"
+        draft_id = f"toggle-{node.id}-{int(time.time() * 1000)}"
         draft = Draft(
             draft_id=draft_id,
             title=f"{'Enable' if request.enabled else 'Disable'} {node.label}",
@@ -297,7 +308,12 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             created_at=time.time(),
             graph=next_graph,
         )
-        plan = build_plan(graph, draft)
+        plan = build_plan(
+            graph,
+            draft,
+            profiles=self._profiles.profiles_map() if self._profiles is not None else None,
+            mixins=self._profiles.mixins_map() if self._profiles is not None else None,
+        )
         if plan.blocked:
             errors = [diag.code for diag in plan.diagnostics if diag.severity == "error"]
             raise ActionError(f"cannot toggle {node.id!r}: blocked by {', '.join(errors)}", status=409)
@@ -308,7 +324,16 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             )
 
         await self._topology.save_draft(draft)
-        await self._topology.commit_draft(draft_id)
+        try:
+            await self._topology.commit_draft(
+                draft_id,
+                expected_graph=draft.graph,
+                expected_topology_hash=plan.topology_hash,
+            )
+        except ActionError:
+            await self.runtime.db.kv_delete("drafts", draft_id)
+            await self._topology.reload_from_db()
+            raise
         self.publish(ServiceToggled(node_id=node.id, enabled=request.enabled))
         for card in self.state.cards:
             if card.node_id == node.id:

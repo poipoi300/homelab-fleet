@@ -157,13 +157,27 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         self._drafts = {key: Draft.model_validate(value) for key, value in raw_drafts.items()}
         self._publish()
 
-    async def save_draft(self, draft: Draft) -> Draft:
+    async def save_draft(self, draft: Draft, *, update_only: bool = False) -> Draft:
+        if update_only:
+            existed = await self.runtime.db.update_draft_if_exists(draft.draft_id, draft.model_dump(mode="json"))
+            if not existed:
+                await self.reload_from_db()
+                raise ActionError(f"draft {draft.draft_id!r} was committed or deleted concurrently", status=409)
+        else:
+            await self.runtime.db.kv_put("drafts", draft.draft_id, draft.model_dump(mode="json"))
         self._drafts[draft.draft_id] = draft
-        await self.runtime.db.kv_put("drafts", draft.draft_id, draft.model_dump(mode="json"))
         self._publish()
         return draft
 
-    async def commit_draft(self, draft_id: str, *, approval_token_hash: str | None = None) -> TopologyGraph:
+    async def commit_draft(
+        self,
+        draft_id: str,
+        *,
+        expected_graph: TopologyGraph | None = None,
+        expected_topology_hash: str | None = None,
+        approval_token_hash: str | None = None,
+        approval_plan_id: str | None = None,
+    ) -> TopologyGraph:
         await self.reload_from_db()
         draft = self.get_draft(draft_id)
         if draft.base_revision != self._committed.revision:
@@ -172,13 +186,17 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
                 f"but committed revision is {self._committed.revision}",
                 status=409,
             )
-        next_graph = draft.graph.model_copy(update={"revision": self._committed.revision + 1})
+        graph_to_commit = expected_graph if expected_graph is not None else draft.graph
+        next_graph = graph_to_commit.model_copy(update={"revision": self._committed.revision + 1})
         try:
             await self.runtime.db.commit_topology_atomic(
                 expected_revision=draft.base_revision,
                 next_graph_json=next_graph.model_dump_json(),
                 draft_id=draft_id,
+                expected_draft_hash=expected_topology_hash,
                 approval_token_hash=approval_token_hash,
+                approval_plan_id=approval_plan_id,
+                approval_topology_hash=expected_topology_hash,
                 now=time.time(),
             )
         except TopologyConflictError as error:
@@ -229,7 +247,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             )
         except ValidationError as error:
             raise ActionError(f"invalid topology after node upsert: {error}", status=422) from error
-        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}))
+        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}), update_only=True)
 
     @action(title="Delete node from draft", min_tier="plan_only")
     async def delete_node(self, request: DeleteNodeInput) -> Draft:
@@ -254,7 +272,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             )
         except ValidationError as error:
             raise ActionError(f"cannot delete node {request.node_id!r}: {error}", status=422) from error
-        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}))
+        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}), update_only=True)
 
     @action(title="Upsert edge in draft", min_tier="plan_only")
     async def upsert_edge(self, request: UpsertEdgeInput) -> Draft:
@@ -273,7 +291,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             )
         except ValidationError as error:
             raise ActionError(f"invalid topology after edge upsert: {error}", status=422) from error
-        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}))
+        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}), update_only=True)
 
     @action(title="Delete edge from draft", min_tier="plan_only")
     async def delete_edge(self, request: DeleteEdgeInput) -> Draft:
@@ -293,7 +311,7 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             )
         except ValidationError as error:
             raise ActionError(f"cannot delete edge {request.edge_id!r}: {error}", status=422) from error
-        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}))
+        return await self.save_draft(draft.model_copy(update={"graph": updated_graph}), update_only=True)
 
     @action(title="Delete draft", min_tier="plan_only")
     async def delete_draft(self, request: DraftRef) -> TopologyState:

@@ -48,6 +48,13 @@ class AuditService(Service[AuditConfig, AuditState]):
         self._recent = [entry, *self._recent][: self.config.default_limit]
         self.set_state(AuditState(recent=list(self._recent)))
 
+    async def reload_from_db(self) -> None:
+        """Reload recent audit entries from SQLite so cross-process CLI/MCP rows stream live."""
+        entries = await self.runtime.db.list_audit(self.config.default_limit)
+        if entries != self._recent:
+            self._recent = entries
+            self.set_state(AuditState(recent=list(self._recent)))
+
     @override
     async def start(self) -> None:
         self._recent = await self.runtime.db.list_audit(self.config.default_limit)

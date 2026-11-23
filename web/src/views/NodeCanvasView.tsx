@@ -1,12 +1,24 @@
 import { useMemo, useState } from "react";
-import type { Draft, DriverDescriptor, FleetNode, TopologyEdge } from "@/api/client";
+import type { Draft, DriverDescriptor, FleetNode, SocketSpec, TopologyEdge } from "@/api/client";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView, StatusBadge } from "@/schema/SchemaView";
 import type { JsonSchema } from "@/schema/schema";
 
 type LayerFilter = "all" | "physical" | "network" | "apps";
+type EdgeKind = TopologyEdge["data"]["kind"];
 
-const EDGE_LAYER: Record<string, Exclude<LayerFilter, "all">> = {
+const EDGE_KINDS: readonly EdgeKind[] = [
+  "ethernet",
+  "manages_bmc",
+  "dns_record",
+  "http_upstream",
+  "auth_policy",
+  "wireguard_peer",
+  "hosts_workload",
+  "depends_on",
+];
+
+const EDGE_LAYER: Record<EdgeKind, Exclude<LayerFilter, "all">> = {
   ethernet: "physical",
   manages_bmc: "physical",
   dns_record: "network",
@@ -17,6 +29,18 @@ const EDGE_LAYER: Record<string, Exclude<LayerFilter, "all">> = {
   depends_on: "apps",
 };
 
+function findSocket(
+  driverMap: Map<string, DriverDescriptor>,
+  node: FleetNode | undefined,
+  kind: EdgeKind,
+  direction: SocketSpec["direction"],
+): string | null {
+  if (!node) return null;
+  const drv = driverMap.get(node.config.kind);
+  const match = drv?.sockets.find((sock) => sock.kind === kind && sock.direction === direction);
+  return match?.id ?? null;
+}
+
 export function NodeCanvasView({
   nodes,
   edges,
@@ -24,6 +48,7 @@ export function NodeCanvasView({
   drivers,
   onSaveNodeToDraft,
   onSaveEdgeToDraft,
+  onDeleteEdgeFromDraft,
 }: {
   nodes: FleetNode[];
   edges: TopologyEdge[];
@@ -31,6 +56,7 @@ export function NodeCanvasView({
   drivers: DriverDescriptor[];
   onSaveNodeToDraft?: (draftId: string, node: FleetNode) => Promise<void>;
   onSaveEdgeToDraft?: (draftId: string, edge: TopologyEdge) => Promise<void>;
+  onDeleteEdgeFromDraft?: (draftId: string, edgeId: string) => Promise<void>;
 }) {
   const [layer, setLayer] = useState<LayerFilter>("all");
   const [activeDraftId, setActiveDraftId] = useState<string>("committed");
@@ -39,14 +65,14 @@ export function NodeCanvasView({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Typed edge editor state for drafts
+  // Full 8-kind typed edge editor state for drafts
   const [edgeId, setEdgeId] = useState("");
   const [edgeSourceNode, setEdgeSourceNode] = useState("");
   const [edgeTargetNode, setEdgeTargetNode] = useState("");
-  const [edgeKind, setEdgeKind] = useState<"depends_on" | "hosts_workload" | "ethernet">(
-    "depends_on",
-  );
+  const [edgeKind, setEdgeKind] = useState<EdgeKind>("depends_on");
   const [edgeSwitchPort, setEdgeSwitchPort] = useState("12");
+  const [edgeHostOrFqdn, setEdgeHostOrFqdn] = useState("app.home.arpa");
+  const [edgeUpstreamPort, setEdgeUpstreamPort] = useState("8000");
 
   const activeDraft = useMemo(
     () => drafts.find((item) => item.draft_id === activeDraftId) ?? null,
@@ -70,6 +96,15 @@ export function NodeCanvasView({
     [drivers],
   );
   const selectedDriver = selected ? (driverMap.get(selected.config.kind) ?? null) : null;
+  const selectedEdges = useMemo(
+    () =>
+      selected
+        ? activeEdges.filter(
+            (edge) => edge.source_node === selected.id || edge.target_node === selected.id,
+          )
+        : [],
+    [activeEdges, selected],
+  );
 
   const selectNode = (node: FleetNode) => {
     setSelectedId(node.id);
@@ -80,43 +115,69 @@ export function NodeCanvasView({
 
   const buildTypedEdge = (): TopologyEdge | null => {
     const id = edgeId.trim();
-    const src = edgeSourceNode || activeNodes[0]?.id || "";
-    const dst = edgeTargetNode || activeNodes[1]?.id || "";
-    if (!id || !src || !dst || src === dst) return null;
-    if (edgeKind === "ethernet") {
-      return {
-        id,
-        source_node: src,
-        source_socket: "ports",
-        target_node: dst,
-        target_socket: "nic",
-        data: {
-          kind: "ethernet",
-          switch_port: Number.parseInt(edgeSwitchPort, 10) || 1,
-          vlan_id: 1,
-          trunk_vlans: [],
-          poe: false,
-          speed_mbps: 1000,
-        },
-      };
-    }
-    if (edgeKind === "hosts_workload") {
-      return {
-        id,
-        source_node: src,
-        source_socket: "workloads",
-        target_node: dst,
-        target_socket: "hosted-on",
-        data: { kind: "hosts_workload", isolation: "native" },
-      };
-    }
+    const srcId = edgeSourceNode || activeNodes[0]?.id || "";
+    const dstId = edgeTargetNode || activeNodes[1]?.id || "";
+    if (!id || !srcId || !dstId || srcId === dstId) return null;
+    const srcNode = nodeMap.get(srcId);
+    const dstNode = nodeMap.get(dstId);
+    const srcSocket = findSocket(driverMap, srcNode, edgeKind, "out");
+    const dstSocket = findSocket(driverMap, dstNode, edgeKind, "in");
+    const fallbackSockets: Record<EdgeKind, [string, string]> = {
+      ethernet: ["ports", dstNode?.config.kind === "gateway" ? "lan-uplink" : "nic"],
+      manages_bmc: ["manages", "bmc"],
+      dns_record: ["records", "dns-target"],
+      http_upstream: ["upstreams", "http-in"],
+      auth_policy: ["policies", "auth"],
+      wireguard_peer: ["peers", "wg-client"],
+      hosts_workload: ["workloads", "hosted-on"],
+      depends_on: ["depends", "dep-in"],
+    };
+    const [defaultSrc, defaultDst] = fallbackSockets[edgeKind];
+    const source_socket = srcSocket ?? defaultSrc;
+    const target_socket = dstSocket ?? defaultDst;
+
+    const host = edgeHostOrFqdn.trim() || "app.home.arpa";
+    const dataMap: Record<EdgeKind, TopologyEdge["data"]> = {
+      ethernet: {
+        kind: "ethernet",
+        switch_port: Number.parseInt(edgeSwitchPort, 10) || 1,
+        vlan_id: 1,
+        trunk_vlans: [],
+        poe: false,
+        speed_mbps: 1000,
+      },
+      manages_bmc: { kind: "manages_bmc", channel: "lanplus" },
+      dns_record: { kind: "dns_record", fqdn: host, record_type: "A", target_ip: null },
+      http_upstream: {
+        kind: "http_upstream",
+        hostname: host,
+        upstream_port: Number.parseInt(edgeUpstreamPort, 10) || 8000,
+        tls_upstream: false,
+        websocket: false,
+        auth_required: true,
+      },
+      auth_policy: {
+        kind: "auth_policy",
+        domain_pattern: host,
+        policy: "two_factor",
+        justification: null,
+      },
+      wireguard_peer: {
+        kind: "wireguard_peer",
+        allowed_ips: ["10.8.0.10/32"],
+        keepalive_s: 25,
+      },
+      hosts_workload: { kind: "hosts_workload", isolation: "native" },
+      depends_on: { kind: "depends_on", hard: true },
+    };
+
     return {
       id,
-      source_node: src,
-      source_socket: "depends",
-      target_node: dst,
-      target_socket: "dep-in",
-      data: { kind: "depends_on", hard: true },
+      source_node: srcId,
+      source_socket,
+      target_node: dstId,
+      target_socket,
+      data: dataMap[edgeKind],
     };
   };
 
@@ -346,6 +407,42 @@ export function NodeCanvasView({
                   </div>
                 </>
               ) : null}
+
+              {activeDraft && onDeleteEdgeFromDraft && selectedEdges.length > 0 ? (
+                <div className="flex flex-col gap-1.5 border-t border-slate-200 pt-3 dark:border-zinc-800">
+                  <h3 className="text-xs font-semibold text-slate-800 dark:text-zinc-200">
+                    Connected Edges ({selectedEdges.length})
+                  </h3>
+                  <ul className="flex flex-col gap-1">
+                    {selectedEdges.map((edge) => (
+                      <li
+                        key={edge.id}
+                        className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] dark:border-zinc-800 dark:bg-zinc-950"
+                      >
+                        <span className="truncate font-mono text-slate-700 dark:text-zinc-300">
+                          {edge.id} ({edge.data.kind})
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Delete edge ${edge.id}`}
+                          onClick={() => {
+                            setSaveError(null);
+                            void onDeleteEdgeFromDraft(activeDraft.draft_id, edge.id)
+                              .then(() => setSaveMessage(`Deleted edge ${edge.id} from draft.`))
+                              .catch((err: unknown) => {
+                                setSaveMessage(null);
+                                setSaveError(String(err));
+                              });
+                          }}
+                          className="rounded border border-rose-300 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/60"
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
             </>
           ) : (
             <p className="text-xs text-slate-600 dark:text-zinc-400">
@@ -389,14 +486,14 @@ export function NodeCanvasView({
               <select
                 aria-label="Edge kind"
                 value={edgeKind}
-                onChange={(event) =>
-                  setEdgeKind(event.target.value as "depends_on" | "hosts_workload" | "ethernet")
-                }
+                onChange={(event) => setEdgeKind(event.target.value as EdgeKind)}
                 className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
               >
-                <option value="depends_on">depends_on</option>
-                <option value="hosts_workload">hosts_workload</option>
-                <option value="ethernet">ethernet</option>
+                {EDGE_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {kind}
+                  </option>
+                ))}
               </select>
               <div className="grid grid-cols-2 gap-1.5">
                 <select
@@ -432,6 +529,29 @@ export function NodeCanvasView({
                   max={64}
                   value={edgeSwitchPort}
                   onChange={(event) => setEdgeSwitchPort(event.target.value)}
+                  className="figures rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+              ) : null}
+              {edgeKind === "dns_record" ||
+              edgeKind === "http_upstream" ||
+              edgeKind === "auth_policy" ? (
+                <input
+                  type="text"
+                  aria-label="Edge hostname or pattern"
+                  placeholder="app.home.arpa"
+                  value={edgeHostOrFqdn}
+                  onChange={(event) => setEdgeHostOrFqdn(event.target.value)}
+                  className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 font-mono text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+              ) : null}
+              {edgeKind === "http_upstream" ? (
+                <input
+                  type="number"
+                  aria-label="HTTP upstream port"
+                  min={1}
+                  max={65535}
+                  value={edgeUpstreamPort}
+                  onChange={(event) => setEdgeUpstreamPort(event.target.value)}
                   className="figures rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               ) : null}

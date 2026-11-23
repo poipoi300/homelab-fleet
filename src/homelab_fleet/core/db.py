@@ -1,8 +1,9 @@
-"""SQLite WAL state store with serialized writes, numbered migrations, and audit log."""
+"""SQLite WAL state store with serialized writes, atomic CAS transactions, data_version polling, and audit log."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import time
@@ -17,11 +18,11 @@ SqlParams = Sequence[Any] | dict[str, Any]
 
 
 class TopologyConflictError(Exception):
-    """Raised when an atomic topology commit finds a newer committed revision in SQLite."""
+    """Raised when an atomic topology commit detects a stale revision or concurrent draft edit."""
 
 
 class ApprovalConsumedError(Exception):
-    """Raised when an approval token was already consumed inside an atomic commit."""
+    """Raised when an approval token was already consumed or mismatched inside an atomic commit."""
 
 
 class EnrollmentError(Exception):
@@ -92,6 +93,11 @@ MIGRATIONS: tuple[str, ...] = (
 )
 
 
+def _canonical_graph_hash(graph_dict: object) -> str:
+    canonical = json.dumps(graph_dict, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
 class Database:
     """One aiosqlite connection in WAL mode with serialized writes and explicit BEGIN IMMEDIATE transactions."""
 
@@ -134,6 +140,11 @@ class Database:
     async def close(self) -> None:
         await self._connection.close()
 
+    async def data_version(self) -> int:
+        """Return SQLite `PRAGMA data_version`, which increments whenever another process commits."""
+        row = await self.fetch_one("PRAGMA data_version")
+        return int(row[0]) if row is not None else 0
+
     async def execute(self, sql: str, params: SqlParams = ()) -> int:
         async with self._writing:
             cursor = await self._connection.execute(sql, params)
@@ -174,6 +185,14 @@ class Database:
             (namespace, key, json.dumps(value), time.time()),
         )
 
+    async def update_draft_if_exists(self, draft_id: str, value: JsonValue) -> bool:
+        """Update an existing draft row atomically without resurrecting a committed/deleted draft."""
+        updated = await self.execute_rowcount(
+            "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = 'drafts' AND key = ?",
+            (json.dumps(value), time.time(), draft_id),
+        )
+        return updated == 1
+
     async def kv_delete(self, namespace: str, key: str) -> None:
         await self.execute("DELETE FROM kv WHERE namespace = ? AND key = ?", (namespace, key))
 
@@ -187,10 +206,13 @@ class Database:
         expected_revision: int,
         next_graph_json: str,
         draft_id: str | None,
-        approval_token_hash: str | None,
+        expected_draft_hash: str | None = None,
+        approval_token_hash: str | None = None,
+        approval_plan_id: str | None = None,
+        approval_topology_hash: str | None = None,
         now: float,
     ) -> int:
-        """Atomically compare-and-swap committed topology, delete the draft, and burn any approval token."""
+        """Atomically verify revision + stored draft hash, burn approval token, commit graph, and delete draft."""
         async with self._writing:
             await self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -203,13 +225,35 @@ class Database:
                     raise TopologyConflictError(
                         f"committed topology is at revision {stored_rev}, expected {expected_revision}"
                     )
+                if draft_id is not None and expected_draft_hash is not None:
+                    async with self._connection.execute(
+                        "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",
+                        (draft_id,),
+                    ) as draft_cursor:
+                        draft_row = await draft_cursor.fetchone()
+                    if draft_row is None:
+                        raise TopologyConflictError(f"draft {draft_id!r} was removed or already committed")
+                    stored_draft = json.loads(draft_row["value"])
+                    stored_hash = _canonical_graph_hash(stored_draft.get("graph", {}))
+                    if stored_hash != expected_draft_hash:
+                        raise TopologyConflictError(
+                            f"draft {draft_id!r} changed concurrently after planning "
+                            f"(expected hash {expected_draft_hash}, found {stored_hash})"
+                        )
                 if approval_token_hash is not None:
-                    update_cursor = await self._connection.execute(
-                        "UPDATE approval_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
-                        (now, approval_token_hash),
-                    )
+                    if approval_plan_id is not None and approval_topology_hash is not None:
+                        update_cursor = await self._connection.execute(
+                            "UPDATE approval_tokens SET consumed_at = ? "
+                            "WHERE token_hash = ? AND plan_id = ? AND topology_hash = ? AND consumed_at IS NULL",
+                            (now, approval_token_hash, approval_plan_id, approval_topology_hash),
+                        )
+                    else:
+                        update_cursor = await self._connection.execute(
+                            "UPDATE approval_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
+                            (now, approval_token_hash),
+                        )
                     if int(update_cursor.rowcount) != 1:
-                        raise ApprovalConsumedError("approval token has already been consumed")
+                        raise ApprovalConsumedError("approval token has already been consumed or does not match plan")
                 await self._connection.execute(
                     "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
                     "ON CONFLICT (namespace, key) DO UPDATE SET "
@@ -251,6 +295,24 @@ class Database:
             except BaseException:
                 await self._connection.execute("ROLLBACK")
                 raise
+
+    async def verify_enrollment_token(self, *, token_hash: str, node_id: str, now: float) -> str:
+        """Non-destructively validate an enrollment token before resolving profile state."""
+        row = await self.fetch_one(
+            "SELECT token_id, node_id, expires_at, consumed_at, revoked_at FROM enrollment_tokens WHERE token_hash = ?",
+            (token_hash,),
+        )
+        if row is None:
+            raise EnrollmentError("invalid enrollment token", status=403)
+        if str(row["node_id"]) != node_id:
+            raise EnrollmentError("enrollment token is bound to a different node", status=403)
+        if row["revoked_at"] is not None:
+            raise EnrollmentError("enrollment token has been revoked", status=403)
+        if row["consumed_at"] is not None:
+            raise EnrollmentError("enrollment token has already been used", status=403)
+        if float(row["expires_at"]) < now:
+            raise EnrollmentError("enrollment token has expired", status=403)
+        return str(row["token_id"])
 
     async def consume_enrollment_atomic(
         self,

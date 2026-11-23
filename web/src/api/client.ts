@@ -59,6 +59,9 @@ export function applyStreamMessage(
   if (message.kind === "state") {
     const existing = current[message.patch.service];
     if (!existing) return { states: current, needsResync: true };
+    if (message.patch.rev <= existing.rev) {
+      return { states: current, needsResync: false };
+    }
     if (message.patch.rev !== existing.rev + 1) {
       return { states: current, needsResync: true };
     }

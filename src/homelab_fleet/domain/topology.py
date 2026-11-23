@@ -160,7 +160,10 @@ class GatewayConfig(BaseModel):
     @field_validator("lan_cidr")
     @classmethod
     def _check_cidr(cls, value: str) -> str:
-        return validate_cidr(value)
+        net = ipaddress.ip_network(value, strict=False)
+        if net.prefixlen == 0:
+            raise ValueError("lan_cidr cannot be a default route (/0)")
+        return str(net)
 
 
 class UniFiSwitchConfig(BaseModel):
@@ -182,7 +185,9 @@ class UniFiSwitchConfig(BaseModel):
     @field_validator("controller_url", "site")
     @classmethod
     def _check_text(cls, value: str) -> str:
-        return validate_no_control_chars(value)
+        cleaned = validate_no_control_chars(value)
+        assert_no_inline_secrets(cleaned, "unifi_switch")
+        return cleaned
 
     @field_validator("vlans")
     @classmethod
@@ -274,7 +279,9 @@ class TrueNasBladeConfig(BaseModel):
     @field_validator("api_url")
     @classmethod
     def _check_api_url(cls, value: str) -> str:
-        return validate_no_control_chars(value, "api_url")
+        cleaned = validate_no_control_chars(value, "api_url")
+        assert_no_inline_secrets(cleaned, "api_url")
+        return cleaned
 
     @field_validator("management_ip")
     @classmethod
@@ -423,7 +430,9 @@ class AppServiceConfig(BaseModel):
     @field_validator("category", "bind_host", "launch_url")
     @classmethod
     def _check_text(cls, value: str) -> str:
-        return validate_no_control_chars(value)
+        cleaned = validate_no_control_chars(value)
+        assert_no_inline_secrets(cleaned, "app_service")
+        return cleaned
 
 
 class T3EnvironmentConfig(BaseModel):
@@ -715,6 +724,7 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="workloads", label="Hosted workloads", kind="hosts_workload", direction="out", layer="apps"),
         SocketSpec(id="wg-client", label="WireGuard peer", kind="wireguard_peer", direction="in", layer="network"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "truenas_blade": (
         SocketSpec(id="nic", label="Ethernet NIC", kind="ethernet", direction="in", layer="physical"),
@@ -722,6 +732,7 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="workloads", label="VMs & Apps", kind="hosts_workload", direction="out", layer="apps"),
         SocketSpec(id="http-in", label="WebUI / API", kind="http_upstream", direction="in", layer="apps"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "ipmi_bmc": (
         SocketSpec(id="nic", label="IPMI port", kind="ethernet", direction="in", layer="physical"),
@@ -739,11 +750,13 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="upstreams", label="HTTP upstreams", kind="http_upstream", direction="out", layer="apps"),
         SocketSpec(id="auth", label="Auth guard", kind="auth_policy", direction="in", layer="apps"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "authelia_auth": (
         SocketSpec(id="hosted-on", label="Hosted on", kind="hosts_workload", direction="in", layer="apps"),
         SocketSpec(id="policies", label="Auth policies", kind="auth_policy", direction="out", layer="apps"),
         SocketSpec(id="http-in", label="Portal", kind="http_upstream", direction="in", layer="apps"),
+        SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "wireguard_vpn": (
         SocketSpec(id="hosted-on", label="Hosted on", kind="hosts_workload", direction="in", layer="apps"),
@@ -834,6 +847,14 @@ class TopologyGraph(BaseModel):
             nodes_by_id[node.id] = node
             placement = node.rack_placement
             if placement is None:
+                if (
+                    isinstance(node.config, TrueNasBladeConfig)
+                    and not node.config.custom_hostname
+                    and not BLADE_HOSTNAME_RE.fullmatch(node.config.hostname)
+                ):
+                    raise ValueError(
+                        f"blade {node.id!r} must use hostname 'truenas-r{{row}}-c{{col}}' (or set custom_hostname=true)"
+                    )
                 continue
             placed_rack = racks_by_id.get(placement.rack_id)
             if placed_rack is None:
@@ -876,6 +897,7 @@ class TopologyGraph(BaseModel):
                             f"must use hostname {expected!r} (or set custom_hostname=true)"
                         )
 
+        bmc_by_target: dict[str, str] = {}
         # Cross-node reference validation (`host_node_id`, `bmc_node_id`, `target_node_id`, and cycle check)
         for node in self.nodes:
             host_ref = getattr(node.config, "host_node_id", None)
@@ -915,11 +937,13 @@ class TopologyGraph(BaseModel):
                     raise ValueError(
                         f"BMC {node.id!r} references invalid or missing target_node_id {node.config.target_node_id!r}"
                     )
-                if (
-                    isinstance(target_node.config, TrueNasBladeConfig)
-                    and target_node.config.bmc_node_id is not None
-                    and target_node.config.bmc_node_id != node.id
-                ):
+                prior_bmc = bmc_by_target.get(target_node.id)
+                if prior_bmc is not None:
+                    raise ValueError(
+                        f"target {target_node.id!r} is claimed by multiple BMCs: {prior_bmc!r} and {node.id!r}"
+                    )
+                bmc_by_target[target_node.id] = node.id
+                if isinstance(target_node.config, TrueNasBladeConfig) and target_node.config.bmc_node_id != node.id:
                     raise ValueError(
                         f"BMC {node.id!r} targets blade {target_node.id!r}, "
                         f"which points at different BMC {target_node.config.bmc_node_id!r}"
@@ -949,7 +973,7 @@ class TopologyGraph(BaseModel):
                 )
             if isinstance(edge.data, HostsWorkloadEdgeData):
                 declared_host = getattr(target.config, "host_node_id", None)
-                if isinstance(declared_host, str) and declared_host != edge.source_node:
+                if not isinstance(declared_host, str) or declared_host != edge.source_node:
                     raise ValueError(
                         f"edge {edge.id!r}: hosts_workload source {edge.source_node!r} conflicts with "
                         f"{target.id!r}.host_node_id {declared_host!r}"

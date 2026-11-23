@@ -18,6 +18,7 @@ from homelab_fleet.api.access import (
     resolve_actor,
     resolve_http_identity,
 )
+from homelab_fleet.api.app import _SlidingWindowRateLimiter
 from homelab_fleet.cli import main as cli_main
 from homelab_fleet.core.db import ApprovalConsumedError, EnrollmentError, TopologyConflictError
 from homelab_fleet.core.paths import DataPaths
@@ -28,6 +29,7 @@ from homelab_fleet.domain.topology import (
     AppServiceConfig,
     DependsOnEdgeData,
     FleetNode,
+    HostsWorkloadEdgeData,
     LinuxHostConfig,
     TopologyEdge,
 )
@@ -37,7 +39,7 @@ from homelab_fleet.services.audit import AuditService, ListAuditInput
 from homelab_fleet.services.dashboard import DashboardService, ToggleServiceInput
 from homelab_fleet.services.drivers import DriversService
 from homelab_fleet.services.inventory import ImportDiscoveredInput, InventoryConfig, InventoryService
-from homelab_fleet.services.planner import PlannerService
+from homelab_fleet.services.planner import PlannerService, SimulateInput
 from homelab_fleet.services.profiles import (
     BuildUsbBundleInput,
     ProfilesService,
@@ -65,6 +67,7 @@ DUMMY_WG_PUBKEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 def test_access_helpers_enforce_fail_closed_trusted_proxies_and_no_testclient_bypass() -> None:
     assert parse_host_name("[::1]") == "::1"
+    assert parse_host_name("::ffff:127.0.0.1") == "127.0.0.1"
     assert parse_host_name("Fleet.Home.Arpa") == "fleet.home.arpa"
     with pytest.raises(ValueError):
         parse_host_name("*.home.arpa")
@@ -72,6 +75,16 @@ def test_access_helpers_enforce_fail_closed_trusted_proxies_and_no_testclient_by
     assert origin_host("null") is None
     assert is_loopback_peer("127.0.0.1") is True
     assert is_loopback_peer("testclient") is False
+
+    # Bounded rate limiter evicts stale peers and audits only first 429 per window
+    limiter = _SlidingWindowRateLimiter(max_requests=1, window_s=10.0, max_keys=2)
+    assert limiter.check("peer-a", now=0.0) == (True, False)
+    assert limiter.check("peer-a", now=1.0) == (False, True)
+    assert limiter.check("peer-a", now=2.0) == (False, False)
+    assert limiter.check("peer-b", now=2.0) == (True, False)
+    assert limiter.check("peer-c", now=20.0) == (True, False)
+    assert limiter.check("peer-d", now=21.0) == (True, False)
+    assert limiter.check("peer-e", now=21.5) == (True, False)
 
     headers = Headers({"remote-user": "operator"})
     assert resolve_actor(headers, "192.168.2.2", frozenset({"192.168.2.2"})) == "operator"
@@ -105,10 +118,11 @@ def test_access_helpers_enforce_fail_closed_trusted_proxies_and_no_testclient_by
         "192.168.2.2",
         frozenset({"192.168.2.2"}),
     ) == ("nogroups", "read_only")
-    # Same-host proxy on 127.0.0.1 requires Remote-User when 127.0.0.1 is in trusted_proxies
-    with pytest.raises(ActionError) as same_host_no_user:
-        resolve_http_identity(Headers({}), "127.0.0.1", frozenset({"127.0.0.1"}))
-    assert same_host_no_user.value.status == 401
+    # Same-host loopback proxy (--trusted-proxy 127.0.0.1) blocks ALL loopback aliases without Remote-User!
+    for loopback_peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "127.0.0.2"):
+        with pytest.raises(ActionError) as same_host_no_user:
+            resolve_http_identity(Headers({}), loopback_peer, frozenset({"127.0.0.1"}))
+        assert same_host_no_user.value.status == 401
     with pytest.raises(ActionError) as untrusted_peer:
         resolve_http_identity(Headers({"remote-user": "spoof"}), "192.168.2.99", frozenset({"192.168.2.2"}))
     assert untrusted_peer.value.status == 403
@@ -163,6 +177,13 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
             json={"node_id": "bitwarden-app", "enabled": False},
         )
         assert denied.status_code == 403
+
+        # Invalid ProfilesConfig.hub_url is rejected at PUT /config (HTTP 422, never deferred HTTP 500)
+        bad_prof_cfg = client.put(
+            "/api/services/profiles/config",
+            json={"hub_url": "http://192.168.2.2:8780", "hub_cert_sha256": "0" * 64, "enrollment_ttl_s": 3600},
+        )
+        assert bad_prof_cfg.status_code == 422
 
         # Deleting a referenced host returns HTTP 422 + audit row (never HTTP 500!)
         assert (
@@ -262,9 +283,52 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
         await topo_server.create_draft(CreateDraftInput(draft_id="server-draft", title="Server change"))
         await topo_cli.create_draft(CreateDraftInput(draft_id="cli-draft", title="CLI change"))
 
-        # CLI commits revision 1 -> 2 first
+        # PRAGMA data_version live sync: server detects CLI's draft + audit entries automatically!
+        await rt_cli.invoke(
+            "topology",
+            "create-draft",
+            {"draft_id": "mcp-live-draft", "title": "From MCP process", "source": "mcp"},
+            actor="mcp-proc",
+            channel="mcp",
+            tier="plan_only",
+        )
+        synced = await rt_server.sync_external_changes()
+        assert synced is True
+        assert any(draft.draft_id == "mcp-live-draft" for draft in topo_server.state.drafts)
+        audit_server = rt_server.services["audit"]
+        assert isinstance(audit_server, AuditService)
+        assert any(entry.channel == "mcp" and entry.actor == "mcp-proc" for entry in audit_server.state.recent)
+
+        # TOCTOU draft-swap defense: planning toggle A then mutating stored draft to drop eth-sw-brain -> HTTP 409!
+        await topo_server.create_draft(CreateDraftInput(draft_id="toctou-draft", title="Safe toggle"))
+        silly = topo_server.committed.node_map()["sillytavern-app"]
+        assert isinstance(silly.config, AppServiceConfig)
+        await topo_server.upsert_node(
+            UpsertNodeInput(
+                draft_id="toctou-draft",
+                node=silly.model_copy(update={"config": silly.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        planned_safe = await planner_server.simulate(SimulateInput(draft_id="toctou-draft"))
+        assert planned_safe.highest_risk == "low"
+        # Poison the draft in SQLite behind planner's back before commit_draft executes
+        await topo_cli.delete_edge(DeleteEdgeInput(draft_id="toctou-draft", edge_id="eth-sw-brain"))
+        with pytest.raises(ActionError) as toctou_err:
+            await topo_server.commit_draft(
+                "toctou-draft",
+                expected_graph=topo_server.get_draft("toctou-draft").graph,
+                expected_topology_hash=planned_safe.topology_hash,
+            )
+        assert toctou_err.value.status == 409
+        assert "changed concurrently" in toctou_err.value.message
+
+        # CLI commits revision 1 -> 2 first; zombie-draft edit on committed draft fails 409 (never resurrects!)
+        cli_draft_snapshot = topo_cli.get_draft("cli-draft")
         await topo_cli.commit_draft("cli-draft")
         assert topo_cli.committed.revision == 2
+        with pytest.raises(ActionError) as zombie_err:
+            await topo_server.save_draft(cli_draft_snapshot, update_only=True)
+        assert zombie_err.value.status == 409
 
         # Server tries to commit stale base_revision=1 draft -> MUST fail with 409 (never overwrite CLI!)
         with pytest.raises(ActionError) as conflict:
@@ -353,6 +417,10 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
             await rt_cli.db.consume_enrollment_atomic(
                 token_hash="1" * 64, node_id="truenas-r1-c2", now=10.0, wireguard_public_key=None
             )
+        with pytest.raises(EnrollmentError, match="different node"):
+            await rt_cli.db.verify_enrollment_token(token_hash="1" * 64, node_id="other-node", now=1.5)
+        with pytest.raises(EnrollmentError, match="expired"):
+            await rt_cli.db.verify_enrollment_token(token_hash="1" * 64, node_id="truenas-r1-c2", now=10.0)
     finally:
         await rt_cli.stop()
         await rt_server.stop()
@@ -380,7 +448,12 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
         assert (await dashboard.refresh(NoInput())).total_count >= 5
         assert any(item.node_kind == "truenas_blade" for item in (await drivers.catalog(NoInput())).drivers)
 
-        # Dashboard toggle_service runs build_plan and blocks HOST_PORT_CONFLICT (409)
+        # Dashboard toggle_service skips no-op toggles without bumping revision, and blocks HOST_PORT_CONFLICT
+        rev_before_noop = topology.committed.revision
+        noop_card = await dashboard.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        assert noop_card.enabled is True
+        assert topology.committed.revision == rev_before_noop
+
         await topology.create_draft(CreateDraftInput(draft_id="add-shadow-8000", title="Add disabled shadow :8000"))
         shadow = FleetNode(
             id="shadow-app",
@@ -394,6 +467,19 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
             ),
         )
         await topology.upsert_node(UpsertNodeInput(draft_id="add-shadow-8000", node=shadow))
+        await topology.upsert_edge(
+            UpsertEdgeInput(
+                draft_id="add-shadow-8000",
+                edge=TopologyEdge(
+                    id="host-pc-shadow",
+                    source_node="workstation-1",
+                    source_socket="workloads",
+                    target_node="shadow-app",
+                    target_socket="hosted-on",
+                    data=HostsWorkloadEdgeData(isolation="native"),
+                ),
+            )
+        )
         await topology.commit_draft("add-shadow-8000")
         with pytest.raises(ActionError) as conflict_toggle:
             await dashboard.toggle_service(ToggleServiceInput(node_id="shadow-app", enabled=True))
@@ -729,9 +815,9 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
     assert cli_main(["--data-dir", str(cli_data), "apply", "--draft-id", "cli-brain"]) == 1
     capsys.readouterr()
 
-    assert cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain", "--issued-by", "operator"]) == 0
+    assert cli_main(["--data-dir", str(cli_data), "approve", "--draft-id", "cli-brain"]) == 0
     receipt = json.loads(capsys.readouterr().out)
-    assert receipt["issued_by"] == "operator"
+    assert receipt["issued_by"] != ""
     assert (
         cli_main(
             [

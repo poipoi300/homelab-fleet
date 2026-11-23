@@ -22,9 +22,11 @@ from homelab_fleet.domain.topology import (
     AppServiceConfig,
     BladeBayPlacement,
     DependsOnEdgeData,
+    DnsRecordEdgeData,
     Draft,
     EthernetEdgeData,
     FleetNode,
+    GatewayConfig,
     HostsWorkloadEdgeData,
     HttpUpstreamEdgeData,
     IpmiBmcConfig,
@@ -122,6 +124,35 @@ def test_secret_ref_inline_secret_rejection_and_real_redaction() -> None:
     with pytest.raises(ValueError, match="raw secret material"):
         resolve_profile("tpl", profiles, {}, params={"prefix": "PrivateKey", "val": "abcdefghijklmnopqrstuvwxyz123456"})
 
+    # URL embedded credentials, query secrets, and string-value secret tokens/tags are rejected & redacted
+    for bad_secret_str in (
+        "pihole_token=secret123",
+        "credentials=hunter2",
+        "token=abcdef123456",
+        "webhook_secret=mysecret",
+        "http://admin:Hunter2Hunter2@192.168.2.50:8000",
+        "https://192.168.2.2:8443?token=abc123def",
+    ):
+        with pytest.raises(ValueError, match="raw secret material"):
+            assert_no_inline_secrets(bad_secret_str)
+        assert redact_sensitive(bad_secret_str) == "[REDACTED]"
+
+    with pytest.raises(ValidationError, match="raw secret material"):
+        FleetNode(
+            id="tag-leak",
+            label="Tag Leak",
+            config=LinuxHostConfig(hostname="tag-leak", management_ip="192.168.2.99"),
+            tags=["pihole_token=super_secret_pihole_token"],
+        )
+    with pytest.raises(ValidationError, match="raw secret material"):
+        AppServiceConfig(
+            host_node_id="workstation-1",
+            port=9898,
+            launch_url="http://admin:Hunter2Hunter2@192.168.2.50:9898",
+        )
+    with pytest.raises(ValidationError, match="default route"):
+        GatewayConfig(management_ip="192.168.2.21", lan_cidr="0.0.0.0/0")
+
     # redact_sensitive scrubs secret keys and secret values while preserving SecretRef metadata
     scrubbed = redact_sensitive(
         {
@@ -208,13 +239,38 @@ def test_topology_rejects_invalid_sockets_cycles_asymmetric_bmc_and_supports_bla
     with pytest.raises(ValidationError, match="hosting cycle"):
         TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, vm_a, vm_b], edges=graph.edges)
 
-    # Reject asymmetric bmc_node_id <-> target_node_id pair in both directions
+    # Reject hosts_workload targeting a bare-metal linux_host with host_node_id=None (prevents cycles/spoofing)
+    bad_hw = TopologyEdge(
+        id="hw-bare-metal",
+        source_node="brain-1",
+        source_socket="workloads",
+        target_node="workstation-1",
+        target_socket="hosted-on",
+        data=HostsWorkloadEdgeData(isolation="vm"),
+    )
+    with pytest.raises(ValidationError, match="conflicts with"):
+        TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=[*graph.edges, bad_hw])
+
+    # Reject unplaced blade with non-conforming hostname when custom_hostname=False
+    unplaced_bad_blade = FleetNode(
+        id="unplaced-blade",
+        label="Unplaced Blade",
+        config=TrueNasBladeConfig(
+            hostname="nas-whatever",
+            management_ip="192.168.2.94",
+            api_url="https://192.168.2.94",
+        ),
+    )
+    with pytest.raises(ValidationError, match="truenas-r"):
+        TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, unplaced_bad_blade], edges=graph.edges)
+
+    # Reject asymmetric bmc_node_id <-> target_node_id pair AND duplicate BMCs targeting same blade
     asym_bmc = FleetNode(
         id="asym-bmc",
         label="Asymmetric BMC",
         config=IpmiBmcConfig(management_ip="192.168.2.93", target_node_id="truenas-r1-c1"),
     )
-    with pytest.raises(ValidationError, match="points at different BMC"):
+    with pytest.raises(ValidationError, match="claimed by multiple BMCs"):
         TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, asym_bmc], edges=graph.edges)
     wrong_blade_nodes = [
         node.model_copy(update={"config": node.config.model_copy(update={"bmc_node_id": "truenas-r1-c1-ipmi"})})
@@ -432,6 +488,39 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
     assert promote_plan.blocked is True
     assert any(
         diag.code == "CONTROL_PLANE_STRANDED" and "truenas-r1-c2" in diag.node_ids for diag in promote_plan.diagnostics
+    )
+
+    # Split-brain multi-hub partition: unplugging brain-1 AND promoting workstation-1 to hub MUST still strand!
+    split_nodes = [
+        node.model_copy(update={"control_plane_role": "hub"}) if node.id == "workstation-1" else node for node in base.nodes
+    ]
+    split_graph = TopologyGraph(
+        racks=base.racks,
+        nodes=split_nodes,
+        edges=[edge for edge in base.edges if edge.id != "eth-sw-brain"],
+    )
+    split_plan = build_plan(
+        base, Draft(draft_id="split-hubs", title="Split brain hubs", base_revision=1, created_at=1.0, graph=split_graph)
+    )
+    assert split_plan.blocked is True
+    assert any(diag.code == "CONTROL_PLANE_STRANDED" for diag in split_plan.diagnostics)
+
+    # Implicit host_node_id WITHOUT hosts_workload edge MUST strand (no implicit underlay shortcut!)
+    no_silly_host_edge = TopologyGraph(
+        racks=base.racks,
+        nodes=base.nodes,
+        edges=[edge for edge in base.edges if edge.id != "host-pc-sillytavern"],
+    )
+    orphan_silly_plan = build_plan(
+        base,
+        Draft(
+            draft_id="drop-host-edge", title="Drop host edge", base_revision=1, created_at=1.0, graph=no_silly_host_edge
+        ),
+    )
+    assert orphan_silly_plan.blocked is True
+    assert any(
+        diag.code == "CONTROL_PLANE_STRANDED" and "sillytavern-app" in diag.node_ids
+        for diag in orphan_silly_plan.diagnostics
     )
 
     # Demoting brain-1 cannot downgrade control_plane_critical
@@ -684,6 +773,14 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
         target_socket="nic",
         data=EthernetEdgeData(switch_port=12, vlan_id=1),
     )
+    host_aaa = TopologyEdge(
+        id="host-vm-aaa",
+        source_node="vm-new",
+        source_socket="workloads",
+        target_node="aaa-app",
+        target_socket="hosted-on",
+        data=HostsWorkloadEdgeData(isolation="native"),
+    )
     host_wg = TopologyEdge(
         id="host-vm-wg",
         source_node="vm-new",
@@ -702,10 +799,11 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
             graph=TopologyGraph(
                 racks=base.racks,
                 nodes=[*base.nodes, vm_new, aaa_app, wg_new],
-                edges=[*base.edges, eth_vm, host_wg],
+                edges=[*base.edges, eth_vm, host_aaa, host_wg],
             ),
         ),
     )
+    assert topo_plan.blocked is False
     assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in topo_plan.diagnostics)
     ordered_steps = topo_plan.all_steps()
     pos = {step.step_id: idx for idx, step in enumerate(ordered_steps)}
@@ -715,7 +813,59 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
     assert pos["update-unifi-sw-1"] < pos["create-vm-new"] < pos["create-aaa-app"]
     assert pos["create-vm-new"] < pos["create-wg-new"]
 
-    # Explicit user-authored depends_on cycle MUST emit DEPENDENCY_CYCLE (error, blocked=True)
+    # Pi-hole DNS record pointing to its own host `pihole-host` does NOT create a false DEPENDENCY_CYCLE!
+    dns_self_host = TopologyEdge(
+        id="dns-pihole-host",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="pihole-host",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="pihole.home.arpa", record_type="A", target_ip="192.168.2.3"),
+    )
+    tagged_pi = [
+        node.model_copy(update={"tags": [*node.tags, "dns-named"]}) if node.id == "pihole-host" else node
+        for node in base.nodes
+    ]
+    dns_host_plan = build_plan(
+        base,
+        Draft(
+            draft_id="dns-host-ok",
+            title="DNS record for pihole-host",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=tagged_pi, edges=[*base.edges, dns_self_host]),
+        ),
+    )
+    assert dns_host_plan.blocked is False
+    assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in dns_host_plan.diagnostics)
+
+    # Edge-ID rebinding: overwriting `auth-home-arpa` onto sillytavern -> forge stays control_plane_critical!
+    rebound_edges = [
+        TopologyEdge(
+            id="auth-home-arpa",
+            source_node="sillytavern-app",
+            source_socket="depends",
+            target_node="forge-dashboard-app",
+            target_socket="dep-in",
+            data=DependsOnEdgeData(hard=False),
+        )
+        if edge.id == "auth-home-arpa"
+        else edge
+        for edge in base.edges
+    ]
+    rebound_plan = build_plan(
+        base,
+        Draft(
+            draft_id="rebind-auth",
+            title="Rebind critical edge ID",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=base.nodes, edges=rebound_edges),
+        ),
+    )
+    assert rebound_plan.highest_risk == "control_plane_critical"
+
+    # Cross-draft depends_on cycle: A->B committed first, then Draft 2 adds B->A -> blocked with DEPENDENCY_CYCLE!
     app_c1 = FleetNode(
         id="cycle-a",
         label="Cycle A",
@@ -725,6 +875,22 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
         id="cycle-b",
         label="Cycle B",
         config=AppServiceConfig(host_node_id="workstation-1", port=9102, launch_url="http://192.168.2.50:9102"),
+    )
+    host_c1 = TopologyEdge(
+        id="host-c1",
+        source_node="workstation-1",
+        source_socket="workloads",
+        target_node="cycle-a",
+        target_socket="hosted-on",
+        data=HostsWorkloadEdgeData(isolation="native"),
+    )
+    host_c2 = TopologyEdge(
+        id="host-c2",
+        source_node="workstation-1",
+        source_socket="workloads",
+        target_node="cycle-b",
+        target_socket="hosted-on",
+        data=HostsWorkloadEdgeData(isolation="native"),
     )
     cyc_e1 = TopologyEdge(
         id="cyc-1",
@@ -742,15 +908,22 @@ def test_planner_full_diff_transitive_toposort_cycles_and_profile_preflight() ->
         target_socket="dep-in",
         data=DependsOnEdgeData(hard=True),
     )
+    committed_with_half = TopologyGraph(
+        racks=base.racks,
+        nodes=[*base.nodes, app_c1, app_c2],
+        edges=[*base.edges, host_c1, host_c2, cyc_e1],
+    )
     cycle_plan = build_plan(
-        base,
+        committed_with_half,
         Draft(
-            draft_id="dep-cycle",
-            title="Cyclic Apps",
+            draft_id="close-dep-cycle",
+            title="Close Cycle Across Drafts",
             base_revision=1,
             created_at=1.0,
             graph=TopologyGraph(
-                racks=base.racks, nodes=[*base.nodes, app_c1, app_c2], edges=[*base.edges, cyc_e1, cyc_e2]
+                racks=base.racks,
+                nodes=committed_with_half.nodes,
+                edges=[*committed_with_half.edges, cyc_e2],
             ),
         ),
     )

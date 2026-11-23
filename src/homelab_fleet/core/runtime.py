@@ -129,6 +129,8 @@ class Runtime:
         self.log = logging.getLogger("homelab_fleet")
         self.services: dict[str, Service[Any, Any]] = {}
         self._actions: dict[tuple[str, str], BoundAction] = {}
+        self._watch_task: asyncio.Task[None] | None = None
+        self._last_data_version: int = 0
 
     @property
     def db(self) -> Database:
@@ -140,6 +142,32 @@ class Runtime:
         self.paths.ensure()
         self._db = await Database.open(self.paths.database)
 
+    async def sync_external_changes(self) -> bool:
+        """Reload DB-backed services whenever another process (CLI/MCP) commits to SQLite."""
+        if self._db is None:
+            return False
+        version = await self._db.data_version()
+        if version == self._last_data_version:
+            return False
+        self._last_data_version = version
+        for service in self.services.values():
+            reloader = getattr(service, "reload_from_db", None)
+            if callable(reloader):
+                await reloader()
+        self.states.flush()
+        return True
+
+    async def _watch_db_loop(self) -> None:
+        try:
+            while self._db is not None:
+                await asyncio.sleep(0.15)
+                try:
+                    await self.sync_external_changes()
+                except Exception:
+                    self.log.exception("background SQLite sync failed")
+        except asyncio.CancelledError:
+            return
+
     async def start(self) -> None:
         if self._db is None:
             await self.open()
@@ -148,8 +176,15 @@ class Runtime:
         for service in self.services.values():
             await service.start()
         self.states.flush()
+        self._last_data_version = await self.db.data_version()
+        self._watch_task = asyncio.create_task(self._watch_db_loop())
 
     async def stop(self) -> None:
+        if self._watch_task is not None:
+            self._watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watch_task
+            self._watch_task = None
         for service in reversed(list(self.services.values())):
             try:
                 await service.stop()

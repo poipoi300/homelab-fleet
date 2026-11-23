@@ -3371,11 +3371,13 @@
         "additionalProperties": false,
         "properties": {
           "node_id": {
+            "maxLength": 63,
             "minLength": 1,
             "title": "Node Id",
             "type": "string"
           },
           "one_time_token": {
+            "maxLength": 256,
             "minLength": 16,
             "title": "One Time Token",
             "type": "string"

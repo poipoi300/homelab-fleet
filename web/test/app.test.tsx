@@ -440,6 +440,13 @@ describe("API client and stream patches", () => {
     expect(updated.states.dashboard?.rev).toBe(2);
     expect(updated.states.dashboard?.state.online_count).toBe(3);
 
+    // Stale/duplicate patch (rev <= current) is ignored without triggering a resync storm
+    const stale = applyStreamMessage(updated.states, {
+      kind: "state",
+      patch: { service: "dashboard", rev: 2, ops: [] },
+    });
+    expect(stale.needsResync).toBe(false);
+
     // Revision gap triggers needsResync
     const gap = applyStreamMessage(updated.states, {
       kind: "state",
@@ -641,6 +648,9 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       if (url.includes("/actions/upsert-edge")) {
         return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
       }
+      if (url.includes("/actions/delete-edge")) {
+        return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
+      }
       if (url.includes("/actions/simulate")) {
         return new Response(
           JSON.stringify(SAMPLE_STATES.planner?.state.last_plan ?? { plan_id: "plan-demo" }),
@@ -771,7 +781,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge dep-brain-silly"),
     );
-    // Exercise ethernet + hosts_workload + blank edge validation branches
+    // Exercise ethernet + http_upstream + hosts_workload + edge removal + blank edge validation
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
     fireEvent.change(screen.getByLabelText("Ethernet switch port"), { target: { value: "14" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-extra" } });
@@ -779,11 +789,25 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge eth-extra"),
     );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "http_upstream" } });
+    fireEvent.change(screen.getByLabelText("Edge hostname or pattern"), {
+      target: { value: "demo.home.arpa" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTP upstream port"), { target: { value: "8080" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "http-extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge http-extra"),
+    );
     fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "hosts_workload" } });
     fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "host-extra" } });
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Added edge host-extra"),
+    );
+    fireEvent.click(screen.getByLabelText("Delete edge e1"));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Deleted edge e1"),
     );
     // Submitting with blank edge ID surfaces validation alert
     fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
@@ -800,7 +824,11 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       target: { value: "New Draft" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
+    await waitFor(() =>
+      expect((screen.getByPlaceholderText("add-caddy-route") as HTMLInputElement).value).toBe(""),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Plan" })).toBeTruthy());
 
     const applyBtn = screen.getByRole("button", { name: "Apply Plan" }) as HTMLButtonElement;
     expect(applyBtn.disabled).toBe(true);
@@ -952,5 +980,44 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toContain("403 approval denied"),
     );
+    cleanup();
+
+    // PlanView NEVER applies draft-a when user selects draft-b whose simulate call fails (Claude B5 regression)
+    const appliedDraftIds: string[] = [];
+    const draftList = (SAMPLE_STATES.topology?.state.drafts ?? []) as Array<
+      Record<string, unknown>
+    >;
+    const draftA = draftList[0];
+    const draftB = { ...draftA, draft_id: "draft-b", title: "Draft B" };
+    render(
+      <PlanView
+        drafts={[draftA, draftB] as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async (draftId) => {
+          if (draftId === "draft-b") throw new Error("simulate draft-b failed");
+          return demoPlan as never;
+        }}
+        onApply={async (draftId) => {
+          appliedDraftIds.push(draftId);
+          return {
+            plan_id: "plan-demo",
+            new_revision: 2,
+            executed_steps: 1,
+            highest_risk: "low",
+            execution_mode: "desired_state_commit_only",
+          };
+        }}
+      />,
+    );
+    const simButtons = screen.getAllByRole("button", { name: "Run fleet plan" });
+    const draftBBtn = simButtons[1];
+    expect(draftBBtn).toBeDefined();
+    if (draftBBtn) fireEvent.click(draftBBtn);
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("simulate draft-b failed"),
+    );
+    // Apply button for draft-a MUST NOT be visible while draft-b is selected without a valid plan!
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    expect(appliedDraftIds).toEqual([]);
   });
 });

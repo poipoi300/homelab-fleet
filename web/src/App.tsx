@@ -53,10 +53,19 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutGrid }[] = [
 ];
 
 const PLACEHOLDER_ARCUS_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const THEME_STORAGE_KEY = "homelab-fleet-theme";
 
 function detectInitialTheme(): "dark" | "light" {
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      // Ignore storage access errors in restricted browser contexts.
+    }
+    if (typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
   }
   return "dark";
 }
@@ -91,6 +100,11 @@ export function App({
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage access errors in restricted browser contexts.
+    }
   }, [theme]);
 
   useEffect(() => {
@@ -158,6 +172,15 @@ export function App({
     };
   }, [disableLiveFetch]);
 
+  const invalidateDraftPlan = (draftId: string) => {
+    setPlansByDraft((prev) => {
+      if (!(draftId in prev)) return prev;
+      const next = { ...prev };
+      delete next[draftId];
+      return next;
+    });
+  };
+
   const dashboardState = (states.dashboard?.state ?? {}) as Partial<DashboardState>;
   const rackState = (states.rack?.state ?? {
     racks: [],
@@ -172,7 +195,7 @@ export function App({
   };
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="flex min-h-screen bg-slate-50 text-slate-900 transition-colors duration-150 dark:bg-zinc-950 dark:text-zinc-100">
       {sidebarOpen ? (
         <aside
           id="operator-sidebar"
@@ -187,7 +210,7 @@ export function App({
               type="button"
               aria-label="Close sidebar"
               onClick={() => setSidebarOpen(false)}
-              className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              className="rounded p-1 text-slate-500 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
             >
               <X className="h-4 w-4" />
             </button>
@@ -205,7 +228,7 @@ export function App({
                   className={
                     current
                       ? "flex items-center gap-2.5 rounded-md bg-slate-200/80 px-2.5 py-2 text-left text-sm font-medium text-slate-950 dark:bg-zinc-800 dark:text-zinc-50"
-                      : "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-100"
+                      : "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm text-slate-600 transition-colors duration-150 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-100"
                   }
                 >
                   <Icon aria-hidden className="h-4 w-4" />
@@ -226,7 +249,7 @@ export function App({
               aria-controls="operator-sidebar"
               aria-expanded={sidebarOpen}
               onClick={() => setSidebarOpen((open) => !open)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700"
             >
               <Menu aria-hidden className="h-4 w-4" />
               <span>Menu</span>
@@ -248,7 +271,7 @@ export function App({
               type="button"
               aria-label="Toggle color theme"
               onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
-              className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-700 hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700"
+              className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-700 transition-colors duration-150 hover:border-slate-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700"
             >
               {theme === "dark" ? (
                 <Sun className="h-3.5 w-3.5" />
@@ -295,6 +318,7 @@ export function App({
                   draft_id: draftId,
                   node,
                 });
+                invalidateDraftPlan(draftId);
               }}
               onSaveEdgeToDraft={async (draftId, edge: TopologyEdge) => {
                 setError(null);
@@ -302,6 +326,15 @@ export function App({
                   draft_id: draftId,
                   edge,
                 });
+                invalidateDraftPlan(draftId);
+              }}
+              onDeleteEdgeFromDraft={async (draftId, edgeId: string) => {
+                setError(null);
+                await callServiceAction("topology", "delete-edge", {
+                  draft_id: draftId,
+                  edge_id: edgeId,
+                });
+                invalidateDraftPlan(draftId);
               }}
             />
           ) : null}
@@ -334,10 +367,12 @@ export function App({
               }}
               onApply={async (draftId, approvalToken) => {
                 setError(null);
-                return await callServiceAction<ApplyResult>("planner", "apply", {
+                const result = await callServiceAction<ApplyResult>("planner", "apply", {
                   draft_id: draftId,
                   ...(approvalToken ? { approval_token: approvalToken } : {}),
                 });
+                invalidateDraftPlan(draftId);
+                return result;
               }}
             />
           ) : null}

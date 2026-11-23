@@ -25,9 +25,10 @@ from homelab_fleet.domain.provisioning import (
     EnrollmentTicket,
     ProvisioningBundle,
     build_usb_bundle,
+    validate_hub_url,
 )
 from homelab_fleet.domain.seed import default_mixins, default_profiles
-from homelab_fleet.domain.topology import node_kind_defaults
+from homelab_fleet.domain.topology import node_kind_defaults, validate_slug
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.services.topology import TopologyService
 
@@ -56,6 +57,11 @@ class ProfilesConfig(BaseModel):
         le=604800,
         json_schema_extra=ui(widget="duration", help="Lifetime of one-time USB enrollment tokens."),
     )
+
+    @field_validator("hub_url")
+    @classmethod
+    def _check_hub_url(cls, value: str) -> str:
+        return validate_hub_url(value)
 
 
 class ProfilesState(BaseModel):
@@ -95,9 +101,14 @@ class BuildUsbBundleInput(BaseModel):
 class RedeemEnrollmentInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    node_id: str = Field(min_length=1)
-    one_time_token: str = Field(min_length=16)
+    node_id: str = Field(min_length=1, max_length=63)
+    one_time_token: str = Field(min_length=16, max_length=256)
     wireguard_public_key: str | None = None
+
+    @field_validator("node_id")
+    @classmethod
+    def _validate_node_id(cls, value: str) -> str:
+        return validate_slug(value, "node_id")
 
     @field_validator("wireguard_public_key")
     @classmethod
@@ -284,15 +295,15 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         """Render a dry-run USB provisioning bundle with a synthetic preview ticket (mints no token)."""
         resolved, node_id = await self._resolve_for_node(request.node_id)
         node = self._topology.committed.node_map()[node_id]
-        ticket = EnrollmentTicket(
-            token_id="preview-only-token",
-            node_id=node.id,
-            hub_url=self.config.hub_url,
-            hub_cert_sha256=self.config.hub_cert_sha256,
-            expires_at=time.time() + self.config.enrollment_ttl_s,
-            one_time_token="preview-not-a-real-enrollment-token",
-        )
         try:
+            ticket = EnrollmentTicket(
+                token_id="preview-only-token",
+                node_id=node.id,
+                hub_url=self.config.hub_url,
+                hub_cert_sha256=self.config.hub_cert_sha256,
+                expires_at=time.time() + self.config.enrollment_ttl_s,
+                one_time_token="preview-not-a-real-enrollment-token",
+            )
             return build_usb_bundle(node, resolved, request.bundle, ticket)
         except (ValueError, BundleSecurityError) as error:
             raise ActionError(str(error), status=400) from error
@@ -307,15 +318,15 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         raw_token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         expires_at = now + self.config.enrollment_ttl_s
-        ticket = EnrollmentTicket(
-            token_id=token_id,
-            node_id=node.id,
-            hub_url=self.config.hub_url,
-            hub_cert_sha256=self.config.hub_cert_sha256,
-            expires_at=expires_at,
-            one_time_token=raw_token,
-        )
         try:
+            ticket = EnrollmentTicket(
+                token_id=token_id,
+                node_id=node.id,
+                hub_url=self.config.hub_url,
+                hub_cert_sha256=self.config.hub_cert_sha256,
+                expires_at=expires_at,
+                one_time_token=raw_token,
+            )
             bundle = build_usb_bundle(node, resolved, request.bundle, ticket)
         except (ValueError, BundleSecurityError) as error:
             raise ActionError(str(error), status=400) from error
@@ -327,9 +338,14 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         return bundle
 
     async def redeem_enrollment_token(self, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:
-        """Atomically verify and burn a single-use enrollment token from `POST /api/enroll`."""
+        """Verify token, resolve profile, then atomically burn the single-use enrollment token."""
         token_hash = hashlib.sha256(request.one_time_token.encode("utf-8")).hexdigest()
         now = time.time()
+        try:
+            await self.runtime.db.verify_enrollment_token(token_hash=token_hash, node_id=request.node_id, now=now)
+        except EnrollmentError as error:
+            raise ActionError(error.message, status=error.status) from error
+        resolved, _node_id = await self._resolve_for_node(request.node_id)
         try:
             token_id, stored_wg = await self.runtime.db.consume_enrollment_atomic(
                 token_hash=token_hash,
@@ -339,7 +355,6 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             )
         except EnrollmentError as error:
             raise ActionError(error.message, status=error.status) from error
-        resolved, _node_id = await self._resolve_for_node(request.node_id)
         return EnrollmentRedeemResult(
             token_id=token_id,
             node_id=request.node_id,
