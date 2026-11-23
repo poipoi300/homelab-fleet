@@ -1126,7 +1126,7 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
         )
 
 
-def test_round4_secret_url_planner_and_profile_regressions() -> None:
+def test_secret_url_planner_and_profile_edge_cases() -> None:
     from homelab_fleet.domain.planner import _binds_overlap, _upstream_ports_of, canonical_topology_hash
     from homelab_fleet.domain.secrets import assert_no_inline_secrets, redact_sensitive
     from homelab_fleet.domain.topology import (
@@ -1470,12 +1470,21 @@ def test_round4_secret_url_planner_and_profile_regressions() -> None:
     assert isinstance(AutheliaAuthConfig(host_node_id="brain-1"), AutheliaAuthConfig)
 
 
-def test_round5_secrets_unknown_profile_and_dns_app_dep_regressions() -> None:
-    # 1. Secret scanner catches WireGuard PresharedKey, HTTP Basic, JWT, webhooks, and URL fragment secrets
+def test_extended_secret_patterns_unknown_profiles_and_dns_dependencies() -> None:
+    # 1. Secret scanner catches WireGuard PresharedKey, short & long HTTP Basic, CLI flags, JWT, webhooks, URL auth
     fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b21teSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
     for secret_sample in (
         "[Peer]\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "Authorization: Basic dG9tbXk6aHVudGVyMnNlY3JldA==",
+        "Authorization: Basic QURNSU46QURNSU4=",
+        "Authorization: Basic QURNSU46QURNSU4",
+        "Authorization: Bearer shorttok",
+        "Basic YWRtaW46YWRtaW4=",
+        "Basic YTpi",
+        "ipmitool -I lanplus -H 192.168.2.5 -U ADMIN -P ADMIN power status",
+        "mysql -u root -pSuperSecret123",
+        "123456789:AAH_abcdefghijklmnopqrstuvwxyz123456",
+        "https://192.168.2.50:8000/api?auth=SuperSecret123",
         fake_jwt,
         "https://hooks.slack.com/services/T00000001/B00000002/XXXXXXXXXXXXXXXXXXXXXXXX",
         "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234",
@@ -1485,10 +1494,20 @@ def test_round5_secrets_unknown_profile_and_dns_app_dep_regressions() -> None:
         with pytest.raises(ValueError, match="raw secret material"):
             assert_no_inline_secrets(secret_sample)
         assert redact_sensitive(secret_sample) == "[REDACTED]"
-    with pytest.raises(ValueError, match="inline secret"):
-        assert_no_inline_secrets({"preshared_key": "raw-psk-value"})
-    # Sudoers NOPASSWD:ALL passes cleanly without false positive
-    assert_no_inline_secrets({"sudo": "ALL=(ALL) NOPASSWD:ALL"})
+
+    for bad_key in ("preshared_key", "authorization", "psk", "cookie", "auth"):
+        with pytest.raises(ValueError, match="inline secret"):
+            assert_no_inline_secrets({bad_key: "raw-secret-value"})
+
+    # Benign prose and non-secret keys pass cleanly without false positives
+    assert_no_inline_secrets(
+        {
+            "sudo": "ALL=(ALL) NOPASSWD:ALL",
+            "note": "Basic documentation for homelab setup",
+            "author": "operator",
+            "auth_required": True,
+        }
+    )
 
     # 2. Preflight flags unknown node.profile_id with PROFILE_RESOLUTION_ERROR instead of silently skipping
     base = default_topology()
@@ -1540,3 +1559,113 @@ def test_round5_secrets_unknown_profile_and_dns_app_dep_regressions() -> None:
     )
     assert dns_app_plan.blocked is False
     assert not any(diag.code == "DEPENDENCY_CYCLE" for diag in dns_app_plan.diagnostics)
+
+    # 4. Dependency cycle emits a single deduplicated DEPENDENCY_CYCLE diagnostic (not duplicated across phases)
+    app_x = FleetNode(
+        id="cyc-x",
+        label="Cycle X",
+        config=AppServiceConfig(host_node_id="workstation-1", port=9201, launch_url="http://192.168.2.50:9201"),
+    )
+    app_y = FleetNode(
+        id="cyc-y",
+        label="Cycle Y",
+        config=AppServiceConfig(host_node_id="workstation-1", port=9202, launch_url="http://192.168.2.50:9202"),
+    )
+    cyc_edges = [
+        TopologyEdge(
+            id="host-cyc-x",
+            source_node="workstation-1",
+            source_socket="workloads",
+            target_node="cyc-x",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="native"),
+        ),
+        TopologyEdge(
+            id="host-cyc-y",
+            source_node="workstation-1",
+            source_socket="workloads",
+            target_node="cyc-y",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="native"),
+        ),
+        TopologyEdge(
+            id="dep-x-y",
+            source_node="cyc-x",
+            source_socket="depends",
+            target_node="cyc-y",
+            target_socket="dep-in",
+            data=DependsOnEdgeData(hard=True),
+        ),
+        TopologyEdge(
+            id="dep-y-x",
+            source_node="cyc-y",
+            source_socket="depends",
+            target_node="cyc-x",
+            target_socket="dep-in",
+            data=DependsOnEdgeData(hard=True),
+        ),
+    ]
+    dedup_cycle_plan = build_plan(
+        base,
+        Draft(
+            draft_id="dedup-cyc",
+            title="Deduplicated cycle",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=[*base.nodes, app_x, app_y], edges=[*base.edges, *cyc_edges]),
+        ),
+    )
+    cycle_diags = [d for d in dedup_cycle_plan.diagnostics if d.code == "DEPENDENCY_CYCLE"]
+    assert len(cycle_diags) == 1
+
+    # 5. Purely additive changes use Deploy/Update phase titles, never misleading "Contract ..."
+    added_app = FleetNode(
+        id="notes-app",
+        label="Notes",
+        config=AppServiceConfig(host_node_id="workstation-1", port=9203, launch_url="http://192.168.2.50:9203"),
+    )
+    add_only_plan = build_plan(
+        base,
+        Draft(
+            draft_id="add-notes",
+            title="Add Notes app",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=base.racks,
+                nodes=[*base.nodes, added_app],
+                edges=[
+                    *base.edges,
+                    TopologyEdge(
+                        id="host-notes",
+                        source_node="workstation-1",
+                        source_socket="workloads",
+                        target_node="notes-app",
+                        target_socket="hosted-on",
+                        data=HostsWorkloadEdgeData(isolation="native"),
+                    ),
+                ],
+            ),
+        ),
+    )
+    assert add_only_plan.blocked is False
+    assert all("Contract" not in phase.title for phase in add_only_plan.phases)
+    assert any(phase.title.startswith("Deploy ") for phase in add_only_plan.phases)
+
+    # 6. Seeded topology canvas coordinates have zero card overlaps and strictly left-to-right edges
+    node_map = base.node_map()
+    card_w, card_h = 208.0, 160.0
+    for node in base.nodes:
+        assert node.canvas_pos is not None, f"{node.id} missing canvas_pos"
+    for idx, left in enumerate(base.nodes):
+        assert left.canvas_pos is not None
+        for right in base.nodes[idx + 1 :]:
+            assert right.canvas_pos is not None
+            x_overlap = abs(left.canvas_pos.x - right.canvas_pos.x) < card_w
+            y_overlap = abs(left.canvas_pos.y - right.canvas_pos.y) < card_h
+            assert not (x_overlap and y_overlap), f"canvas cards overlap: {left.id} and {right.id}"
+    for edge in base.edges:
+        src = node_map[edge.source_node]
+        dst = node_map[edge.target_node]
+        assert src.canvas_pos is not None and dst.canvas_pos is not None
+        assert src.canvas_pos.x < dst.canvas_pos.x, f"seed edge {edge.id} is not left-to-right"

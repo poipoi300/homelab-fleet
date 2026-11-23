@@ -9,7 +9,7 @@ export interface SchemaFormProps {
 }
 
 const INPUT_CLASS =
-  "w-full rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-sm text-[var(--fleet-text)]";
+  "w-full rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-sm text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]";
 
 function SecretRefFieldControl({
   id,
@@ -26,6 +26,7 @@ function SecretRefFieldControl({
 }) {
   const providerSchema = field.schema.properties?.provider;
   const refSchema = field.schema.properties?.ref;
+  const providerLabels = providerSchema?.["x-ui"]?.enum_labels ?? {};
   const providers =
     providerSchema?.enum && providerSchema.enum.length > 0
       ? providerSchema.enum.map(String)
@@ -58,7 +59,7 @@ function SecretRefFieldControl({
       >
         {providers.map((option) => (
           <option key={option} value={option}>
-            {option}
+            {providerLabels[option] ?? option}
           </option>
         ))}
       </select>

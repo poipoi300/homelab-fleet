@@ -1,20 +1,30 @@
+import { buildAllowedDevOrigins, isAllowedDevOrigin } from "./src/api/devOrigin";
 import index from "./src/index.html";
 
 const apiUrl = process.env.API_URL ?? "http://127.0.0.1:8780";
 const api = new URL(apiUrl);
+const devHost = process.env.HOST ?? "127.0.0.1";
+const devPort = Number(process.env.PORT ?? 5180);
+const allowedOrigins = buildAllowedDevOrigins(devHost, devPort);
 
 type Upstream = { upstream: WebSocket | null; pending: string[] };
 
 const server = Bun.serve<Upstream>({
-  hostname: process.env.HOST ?? "127.0.0.1",
-  port: Number(process.env.PORT ?? 5180),
+  hostname: devHost,
+  port: devPort,
   development: { hmr: true, console: true },
   routes: {
     "/api/events": (request: Request, bunServer: Bun.Server<Upstream>) => {
+      if (!isAllowedDevOrigin(request.headers.get("origin"), allowedOrigins)) {
+        return new Response("Forbidden origin", { status: 403 });
+      }
       if (bunServer.upgrade(request, { data: { upstream: null, pending: [] } })) return undefined;
       return new Response("expected a WebSocket upgrade", { status: 426 });
     },
     "/api/*": (request: Request) => {
+      if (!isAllowedDevOrigin(request.headers.get("origin"), allowedOrigins)) {
+        return new Response("Forbidden origin", { status: 403 });
+      }
       const url = new URL(request.url);
       const target = new URL(url.pathname + url.search, api);
       const headers = new Headers(request.headers);

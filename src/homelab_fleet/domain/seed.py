@@ -127,7 +127,7 @@ def default_topology() -> TopologyGraph:
                 dhcp_range_end="192.168.2.220",
             ),
             rack_placement=UUnitPlacement(rack_id="rack-main", u_start=12, u_height=1),
-            canvas_pos=CanvasPosition(x=80, y=60),
+            canvas_pos=CanvasPosition(x=640, y=40),
             tags=["network", "spine"],
         ),
         FleetNode(
@@ -142,7 +142,7 @@ def default_topology() -> TopologyGraph:
                 api_secret=SecretRef(provider="bitwarden", ref="bw://homelab/unifi/api-token"),
             ),
             rack_placement=UUnitPlacement(rack_id="rack-main", u_start=11, u_height=1),
-            canvas_pos=CanvasPosition(x=340, y=60),
+            canvas_pos=CanvasPosition(x=40, y=260),
             tags=["network", "spine", "unifi"],
         ),
         FleetNode(
@@ -159,7 +159,7 @@ def default_topology() -> TopologyGraph:
                 keep_lightweight=True,
             ),
             rack_placement=UUnitPlacement(rack_id="rack-main", u_start=10, u_height=1),
-            canvas_pos=CanvasPosition(x=620, y=60),
+            canvas_pos=CanvasPosition(x=640, y=260),
             tags=["brain", "interconnect", "ubuntu"],
         ),
         FleetNode(
@@ -174,7 +174,7 @@ def default_topology() -> TopologyGraph:
                 arcus_profile="raspbian-dns",
             ),
             rack_placement=UUnitPlacement(rack_id="rack-main", u_start=9, u_height=1),
-            canvas_pos=CanvasPosition(x=620, y=220),
+            canvas_pos=CanvasPosition(x=640, y=480),
             tags=["dns", "raspberry-pi"],
         ),
         FleetNode(
@@ -187,7 +187,7 @@ def default_topology() -> TopologyGraph:
                 local_domain="home.arpa",
                 api_secret=SecretRef(provider="bitwarden", ref="bw://homelab/pihole/api-token"),
             ),
-            canvas_pos=CanvasPosition(x=900, y=220),
+            canvas_pos=CanvasPosition(x=940, y=480),
             tags=["dns", "core"],
         ),
         FleetNode(
@@ -195,7 +195,7 @@ def default_topology() -> TopologyGraph:
             label="Caddy Reverse Proxy",
             control_plane_role="critical_path",
             config=CaddyProxyConfig(host_node_id="brain-1", deployment="docker_compose"),
-            canvas_pos=CanvasPosition(x=900, y=60),
+            canvas_pos=CanvasPosition(x=1240, y=260),
             tags=["ingress", "docker"],
         ),
         FleetNode(
@@ -203,7 +203,7 @@ def default_topology() -> TopologyGraph:
             label="Authelia SSO",
             control_plane_role="critical_path",
             config=AutheliaAuthConfig(host_node_id="brain-1", deployment="docker_compose"),
-            canvas_pos=CanvasPosition(x=900, y=140),
+            canvas_pos=CanvasPosition(x=940, y=40),
             tags=["auth", "docker"],
         ),
         FleetNode(
@@ -211,7 +211,7 @@ def default_topology() -> TopologyGraph:
             label="WireGuard VPN (Bare Metal)",
             control_plane_role="critical_path",
             config=WireGuardVpnConfig(host_node_id="brain-1", deployment="bare_metal", listen_port=51820),
-            canvas_pos=CanvasPosition(x=900, y=300),
+            canvas_pos=CanvasPosition(x=940, y=700),
             tags=["vpn", "streaming"],
         ),
         FleetNode(
@@ -223,7 +223,7 @@ def default_topology() -> TopologyGraph:
                 compose_path="/opt/homelab/docker-compose.yml",
                 published_ports=[8080],
             ),
-            canvas_pos=CanvasPosition(x=1160, y=60),
+            canvas_pos=CanvasPosition(x=940, y=260),
             tags=["docker"],
         ),
         FleetNode(
@@ -238,7 +238,7 @@ def default_topology() -> TopologyGraph:
                 health_path="/alive",
                 controllable=False,
             ),
-            canvas_pos=CanvasPosition(x=1160, y=140),
+            canvas_pos=CanvasPosition(x=1540, y=40),
             tags=["secrets", "core"],
         ),
         FleetNode(
@@ -257,7 +257,7 @@ def default_topology() -> TopologyGraph:
                 api_secret=SecretRef(provider="bitwarden", ref="bw://homelab/truenas-r1-c1/api-key"),
             ),
             rack_placement=BladeBayPlacement(rack_id="rack-main", chassis_id="chassis-blades-1", row=1, col=1),
-            canvas_pos=CanvasPosition(x=620, y=380),
+            canvas_pos=CanvasPosition(x=640, y=700),
             tags=["blade", "truenas", "storage"],
         ),
         FleetNode(
@@ -270,7 +270,7 @@ def default_topology() -> TopologyGraph:
                 fan_policy="quiet",
                 bmc_secret=SecretRef(provider="bitwarden", ref="bw://homelab/truenas-r1-c1/ipmi"),
             ),
-            canvas_pos=CanvasPosition(x=340, y=380),
+            canvas_pos=CanvasPosition(x=340, y=700),
             tags=["ipmi", "blade"],
         ),
         FleetNode(
@@ -288,7 +288,7 @@ def default_topology() -> TopologyGraph:
                 zfs_pools=["tank"],
             ),
             rack_placement=BladeBayPlacement(rack_id="rack-main", chassis_id="chassis-blades-1", row=1, col=2),
-            canvas_pos=CanvasPosition(x=620, y=470),
+            canvas_pos=CanvasPosition(x=640, y=920),
             tags=["blade", "truenas", "planned"],
         ),
         FleetNode(
@@ -300,7 +300,7 @@ def default_topology() -> TopologyGraph:
                 target_node_id="truenas-r1-c2",
                 fan_policy="quiet",
             ),
-            canvas_pos=CanvasPosition(x=340, y=470),
+            canvas_pos=CanvasPosition(x=340, y=920),
             tags=["ipmi", "blade", "planned"],
         ),
         FleetNode(
@@ -318,7 +318,7 @@ def default_topology() -> TopologyGraph:
                 zfs_pools=["tank"],
             ),
             rack_placement=BladeBayPlacement(rack_id="rack-main", chassis_id="chassis-blades-1", row=2, col=1),
-            canvas_pos=CanvasPosition(x=620, y=560),
+            canvas_pos=CanvasPosition(x=640, y=1140),
             tags=["blade", "truenas", "planned"],
         ),
         FleetNode(
@@ -330,7 +330,7 @@ def default_topology() -> TopologyGraph:
                 target_node_id="truenas-r2-c1",
                 fan_policy="quiet",
             ),
-            canvas_pos=CanvasPosition(x=340, y=560),
+            canvas_pos=CanvasPosition(x=340, y=1140),
             tags=["ipmi", "blade", "planned"],
         ),
         FleetNode(
@@ -348,7 +348,7 @@ def default_topology() -> TopologyGraph:
                 zfs_pools=["tank"],
             ),
             rack_placement=BladeBayPlacement(rack_id="rack-main", chassis_id="chassis-blades-1", row=2, col=2),
-            canvas_pos=CanvasPosition(x=620, y=650),
+            canvas_pos=CanvasPosition(x=640, y=1360),
             tags=["blade", "truenas", "planned"],
         ),
         FleetNode(
@@ -360,7 +360,7 @@ def default_topology() -> TopologyGraph:
                 target_node_id="truenas-r2-c2",
                 fan_policy="quiet",
             ),
-            canvas_pos=CanvasPosition(x=340, y=650),
+            canvas_pos=CanvasPosition(x=340, y=1360),
             tags=["ipmi", "blade", "planned"],
         ),
         FleetNode(
@@ -374,7 +374,7 @@ def default_topology() -> TopologyGraph:
                 ssh_user="operator",
                 arcus_profile="desktop",
             ),
-            canvas_pos=CanvasPosition(x=620, y=760),
+            canvas_pos=CanvasPosition(x=1240, y=700),
             tags=["workstation", "arch", "gpu"],
         ),
         FleetNode(
@@ -389,7 +389,7 @@ def default_topology() -> TopologyGraph:
                 health_path="/",
                 controllable=True,
             ),
-            canvas_pos=CanvasPosition(x=1160, y=700),
+            canvas_pos=CanvasPosition(x=1540, y=260),
             tags=["ai", "workstation"],
         ),
         FleetNode(
@@ -404,7 +404,7 @@ def default_topology() -> TopologyGraph:
                 health_path="/",
                 controllable=True,
             ),
-            canvas_pos=CanvasPosition(x=1160, y=780),
+            canvas_pos=CanvasPosition(x=1540, y=480),
             tags=["ai", "gpu", "workstation"],
         ),
         FleetNode(
@@ -420,7 +420,7 @@ def default_topology() -> TopologyGraph:
                 controllable=True,
                 forge_project_id="forge-dashboard",
             ),
-            canvas_pos=CanvasPosition(x=1160, y=860),
+            canvas_pos=CanvasPosition(x=1540, y=700),
             tags=["forge", "dev"],
         ),
         FleetNode(
@@ -433,7 +433,7 @@ def default_topology() -> TopologyGraph:
                 port=3773,
                 balance_weight="manual_only",
             ),
-            canvas_pos=CanvasPosition(x=900, y=760),
+            canvas_pos=CanvasPosition(x=1540, y=920),
             tags=["t3", "agents"],
         ),
     ]

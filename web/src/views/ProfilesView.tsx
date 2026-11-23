@@ -8,8 +8,30 @@ import type {
 } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
+function splitProvenancePath(path: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let bracketDepth = 0;
+  for (const ch of path) {
+    if (ch === "[") {
+      bracketDepth += 1;
+      current += ch;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      current += ch;
+    } else if (ch === "." && bracketDepth === 0) {
+      if (current) segments.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current) segments.push(current);
+  return segments;
+}
+
 function lookupResolvedValue(values: Record<string, unknown>, path: string): unknown {
-  const segments = path.split(".");
+  const segments = splitProvenancePath(path);
   let current: unknown = values;
   for (const segment of segments) {
     if (current === null || current === undefined) return undefined;
@@ -85,7 +107,7 @@ export function ProfilesView({
       {actionError ? (
         <div
           role="alert"
-          className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-700/70 dark:bg-rose-950/60 dark:text-rose-200"
+          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
         >
           {actionError}
         </div>
@@ -221,7 +243,7 @@ export function ProfilesView({
                 aria-label="USB SSH public key"
                 value={sshKey}
                 onChange={(event) => setSshKey(event.target.value)}
-                className="min-w-64 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)]"
+                className="min-w-64 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
               />
             </label>
             <button
@@ -236,14 +258,14 @@ export function ProfilesView({
                   })
                   .catch((err: unknown) => setActionError(String(err)));
               }}
-              className="rounded-md bg-sky-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-600"
+              className="rounded-md bg-sky-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-800"
             >
               Preview USB Bundle
             </button>
           </div>
           {bundle ? (
             <div className="mt-3 flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">
-              <div className="font-mono text-emerald-700 dark:text-emerald-300">
+              <div className="font-mono text-[var(--fleet-good-text)]">
                 {bundle.node_id} ({bundle.target_os}) · token: {bundle.enrollment_token_id}
               </div>
               <fieldset

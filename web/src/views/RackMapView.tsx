@@ -76,7 +76,7 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                       aria-label={`Row ${cell.row} Column ${cell.col} ${cell.expected_hostname} ${cell.lifecycle}`}
                       className={
                         cell.lifecycle === "live"
-                          ? "rounded-lg border border-emerald-400 bg-emerald-50/70 p-3 dark:border-emerald-800/70 dark:bg-emerald-950/25"
+                          ? "rounded-lg border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] p-3"
                           : "rounded-lg border border-dashed border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3"
                       }
                     >
@@ -95,7 +95,13 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                           }
                         />
                       </div>
-                      <div className="figures mt-2 space-y-0.5 font-mono text-xs text-[var(--fleet-muted)]">
+                      <div
+                        className={
+                          cell.lifecycle === "live"
+                            ? "figures mt-2 space-y-0.5 font-mono text-xs text-[var(--fleet-good-text)]"
+                            : "figures mt-2 space-y-0.5 font-mono text-xs text-[var(--fleet-muted)]"
+                        }
+                      >
                         <div>Host: {cell.management_ip ?? "unassigned"}</div>
                         <div>IPMI: {cell.bmc_ip ?? "unassigned"}</div>
                       </div>
@@ -126,14 +132,20 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                       title={label}
                       className={
                         port.target_node_id
-                          ? "rounded border border-sky-400 bg-sky-50 px-2 py-1.5 text-center dark:border-sky-700/70 dark:bg-sky-950/40"
+                          ? "rounded border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-2 py-1.5 text-center"
                           : "rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1.5 text-center"
                       }
                     >
                       <div className="figures font-mono text-xs font-semibold text-[var(--fleet-text)]">
                         P{port.port}
                       </div>
-                      <div className="truncate text-[10px] text-[var(--fleet-muted)]">
+                      <div
+                        className={
+                          port.target_node_id
+                            ? "truncate text-[11px] text-[var(--fleet-info-text)]"
+                            : "truncate text-[11px] text-[var(--fleet-muted)]"
+                        }
+                      >
                         {port.target_node_id ?? "free"}
                       </div>
                     </li>

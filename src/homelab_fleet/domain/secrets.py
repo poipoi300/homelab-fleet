@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from typing import Any
 
 from pydantic import JsonValue
+
+_BASIC_AUTH_RE = re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
 
 _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
@@ -19,6 +23,7 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,})"
         ),
     ),
+    ("telegram-bot-token", re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}")),
     ("anthropic-key", re.compile(r"(?<![A-Za-z0-9-])sk-ant-[A-Za-z0-9_-]{16,}")),
     ("openai-key", re.compile(r"(?<![A-Za-z0-9-])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
     ("xai-key", re.compile(r"(?<![A-Za-z0-9-])xai-[A-Za-z0-9_-]{16,}")),
@@ -26,9 +31,14 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws-access-key", re.compile(r"(?<![A-Za-z0-9-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
     ("google-api-key", re.compile(r"(?<![A-Za-z0-9-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])")),
     ("op-service-token", re.compile(r"(?<![A-Za-z0-9-])op_service_account_[A-Za-z0-9_-]{12,}")),
-    ("bearer-header", re.compile(r"(?i)(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,}")),
-    ("basic-auth-header", re.compile(r"(?i)(?<![A-Za-z0-9-])Basic\s+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")),
+    (
+        "bearer-header",
+        re.compile(r"(?i)(?:Authorization\s*:\s*Bearer\s+\S+|(?<![A-Za-z0-9-])Bearer\s+[A-Za-z0-9._~+/=-]{12,})"),
+    ),
+    ("basic-auth-header", _BASIC_AUTH_RE),
     ("jwt-token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("cli-inline-password", re.compile(r"(?i)\b(?:ipmitool\b[^\r\n]*?-P\s+\S+|mysql\b[^\r\n]*?-p[^\s]+)")),
+    ("url-auth-param", re.compile(r"(?i)[?&#]auth=[^\s&#\"']+")),
     (
         "inline-secret-assignment",
         re.compile(
@@ -49,12 +59,15 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "secret",
     "privatekey",
     "presharedkey",
+    "psk",
     "apikey",
     "apitoken",
     "authtoken",
     "accesstoken",
     "credential",
     "bearer",
+    "authorization",
+    "cookie",
 )
 
 # Strictly opaque structural token-identifier fields (never secret_ref, api_token_id, password_token_id, etc.).
@@ -73,7 +86,7 @@ def is_sensitive_key(key: str) -> bool:
     norm = _normalize_key(key)
     if not norm or norm in _SAFE_TOKEN_META_KEYS:
         return False
-    if norm == "token" or norm.endswith("token"):
+    if norm in {"token", "auth"} or norm.endswith("token"):
         return True
     return any(marker in norm for marker in _SENSITIVE_KEY_SUBSTRINGS)
 
@@ -96,11 +109,26 @@ def is_secret_ref_dict(value: object) -> bool:
     )
 
 
+def _looks_like_basic_auth_payload(payload: str) -> bool:
+    """Return True when a `Basic <token>` payload decodes to `user:pass` or is a long base64 token."""
+    raw = payload.rstrip("=")
+    if len(raw) % 4 == 1:
+        return False
+    padded = raw + "=" * (-len(raw) % 4)
+    try:
+        decoded = base64.b64decode(padded, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return False
+    return ":" in decoded or len(raw) >= 16
+
+
 def find_secret_violation(text: str, *, allow_keys: frozenset[str] = frozenset()) -> str | None:
     """Return the first matching secret rule name if `text` looks like raw secret material."""
     allowed_norm = {_normalize_key(key) for key in allow_keys}
     for label, pattern in _SECRET_VALUE_PATTERNS:
         for match in pattern.finditer(text):
+            if label == "basic-auth-header" and not _looks_like_basic_auth_payload(match.group(1)):
+                continue
             if label == "inline-secret-assignment":
                 key_name = match.group(1)
                 val = match.group(2)

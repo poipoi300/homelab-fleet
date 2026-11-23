@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from collections.abc import Mapping
@@ -220,7 +221,10 @@ class FleetMcpServer:
     async def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
         reader = stdin or sys.stdin
         writer = stdout or sys.stdout
-        for line in reader:
+        while True:
+            line = await asyncio.to_thread(reader.readline)
+            if not line:
+                break
             raw = line.strip()
             if not raw:
                 continue

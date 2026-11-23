@@ -182,6 +182,8 @@ def resolve_http_identity(
     headers: Headers,
     client_host: str | None,
     trusted_proxies: frozenset[str],
+    *,
+    allow_local_operator: bool = True,
 ) -> tuple[str, CapabilityTier]:
     """Authenticate an HTTP caller into `(actor, tier)` enforcing fail-closed trusted-proxy SSO boundaries.
 
@@ -191,9 +193,9 @@ def resolve_http_identity(
       - `fleet-apply-safe` -> `apply_safe`
       - `fleet-planner` -> `plan_only`
       - missing or unrecognized group -> `read_only`
-    - Direct local loopback peer (`127.0.0.1` / `::1`) when NO loopback proxy is configured:
-      `("local", "full_operator")`.
-    - Untrusted non-loopback peer: rejected with HTTP 403.
+    - Direct local loopback peer (`127.0.0.1` / `::1`) when NO loopback proxy is configured and
+      `allow_local_operator=True`: `("local", "full_operator")`.
+    - Untrusted non-loopback peer (or direct loopback when `allow_local_operator=False`): rejected with HTTP 403.
     """
     peer = normalize_peer_ip(client_host)
     if _is_trusted_proxy_peer(peer, trusted_proxies):
@@ -213,8 +215,10 @@ def resolve_http_identity(
         if "fleet-planner" in groups:
             return remote_user, "plan_only"
         return remote_user, "read_only"
-    if is_loopback_peer(peer):
+    if allow_local_operator and is_loopback_peer(peer):
         return "local", "full_operator"
+    if not allow_local_operator and is_loopback_peer(peer):
+        raise ActionError("direct local operator access is disabled; authenticate through a trusted proxy", status=403)
     raise ActionError("direct non-loopback requests require an authenticated trusted reverse proxy", status=403)
 
 
@@ -254,8 +258,12 @@ class OriginGuard:
                     parsed is None
                     or parsed[0] != expected_scheme
                     or parsed[1] not in self.allowed_hosts
-                    or (expected_port is not None and parsed[2] != expected_port)
+                    or expected_port is None
+                    or parsed[2] != expected_port
                 ):
+                    if scope["type"] == "websocket":
+                        await send({"type": "websocket.close", "code": 1008})
+                        return
                     await PlainTextResponse("Forbidden origin", status_code=403)(scope, receive, send)
                     return
         await self.app(scope, receive, send)

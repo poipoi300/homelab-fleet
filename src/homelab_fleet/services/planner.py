@@ -291,7 +291,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
 
             steps = len(all_steps)
             self._applied_count += 1
-            self.set_state(PlannerState(last_plan=plan, applied_count=self._applied_count))
+            # Clear last_plan after apply so reusing the same draft_id never resurrects an applied plan.
+            self.set_state(PlannerState(last_plan=None, applied_count=self._applied_count))
             self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=steps))
             return ApplyResult(
                 plan_id=plan.plan_id,

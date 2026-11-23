@@ -170,7 +170,13 @@ def _typed_endpoint(
     return endpoint
 
 
-def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxies: frozenset[str]) -> None:
+def _mount_service(
+    router: APIRouter,
+    service: Service[Any, Any],
+    trusted_proxies: frozenset[str],
+    *,
+    allow_local_operator: bool,
+) -> None:
     base = f"/api/services/{service.id}"
     snapshot_model = create_model(
         f"{service.State.__name__}Snapshot", __base__=BaseModel, rev=(int, ...), state=(service.State, ...)
@@ -178,14 +184,18 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
 
     async def get_config(http_request: Request) -> BaseModel:
         client_host = http_request.client.host if http_request.client else None
-        resolve_http_identity(http_request.headers, client_host, trusted_proxies)
+        resolve_http_identity(
+            http_request.headers, client_host, trusted_proxies, allow_local_operator=allow_local_operator
+        )
         await service.runtime.sync_external_changes()
         current: BaseModel = service.config
         return current
 
     async def put_config(http_request: Request, config: BaseModel) -> BaseModel:
         client_host = http_request.client.host if http_request.client else None
-        actor, tier = resolve_http_identity(http_request.headers, client_host, trusted_proxies)
+        actor, tier = resolve_http_identity(
+            http_request.headers, client_host, trusted_proxies, allow_local_operator=allow_local_operator
+        )
         if TIER_ORDER[tier] < TIER_ORDER["full_operator"]:
             await service.runtime.record_audit(
                 actor=actor,
@@ -209,7 +219,9 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
 
     async def get_state(http_request: Request) -> BaseModel:
         client_host = http_request.client.host if http_request.client else None
-        resolve_http_identity(http_request.headers, client_host, trusted_proxies)
+        resolve_http_identity(
+            http_request.headers, client_host, trusted_proxies, allow_local_operator=allow_local_operator
+        )
         await service.runtime.sync_external_changes()
         service.runtime.states.flush()
         return snapshot_model(rev=service.runtime.states.snapshot(service.id).rev, state=service.state)
@@ -239,7 +251,7 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
         tags=[service.id],
     )
     for bound in service.bound_actions():
-        _mount_action(router, base, service, bound, trusted_proxies)
+        _mount_action(router, base, service, bound, trusted_proxies, allow_local_operator=allow_local_operator)
 
 
 def _mount_action(
@@ -248,10 +260,14 @@ def _mount_action(
     service: Service[Any, Any],
     bound: BoundAction,
     trusted_proxies: frozenset[str],
+    *,
+    allow_local_operator: bool,
 ) -> None:
     async def invoke(http_request: Request, request: BaseModel) -> BaseModel:
         client_host = http_request.client.host if http_request.client else None
-        actor, tier = resolve_http_identity(http_request.headers, client_host, trusted_proxies)
+        actor, tier = resolve_http_identity(
+            http_request.headers, client_host, trusted_proxies, allow_local_operator=allow_local_operator
+        )
         return await service.runtime.invoke(
             service.id,
             bound.id,
@@ -315,7 +331,8 @@ def _spa(static_dir: Path) -> Callable[[str], Awaitable[FileResponse]]:
     index = root / "index.html"
 
     async def serve(path: str) -> FileResponse:
-        if path.startswith("api/"):
+        clean = path.strip("/")
+        if clean == "api" or clean.startswith("api/") or clean in {"docs", "redoc", "openapi.json"}:
             raise HTTPException(status_code=404)
         candidate = (root / path).resolve()
         if path and candidate.is_file() and root in candidate.parents:
@@ -331,6 +348,7 @@ def create_app(
     static_dir: Path | None = None,
     allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
     trusted_proxies: Iterable[str] = (),
+    allow_local_operator: bool = True,
     enroll_rate_limit: int = 10,
 ) -> FastAPI:
     """Create the FastAPI application from a registered Runtime."""
@@ -348,7 +366,15 @@ def create_app(
             ready.clear()
             await runtime.stop()
 
-    app = FastAPI(title="homelab-fleet", version="1", lifespan=lifespan)
+    # Disable unauthenticated /docs, /redoc, and /openapi.json routes; CLI exports OpenAPI offline.
+    app = FastAPI(
+        title="homelab-fleet",
+        version="1",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     restrict_access(app, allowed_hosts, trusted_proxies=proxy_set)
 
     @app.exception_handler(ActionError)
@@ -406,14 +432,14 @@ def create_app(
     @app.get("/api/services", operation_id="list_services")
     async def list_services(http_request: Request) -> list[ServiceDescriptor]:
         client_host = http_request.client.host if http_request.client else None
-        resolve_http_identity(http_request.headers, client_host, proxy_set)
+        resolve_http_identity(http_request.headers, client_host, proxy_set, allow_local_operator=allow_local_operator)
         return [describe(service) for service in runtime.services.values()]
 
     @app.websocket("/api/events")
     async def events(websocket: WebSocket) -> None:
         client_host = websocket.client.host if websocket.client else None
         try:
-            resolve_http_identity(websocket.headers, client_host, proxy_set)
+            resolve_http_identity(websocket.headers, client_host, proxy_set, allow_local_operator=allow_local_operator)
         except ActionError:
             await websocket.close(code=1008)
             return
@@ -422,7 +448,7 @@ def create_app(
 
     router = APIRouter()
     for service in runtime.services.values():
-        _mount_service(router, service, proxy_set)
+        _mount_service(router, service, proxy_set, allow_local_operator=allow_local_operator)
     app.include_router(router)
 
     if static_dir is not None and (static_dir / "index.html").is_file():

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Draft, DriverDescriptor, FleetNode, SocketSpec, TopologyEdge } from "@/api/client";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView, StatusBadge } from "@/schema/SchemaView";
@@ -61,6 +61,7 @@ export function NodeCanvasView({
   const [layer, setLayer] = useState<LayerFilter>("all");
   const [activeDraftId, setActiveDraftId] = useState<string>("committed");
   const [selectedId, setSelectedId] = useState<string | null>(nodes[0]?.id ?? null);
+  const selectedIdRef = useRef<string | null>(selectedId);
   const [editedConfig, setEditedConfig] = useState<Record<string, unknown> | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -73,13 +74,29 @@ export function NodeCanvasView({
   const [edgeSwitchPort, setEdgeSwitchPort] = useState("12");
   const [edgeVlanId, setEdgeVlanId] = useState("1");
   const [edgeHostOrFqdn, setEdgeHostOrFqdn] = useState("app.home.arpa");
+  const [edgeDnsRecordType, setEdgeDnsRecordType] = useState<"A" | "AAAA" | "CNAME">("A");
+  const [edgeDnsTargetIp, setEdgeDnsTargetIp] = useState("");
   const [edgeUpstreamPort, setEdgeUpstreamPort] = useState("8000");
+  const [edgeAuthRequired, setEdgeAuthRequired] = useState(true);
+  const [edgeWebsocket, setEdgeWebsocket] = useState(false);
+  const [edgeTlsUpstream, setEdgeTlsUpstream] = useState(false);
   const [edgeAuthPolicy, setEdgeAuthPolicy] = useState<
     "two_factor" | "one_factor" | "bypass" | "deny"
   >("two_factor");
   const [edgeAuthJustification, setEdgeAuthJustification] = useState("");
   const [edgeIsolation, setEdgeIsolation] = useState<"native" | "docker" | "vm" | "lxc">("native");
   const [edgeAllowedIps, setEdgeAllowedIps] = useState("10.8.0.10/32");
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (activeDraftId !== "committed" && !drafts.some((item) => item.draft_id === activeDraftId)) {
+      setActiveDraftId("committed");
+      setEditedConfig(null);
+    }
+  }, [activeDraftId, drafts]);
 
   const activeDraft = useMemo(
     () => drafts.find((item) => item.draft_id === activeDraftId) ?? null,
@@ -158,14 +175,19 @@ export function NodeCanvasView({
         speed_mbps: 1000,
       },
       manages_bmc: { kind: "manages_bmc", channel: "lanplus" },
-      dns_record: { kind: "dns_record", fqdn: host, record_type: "A", target_ip: null },
+      dns_record: {
+        kind: "dns_record",
+        fqdn: host,
+        record_type: edgeDnsRecordType,
+        target_ip: edgeDnsTargetIp.trim() || null,
+      },
       http_upstream: {
         kind: "http_upstream",
         hostname: host,
         upstream_port: Number.parseInt(edgeUpstreamPort, 10) || 8000,
-        tls_upstream: false,
-        websocket: false,
-        auth_required: true,
+        tls_upstream: edgeTlsUpstream,
+        websocket: edgeWebsocket,
+        auth_required: edgeAuthRequired,
       },
       auth_policy: {
         kind: "auth_policy",
@@ -191,6 +213,78 @@ export function NodeCanvasView({
       data: dataMap[edgeKind],
     };
   };
+
+  const canvasBounds = useMemo(() => {
+    let maxX = 1100;
+    let maxY = 820;
+    for (const node of activeNodes) {
+      const pos = node.canvas_pos ?? { x: 0, y: 0 };
+      if (pos.x > maxX) maxX = pos.x;
+      if (pos.y > maxY) maxY = pos.y;
+    }
+    return { width: maxX + 280, height: maxY + 240 };
+  }, [activeNodes]);
+
+  const edgeGeometries = useMemo(() => {
+    const pairBuckets = new Map<string, TopologyEdge[]>();
+    for (const edge of visibleEdges) {
+      const pairKey =
+        edge.source_node < edge.target_node
+          ? `${edge.source_node}::${edge.target_node}`
+          : `${edge.target_node}::${edge.source_node}`;
+      const list = pairBuckets.get(pairKey) ?? [];
+      list.push(edge);
+      pairBuckets.set(pairKey, list);
+    }
+    return visibleEdges.flatMap((edge) => {
+      const src = nodeMap.get(edge.source_node);
+      const dst = nodeMap.get(edge.target_node);
+      if (!src || !dst) return [];
+      const pairKey =
+        edge.source_node < edge.target_node
+          ? `${edge.source_node}::${edge.target_node}`
+          : `${edge.target_node}::${edge.source_node}`;
+      const siblings = pairBuckets.get(pairKey) ?? [edge];
+      const idx = siblings.indexOf(edge);
+      const offset = (idx - (siblings.length - 1) / 2) * 20;
+      const srcPos = src.canvas_pos ?? { x: 0, y: 0 };
+      const dstPos = dst.canvas_pos ?? { x: 0, y: 0 };
+      const cardWidth = 208;
+      let path: string;
+      let labelX: number;
+      let labelY: number;
+
+      if (dstPos.x >= srcPos.x + cardWidth + 12) {
+        const x1 = srcPos.x + cardWidth;
+        const y1 = srcPos.y + 38 + offset;
+        const x2 = dstPos.x;
+        const y2 = dstPos.y + 38 + offset;
+        const mx = (x1 + x2) / 2;
+        path = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+        labelX = mx;
+        labelY = (y1 + y2) / 2 - 5;
+      } else if (srcPos.x >= dstPos.x + cardWidth + 12) {
+        const x1 = srcPos.x;
+        const y1 = srcPos.y + 38 + offset;
+        const x2 = dstPos.x + cardWidth;
+        const y2 = dstPos.y + 38 + offset;
+        const mx = (x1 + x2) / 2;
+        path = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+        labelX = mx;
+        labelY = (y1 + y2) / 2 - 5;
+      } else {
+        const x1 = srcPos.x + cardWidth;
+        const y1 = srcPos.y + 38;
+        const x2 = dstPos.x + cardWidth;
+        const y2 = dstPos.y + 38;
+        const bowX = Math.max(x1, x2) + 52 + idx * 24;
+        path = `M ${x1} ${y1} C ${bowX} ${y1}, ${bowX} ${y2}, ${x2} ${y2}`;
+        labelX = bowX + 6;
+        labelY = (y1 + y2) / 2;
+      }
+      return [{ edge, path, labelX, labelY }];
+    });
+  }, [visibleEdges, nodeMap]);
 
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-4">
@@ -233,7 +327,7 @@ export function NodeCanvasView({
                 onClick={() => setLayer(option)}
                 className={
                   layer === option
-                    ? "rounded-md border border-sky-600 bg-sky-50 px-3 py-1 text-xs font-medium text-sky-900 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-200"
+                    ? "rounded-md border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-3 py-1 text-xs font-medium text-[var(--fleet-info-text)]"
                     : "rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-3 py-1 text-xs font-medium text-[var(--fleet-muted)] hover:text-[var(--fleet-text)]"
                 }
               >
@@ -245,44 +339,37 @@ export function NodeCanvasView({
       </div>
 
       <div className="grid gap-4 lg:grid-cols-[1fr_22rem]">
-        <div className="relative min-h-[34rem] overflow-auto rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-4">
-          <div className="relative h-[960px] w-[1420px]">
+        <div className="relative h-[min(72vh,44rem)] min-h-[30rem] overflow-auto rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-4">
+          <div
+            className="relative"
+            style={{ width: canvasBounds.width, height: canvasBounds.height }}
+          >
             <svg
               aria-label="Topology edges"
-              className="pointer-events-none absolute inset-0 h-[960px] w-[1420px]"
+              width={canvasBounds.width}
+              height={canvasBounds.height}
+              className="pointer-events-none absolute inset-0"
             >
-              {visibleEdges.map((edge) => {
-                const src = nodeMap.get(edge.source_node);
-                const dst = nodeMap.get(edge.target_node);
-                if (!src || !dst) return null;
-                const srcPos = src.canvas_pos ?? { x: 0, y: 0 };
-                const dstPos = dst.canvas_pos ?? { x: 0, y: 0 };
-                const x1 = srcPos.x + 208;
-                const y1 = srcPos.y + 34;
-                const x2 = dstPos.x;
-                const y2 = dstPos.y + 34;
-                const mx = (x1 + x2) / 2;
-                return (
-                  <g key={edge.id}>
-                    <path
-                      d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
-                      fill="none"
-                      stroke="var(--fleet-edge-stroke)"
-                      strokeOpacity={0.65}
-                      strokeWidth={1.75}
-                    />
-                    <text
-                      x={mx}
-                      y={(y1 + y2) / 2 - 4}
-                      textAnchor="middle"
-                      fill="var(--fleet-edge-label)"
-                      fontSize={10}
-                    >
-                      {edge.data.kind}
-                    </text>
-                  </g>
-                );
-              })}
+              {edgeGeometries.map(({ edge, path, labelX, labelY }) => (
+                <g key={edge.id}>
+                  <path
+                    d={path}
+                    fill="none"
+                    stroke="var(--fleet-edge-stroke)"
+                    strokeOpacity={0.65}
+                    strokeWidth={1.75}
+                  />
+                  <text
+                    x={labelX}
+                    y={labelY}
+                    textAnchor="middle"
+                    fill="var(--fleet-edge-label)"
+                    fontSize={11}
+                  >
+                    {edge.data.kind}
+                  </text>
+                </g>
+              ))}
             </svg>
             {activeNodes.map((node) => {
               const active = node.id === selected?.id;
@@ -311,15 +398,15 @@ export function NodeCanvasView({
                     <span>{node.lifecycle}</span>
                   </div>
                   {inSockets.length > 0 || outSockets.length > 0 ? (
-                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-[10px]">
-                      <div className="flex flex-col gap-0.5 text-emerald-700 dark:text-emerald-300">
+                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-[11px]">
+                      <div className="flex flex-col gap-0.5 text-[var(--fleet-good-text)]">
                         {inSockets.map((sock) => (
                           <span key={sock.id} data-socket={`in:${sock.id}`}>
                             ● {sock.id}
                           </span>
                         ))}
                       </div>
-                      <div className="flex flex-col items-end gap-0.5 text-sky-800 dark:text-sky-300">
+                      <div className="flex flex-col items-end gap-0.5 text-[var(--fleet-info-text)]">
                         {outSockets.map((sock) => (
                           <span key={sock.id} data-socket={`out:${sock.id}`}>
                             {sock.id} ●
@@ -334,11 +421,11 @@ export function NodeCanvasView({
           </div>
         </div>
 
-        <aside className="flex flex-col gap-3 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
+        <aside className="flex max-h-[min(72vh,44rem)] flex-col gap-3 overflow-y-auto rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
           {saveError ? (
             <div
               role="alert"
-              className="rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800 dark:border-rose-700/70 dark:bg-rose-950/60 dark:text-rose-200"
+              className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-2.5 py-1.5 text-xs text-[var(--fleet-bad-text)]"
             >
               {saveError}
             </div>
@@ -346,7 +433,7 @@ export function NodeCanvasView({
           {saveMessage ? (
             <div
               role="status"
-              className="rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/50 dark:text-emerald-200"
+              className="rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-2.5 py-1.5 text-xs text-[var(--fleet-good-text)]"
             >
               {saveMessage}
             </div>
@@ -376,6 +463,7 @@ export function NodeCanvasView({
                         onSubmit={(event) => {
                           event.preventDefault();
                           setSaveError(null);
+                          const targetNodeId = selected.id;
                           const nextConfig = (editedConfig ??
                             selected.config) as FleetNode["config"];
                           void onSaveNodeToDraft(activeDraft.draft_id, {
@@ -383,8 +471,10 @@ export function NodeCanvasView({
                             config: nextConfig,
                           })
                             .then(() => {
-                              setEditedConfig(null);
-                              setSaveMessage(`Updated ${selected.id} in draft.`);
+                              if (selectedIdRef.current === targetNodeId) {
+                                setEditedConfig(null);
+                              }
+                              setSaveMessage(`Updated ${targetNodeId} in draft.`);
                             })
                             .catch((err: unknown) => {
                               setSaveMessage(null);
@@ -393,6 +483,7 @@ export function NodeCanvasView({
                         }}
                       >
                         <SchemaForm
+                          key={selected.id}
                           schema={selectedDriver.config_schema as JsonSchema}
                           value={
                             editedConfig ?? (selected.config as unknown as Record<string, unknown>)
@@ -402,7 +493,7 @@ export function NodeCanvasView({
                         />
                         <button
                           type="submit"
-                          className="self-start rounded-md bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-600"
+                          className="self-start rounded-md bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800"
                         >
                           Save node to draft
                         </button>
@@ -443,7 +534,7 @@ export function NodeCanvasView({
                                 setSaveError(String(err));
                               });
                           }}
-                          className="rounded border border-rose-300 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/60"
+                          className="rounded border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--fleet-bad-text)] hover:brightness-95"
                         >
                           Remove
                         </button>
@@ -488,7 +579,7 @@ export function NodeCanvasView({
                 placeholder="edge-id (e.g. dep-app-db)"
                 value={edgeId}
                 onChange={(event) => setEdgeId(event.target.value)}
-                className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
+                className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
               />
               <select
                 aria-label="Edge kind"
@@ -559,19 +650,71 @@ export function NodeCanvasView({
                   placeholder="app.home.arpa"
                   value={edgeHostOrFqdn}
                   onChange={(event) => setEdgeHostOrFqdn(event.target.value)}
-                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
                 />
               ) : null}
+              {edgeKind === "dns_record" ? (
+                <div className="grid grid-cols-[5.5rem_1fr] gap-1.5">
+                  <select
+                    aria-label="DNS record type"
+                    value={edgeDnsRecordType}
+                    onChange={(event) =>
+                      setEdgeDnsRecordType(event.target.value as "A" | "AAAA" | "CNAME")
+                    }
+                    className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                  >
+                    <option value="A">A</option>
+                    <option value="AAAA">AAAA</option>
+                    <option value="CNAME">CNAME</option>
+                  </select>
+                  <input
+                    type="text"
+                    aria-label="DNS target IP"
+                    placeholder="Optional target IP"
+                    value={edgeDnsTargetIp}
+                    onChange={(event) => setEdgeDnsTargetIp(event.target.value)}
+                    className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+                  />
+                </div>
+              ) : null}
               {edgeKind === "http_upstream" ? (
-                <input
-                  type="number"
-                  aria-label="HTTP upstream port"
-                  min={1}
-                  max={65535}
-                  value={edgeUpstreamPort}
-                  onChange={(event) => setEdgeUpstreamPort(event.target.value)}
-                  className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
-                />
+                <div className="flex flex-col gap-1.5">
+                  <input
+                    type="number"
+                    aria-label="HTTP upstream port"
+                    min={1}
+                    max={65535}
+                    value={edgeUpstreamPort}
+                    onChange={(event) => setEdgeUpstreamPort(event.target.value)}
+                    className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                  />
+                  <div className="flex flex-wrap gap-3 text-[11px] text-[var(--fleet-text)]">
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={edgeAuthRequired}
+                        onChange={(event) => setEdgeAuthRequired(event.target.checked)}
+                      />
+                      <span>Auth</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={edgeWebsocket}
+                        onChange={(event) => setEdgeWebsocket(event.target.checked)}
+                      />
+                      <span>WebSocket</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={edgeTlsUpstream}
+                        onChange={(event) => setEdgeTlsUpstream(event.target.checked)}
+                      />
+                      <span>TLS</span>
+                    </label>
+                  </div>
+                </div>
               ) : null}
               {edgeKind === "auth_policy" ? (
                 <div className="flex flex-col gap-1.5">
@@ -597,7 +740,7 @@ export function NodeCanvasView({
                       placeholder="Justification for auth bypass"
                       value={edgeAuthJustification}
                       onChange={(event) => setEdgeAuthJustification(event.target.value)}
-                      className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                      className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
                     />
                   ) : null}
                 </div>
@@ -624,12 +767,12 @@ export function NodeCanvasView({
                   placeholder="10.8.0.10/32"
                   value={edgeAllowedIps}
                   onChange={(event) => setEdgeAllowedIps(event.target.value)}
-                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
+                  className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
                 />
               ) : null}
               <button
                 type="submit"
-                className="self-start rounded-md border border-sky-700 bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600"
+                className="self-start rounded-md border border-sky-700 bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-800"
               >
                 Add edge to draft
               </button>

@@ -13,6 +13,7 @@ import {
   safeHttpUrl,
   updateServiceConfig,
 } from "@/api/client";
+import { buildAllowedDevOrigins, isAllowedDevOrigin } from "@/api/devOrigin";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView, StatusBadge } from "@/schema/SchemaView";
 import {
@@ -26,6 +27,7 @@ import {
 } from "@/schema/schema";
 import { NodeCanvasView } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
+import { ProfilesView } from "@/views/ProfilesView";
 import { SettingsView } from "@/views/SettingsView";
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -1306,5 +1308,242 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     );
     expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
     unmount();
+  });
+
+  test("validates dev proxy origin guard, draft save merge, SecretRef reset, PlanView reuse, and dotted provenance paths", async () => {
+    // 1. Dev server Origin guard accepts exact loopback origins and rejects foreign or cross-port origins
+    const allowed = buildAllowedDevOrigins("127.0.0.1", 5180);
+    expect(isAllowedDevOrigin("http://127.0.0.1:5180", allowed)).toBe(true);
+    expect(isAllowedDevOrigin("http://localhost:5180", allowed)).toBe(true);
+    expect(isAllowedDevOrigin("http://[::1]:5180", allowed)).toBe(true);
+    expect(isAllowedDevOrigin(null, allowed)).toBe(true);
+    expect(isAllowedDevOrigin("https://evil.example", allowed)).toBe(false);
+    expect(isAllowedDevOrigin("http://127.0.0.1:8188", allowed)).toBe(false);
+    expect(isAllowedDevOrigin("null", allowed)).toBe(false);
+
+    // 2. SecretRef enum_labels + key={selected.id} reset across two same-kind nodes + dns_record/http_upstream controls
+    const bladeDriver = {
+      node_kind: "truenas_blade",
+      title: "TrueNAS Blade",
+      description: "Immutable storage blade",
+      category: "storage",
+      supports_observe: true,
+      supports_apply: false,
+      transport: "API",
+      sockets: [],
+      config_schema: {
+        type: "object",
+        $defs: {
+          SecretRef: {
+            title: "SecretRef",
+            type: "object",
+            properties: {
+              provider: {
+                type: "string",
+                enum: ["bitwarden", "env"],
+                default: "bitwarden",
+                "x-ui": { enum_labels: { bitwarden: "Bitwarden Vault", env: "Environment Var" } },
+              },
+              ref: { type: "string", minLength: 1 },
+            },
+            required: ["ref"],
+          },
+        },
+        properties: {
+          hostname: { type: "string" },
+          api_secret: { anyOf: [{ $ref: "#/$defs/SecretRef" }, { type: "null" }], default: null },
+        },
+      },
+    };
+    const twoBlades = [
+      {
+        ...SAMPLE_NODES[0],
+        id: "blade-1",
+        label: "Blade 1",
+        config: { kind: "truenas_blade", hostname: "truenas-r1-c1", api_secret: null },
+        canvas_pos: { x: 40, y: 40 },
+      },
+      {
+        ...SAMPLE_NODES[0],
+        id: "blade-2",
+        label: "Blade 2",
+        config: { kind: "truenas_blade", hostname: "truenas-r1-c2", api_secret: null },
+        canvas_pos: { x: 340, y: 40 },
+      },
+    ];
+    const bladeDraft = {
+      draft_id: "blade-draft",
+      title: "Blade Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 10,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: twoBlades, edges: [] },
+    };
+    const addedEdges: unknown[] = [];
+    const { rerender } = render(
+      <NodeCanvasView
+        nodes={twoBlades as never}
+        edges={[]}
+        drafts={[bladeDraft] as never}
+        drivers={[bladeDriver] as never}
+        onSaveNodeToDraft={async () => {}}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          addedEdges.push(edge);
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "blade-draft" },
+    });
+    // Provider dropdown honors enum_labels ("Bitwarden Vault", "Environment Var")
+    const providerSelect = screen.getByLabelText("Api secret provider") as HTMLSelectElement;
+    expect(providerSelect.options[0]?.text).toBe("Bitwarden Vault");
+    fireEvent.change(providerSelect, { target: { value: "env" } });
+    expect(providerSelect.value).toBe("env");
+    // Switching to another truenas_blade node resets SecretRef provider state via key={selected.id}
+    fireEvent.click(screen.getByText("Blade 2"));
+    expect((screen.getByLabelText("Api secret provider") as HTMLSelectElement).value).toBe(
+      "bitwarden",
+    );
+    // Exercise dns_record record_type/target_ip and http_upstream checkboxes
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "dns_record" } });
+    fireEvent.change(screen.getByLabelText("DNS record type"), { target: { value: "AAAA" } });
+    fireEvent.change(screen.getByLabelText("DNS target IP"), { target: { value: "fd00::10" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "dns-v6" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge dns-v6"),
+    );
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "http_upstream" } });
+    fireEvent.click(screen.getByLabelText("Auth"));
+    fireEvent.click(screen.getByLabelText("WebSocket"));
+    fireEvent.click(screen.getByLabelText("TLS"));
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "http-flags" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge http-flags"),
+    );
+    expect(addedEdges.length).toBe(2);
+    // When selected draft disappears (e.g. applied/deleted), graph selector resets to committed
+    rerender(
+      <NodeCanvasView
+        nodes={twoBlades as never}
+        edges={[]}
+        drafts={[]}
+        drivers={[bladeDriver] as never}
+      />,
+    );
+    expect((screen.getByLabelText("Active graph source") as HTMLSelectElement).value).toBe(
+      "committed",
+    );
+    cleanup();
+
+    // 3. App immediately merges returned Draft on save so NodeCanvas inputs never snap back before WS flush
+    let currentNodes = structuredClone(SAMPLE_NODES);
+    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/actions/upsert-node") && init?.body) {
+        const payload = JSON.parse(String(init.body)) as {
+          draft_id: string;
+          node: (typeof SAMPLE_NODES)[number];
+        };
+        currentNodes = currentNodes.map((n) => (n.id === payload.node.id ? payload.node : n));
+        return new Response(
+          JSON.stringify({
+            draft_id: payload.draft_id,
+            title: "Demo Draft",
+            base_revision: 1,
+            source: "ui",
+            created_at: 1,
+            graph: {
+              schema_version: 1,
+              revision: 1,
+              racks: [],
+              nodes: currentNodes,
+              edges: SAMPLE_EDGES,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+    render(
+      <App
+        initialStates={SAMPLE_STATES}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{ dashboard: { show_planned_cards: true } }}
+        disableLiveFetch
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+    fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "demo-draft" },
+    });
+    const ipInput = screen.getByLabelText("Management ip") as HTMLInputElement;
+    fireEvent.change(ipInput, { target: { value: "192.168.2.25" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Updated brain-1"),
+    );
+    expect((screen.getByLabelText("Management ip") as HTMLInputElement).value).toBe("192.168.2.25");
+    cleanup();
+
+    // 4. PlanView refuses to resurrect a previous lastPlan when a draft_id is reused at a newer revision/timestamp
+    const oldPlan = SAMPLE_STATES.planner?.state.last_plan;
+    const baseDraft = (
+      (SAMPLE_STATES.topology?.state.drafts ?? []) as Array<Record<string, unknown>>
+    )[0];
+    const reusedDraft = {
+      ...baseDraft,
+      base_revision: 2,
+      created_at: 500,
+    };
+    render(
+      <PlanView
+        drafts={[reusedDraft] as never}
+        committedRevision={2}
+        lastPlan={oldPlan as never}
+        onSimulate={async () => oldPlan as never}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Apply Plan" })).toBeNull();
+    cleanup();
+
+    // 5. ProfilesView resolves keyed provenance paths with dots (e.g. hardware.nics[eth0.10].speed_mbps)
+    render(
+      <ProfilesView
+        profiles={SAMPLE_STATES.profiles?.state.profiles as never}
+        mixins={SAMPLE_STATES.profiles?.state.mixins as never}
+        nodes={SAMPLE_NODES as never}
+        onResolveProfile={async () => ({
+          profile_id: "ubuntu-server-base",
+          node_kind: "linux_host",
+          chain: ["ubuntu-server-base"],
+          applied_mixins: [],
+          values: { hardware: { nics: [{ id: "eth0.10", speed_mbps: 2500 }] } },
+          provenance: [
+            {
+              path: "hardware.nics[eth0.10].speed_mbps",
+              layer_kind: "mixin",
+              source_id: "mixin-10gbe-nic",
+            },
+          ],
+        })}
+        onPreviewUsb={async () => ({
+          node_id: "brain-1",
+          target_os: "ubuntu",
+          profile_id: "ubuntu-server-base",
+          enrollment_token_id: "preview",
+          files: {},
+          sha256sums: {},
+        })}
+      />,
+    );
+    const [inspectBtn] = screen.getAllByRole("button", { name: "Inspect provenance" });
+    expect(inspectBtn).toBeDefined();
+    if (inspectBtn) fireEvent.click(inspectBtn);
+    await waitFor(() => expect(screen.getByText("2500")).toBeTruthy());
   });
 });

@@ -1204,18 +1204,19 @@ def build_plan(
     deps = _step_dependencies(steps_by_node, current, draft.graph)
     waves, cyclic_leftover = _toposort_layers(step_list, deps)
     if cyclic_leftover:
-        cycle_nodes = [step.node_id for step in cyclic_leftover]
-        diagnostics.append(
-            PreflightDiagnostic(
-                code="DEPENDENCY_CYCLE",
-                severity="error",
-                message=(
-                    f"Execution plan contains a cyclic dependency among step(s): "
-                    f"{', '.join(step.step_id for step in cyclic_leftover)}."
-                ),
-                node_ids=cycle_nodes,
+        if not any(diag.code == "DEPENDENCY_CYCLE" for diag in diagnostics):
+            cycle_nodes = [step.node_id for step in cyclic_leftover]
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="DEPENDENCY_CYCLE",
+                    severity="error",
+                    message=(
+                        f"Execution plan contains a cyclic dependency among step(s): "
+                        f"{', '.join(step.step_id for step in cyclic_leftover)}."
+                    ),
+                    node_ids=cycle_nodes,
+                )
             )
-        )
         waves.append(cyclic_leftover)
 
     phases: list[ExecutionPhase] = []
@@ -1227,12 +1228,16 @@ def build_plan(
         _stage_num, stage_name = _CREATE_STAGE_ORDER[first.node_kind]
         if is_cycle_wave:
             phase_slug = "blocked-dependency-cycle"
-        elif first.operation == "delete":
+        elif all(step.operation == "delete" for step in wave_steps):
             phase_slug = f"teardown-{stage_name}"
-        elif first.operation == "update" and has_critical:
+        elif any(step.operation == "delete" for step in wave_steps):
             phase_slug = f"contract-{stage_name}"
+        elif all(step.operation == "create" for step in wave_steps):
+            phase_slug = f"deploy-{stage_name}"
+        elif has_critical:
+            phase_slug = f"update-critical-{stage_name}"
         else:
-            phase_slug = f"expand-{stage_name}"
+            phase_slug = f"update-{stage_name}"
 
         wired: list[PlanStep] = []
         for step in wave_steps:

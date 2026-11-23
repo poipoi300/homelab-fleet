@@ -12,6 +12,7 @@ const RISK_TONE: Record<ExecutionPlan["highest_risk"], Tone> = {
 
 export function PlanView({
   drafts,
+  committedRevision,
   lastPlan,
   plansByDraft = {},
   staleDraftIds = [],
@@ -21,6 +22,7 @@ export function PlanView({
   onApply,
 }: {
   drafts: Draft[];
+  committedRevision?: number;
   lastPlan: ExecutionPlan | null;
   plansByDraft?: Record<string, ExecutionPlan>;
   staleDraftIds?: string[];
@@ -52,9 +54,16 @@ export function PlanView({
     : null;
   const activeDraftId = selectedDraft?.draft_id ?? null;
   const selectedIsStale = activeDraftId !== null && staleDraftIds.includes(activeDraftId);
+  const lastPlanMatchesSelected =
+    selectedDraft !== null &&
+    !selectedIsStale &&
+    lastPlan !== null &&
+    lastPlan.draft_id === selectedDraft.draft_id &&
+    lastPlan.base_revision === selectedDraft.base_revision &&
+    (committedRevision === undefined || lastPlan.committed_revision === committedRevision) &&
+    lastPlan.generated_at >= selectedDraft.created_at;
   const activePlan = activeDraftId
-    ? (plansByDraft[activeDraftId] ??
-      (!selectedIsStale && lastPlan && lastPlan.draft_id === activeDraftId ? lastPlan : null))
+    ? (plansByDraft[activeDraftId] ?? (lastPlanMatchesSelected ? lastPlan : null))
     : null;
 
   const needsApproval =
@@ -102,7 +111,7 @@ export function PlanView({
               placeholder="add-caddy-route"
               value={newDraftId}
               onChange={(event) => setNewDraftId(event.target.value)}
-              className="w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)]"
+              className="w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
             />
           </label>
           <label className="flex flex-1 flex-col gap-1 text-xs text-[var(--fleet-muted)]">
@@ -112,7 +121,7 @@ export function PlanView({
               placeholder="Describe the change..."
               value={newTitle}
               onChange={(event) => setNewTitle(event.target.value)}
-              className="min-w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-text)]"
+              className="min-w-48 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
             />
           </label>
           <button
@@ -127,7 +136,7 @@ export function PlanView({
       {planError ? (
         <div
           role="alert"
-          className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-700/70 dark:bg-rose-950/60 dark:text-rose-200"
+          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
         >
           {planError}
         </div>
@@ -136,7 +145,7 @@ export function PlanView({
       {applyBanner ? (
         <div
           role="status"
-          className="rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/50 dark:text-emerald-200"
+          className="rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs text-[var(--fleet-good-text)]"
         >
           {applyBanner}
         </div>
@@ -182,7 +191,7 @@ export function PlanView({
                         setPlanError(String(err)),
                       );
                     }}
-                    className="rounded-md bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600"
+                    className="rounded-md bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-800"
                   >
                     Run fleet plan
                   </button>
@@ -196,7 +205,7 @@ export function PlanView({
       {selectedIsStale && !activePlan ? (
         <div
           role="alert"
-          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200"
+          className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs text-[var(--fleet-warn-text)]"
         >
           Draft <code className="font-mono">{activeDraftId}</code> changed after the last plan run.
           Re-run <strong>Run fleet plan</strong> to inspect the updated diff before applying.
@@ -236,7 +245,7 @@ export function PlanView({
                       .then((minted) => setReceipt(minted))
                       .catch((err: unknown) => setPlanError(String(err)));
                   }}
-                  className="rounded-md border border-amber-500 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200 dark:hover:bg-amber-900/60"
+                  className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-1 text-xs font-medium text-[var(--fleet-warn-text)] hover:brightness-95"
                 >
                   Mint Approval Token
                 </button>
@@ -262,7 +271,7 @@ export function PlanView({
                       })
                       .catch((err: unknown) => setPlanError(String(err)));
                   }}
-                  className="rounded-md bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="rounded-md bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Apply Plan
                 </button>
@@ -271,7 +280,7 @@ export function PlanView({
           </div>
 
           {tokenMatchesPlan && receipt ? (
-            <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
+            <div className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs text-[var(--fleet-warn-text)]">
               Human approval minted by <code className="font-mono">{receipt.issued_by}</code> for
               topology hash <code className="font-mono">{receipt.topology_hash}</code>. Ready to
               apply.
@@ -281,7 +290,7 @@ export function PlanView({
           {tokenMismatchesPlan && receipt ? (
             <div
               role="alert"
-              className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200"
+              className="rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs text-[var(--fleet-warn-text)]"
             >
               Minted approval token (<code className="font-mono">{receipt.plan_id}</code>) does not
               match the currently reviewed plan (

@@ -13,6 +13,21 @@
     --fleet-accent: #0369a1;
     --fleet-edge-stroke: #0369a1;
     --fleet-edge-label: #334155;
+    --fleet-good-bg: #ecfdf5;
+    --fleet-good-border: #6ee7b7;
+    --fleet-good-text: #065f46;
+    --fleet-warn-bg: #fffbeb;
+    --fleet-warn-border: #fcd34d;
+    --fleet-warn-text: #92400e;
+    --fleet-bad-bg: #fff1f2;
+    --fleet-bad-border: #fda4af;
+    --fleet-bad-text: #9f1239;
+    --fleet-info-bg: #f0f9ff;
+    --fleet-info-border: #7dd3fc;
+    --fleet-info-text: #075985;
+    --fleet-neutral-bg: #f1f5f9;
+    --fleet-neutral-border: #cbd5e1;
+    --fleet-neutral-text: #334155;
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
@@ -28,6 +43,21 @@
     --fleet-accent: #38bdf8;
     --fleet-edge-stroke: #38bdf8;
     --fleet-edge-label: #a1a1aa;
+    --fleet-good-bg: rgba(2, 44, 34, 0.7);
+    --fleet-good-border: rgba(4, 120, 87, 0.65);
+    --fleet-good-text: #6ee7b7;
+    --fleet-warn-bg: rgba(69, 26, 3, 0.7);
+    --fleet-warn-border: rgba(180, 83, 9, 0.65);
+    --fleet-warn-text: #fcd34d;
+    --fleet-bad-bg: rgba(76, 5, 25, 0.72);
+    --fleet-bad-border: rgba(190, 18, 60, 0.7);
+    --fleet-bad-text: #fda4af;
+    --fleet-info-bg: rgba(8, 47, 73, 0.7);
+    --fleet-info-border: rgba(3, 105, 161, 0.65);
+    --fleet-info-text: #7dd3fc;
+    --fleet-neutral-bg: #18181b;
+    --fleet-neutral-border: #3f3f46;
+    --fleet-neutral-text: #d4d4d8;
   }
 
   :root[data-theme="light"] {
@@ -41,6 +71,21 @@
     --fleet-accent: #0369a1;
     --fleet-edge-stroke: #0369a1;
     --fleet-edge-label: #334155;
+    --fleet-good-bg: #ecfdf5;
+    --fleet-good-border: #6ee7b7;
+    --fleet-good-text: #065f46;
+    --fleet-warn-bg: #fffbeb;
+    --fleet-warn-border: #fcd34d;
+    --fleet-warn-text: #92400e;
+    --fleet-bad-bg: #fff1f2;
+    --fleet-bad-border: #fda4af;
+    --fleet-bad-text: #9f1239;
+    --fleet-info-bg: #f0f9ff;
+    --fleet-info-border: #7dd3fc;
+    --fleet-info-text: #075985;
+    --fleet-neutral-bg: #f1f5f9;
+    --fleet-neutral-border: #cbd5e1;
+    --fleet-neutral-text: #334155;
   }
 
   body {
@@ -61,6 +106,10 @@
 
   a {
     text-underline-offset: 3px;
+  }
+
+  p {
+    text-wrap: pretty;
   }
 
   .figures {

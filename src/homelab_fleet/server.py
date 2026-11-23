@@ -47,6 +47,7 @@ def build_app(
     static_dir: Path | None = None,
     allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
     trusted_proxies: Iterable[str] = (),
+    allow_local_operator: bool = True,
 ) -> FastAPI:
     """Construct the FastAPI app ready for uvicorn or OpenAPI export."""
     runtime = build_runtime(paths)
@@ -55,4 +56,5 @@ def build_app(
         static_dir=static_dir if static_dir is not None else default_static_dir(),
         allowed_hosts=allowed_hosts,
         trusted_proxies=trusted_proxies,
+        allow_local_operator=allow_local_operator,
     )

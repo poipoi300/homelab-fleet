@@ -3,12 +3,12 @@ import { safeHttpUrl } from "@/api/client";
 import { fieldsOf, type JsonSchema, labelOf, type Tone, toneFor } from "./schema";
 
 const TONE_STYLES: Record<Tone, string> = {
-  good: "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/60 dark:text-emerald-300",
-  warn: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/60 dark:text-amber-300",
-  bad: "border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-700/70 dark:bg-rose-950/70 dark:text-rose-300",
-  info: "border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-700/60 dark:bg-sky-950/60 dark:text-sky-300",
+  good: "border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] text-[var(--fleet-good-text)]",
+  warn: "border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] text-[var(--fleet-warn-text)]",
+  bad: "border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] text-[var(--fleet-bad-text)]",
+  info: "border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] text-[var(--fleet-info-text)]",
   neutral:
-    "border-slate-300 bg-slate-100 text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300",
+    "border-[var(--fleet-neutral-border)] bg-[var(--fleet-neutral-bg)] text-[var(--fleet-neutral-text)]",
 };
 
 export function StatusBadge({ label, tone }: { label: string; tone: Tone }) {
@@ -49,10 +49,8 @@ export function SchemaView({
         const formatted = formatScalar(field.schema, raw);
         return (
           <div key={field.name} className="contents">
-            <dt className="text-slate-500 dark:text-zinc-400">
-              {labelOf(field.name, field.schema)}
-            </dt>
-            <dd className="min-w-0 break-all text-slate-900 dark:text-zinc-100">{formatted}</dd>
+            <dt className="text-[var(--fleet-muted)]">{labelOf(field.name, field.schema)}</dt>
+            <dd className="min-w-0 break-all text-[var(--fleet-text)]">{formatted}</dd>
           </div>
         );
       })}
@@ -62,22 +60,20 @@ export function SchemaView({
 
 function formatScalar(schema: JsonSchema, value: unknown) {
   if (value === null || value === undefined) {
-    return <span className="text-slate-400 dark:text-zinc-500">—</span>;
+    return <span className="text-[var(--fleet-muted)]">—</span>;
   }
   const format = schema["x-ui"]?.format;
   if (format === "badge") {
     return <StatusBadge label={String(value)} tone={toneFor(schema, value)} />;
   }
   if (format === "code" || format === "path") {
-    return (
-      <code className="figures font-mono text-slate-800 dark:text-zinc-200">{String(value)}</code>
-    );
+    return <code className="figures font-mono text-[var(--fleet-text)]">{String(value)}</code>;
   }
   if (format === "url") {
     const rawHref = String(value);
     const safeHref = safeHttpUrl(rawHref);
     if (!safeHref) {
-      return <code className="font-mono text-rose-700 dark:text-rose-300">{rawHref}</code>;
+      return <code className="font-mono text-[var(--fleet-bad-text)]">{rawHref}</code>;
     }
     return (
       <a
@@ -93,9 +89,7 @@ function formatScalar(schema: JsonSchema, value: unknown) {
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (Array.isArray(value)) return value.length ? value.join(", ") : "—";
   if (typeof value === "object") {
-    return (
-      <code className="font-mono text-slate-700 dark:text-zinc-300">{JSON.stringify(value)}</code>
-    );
+    return <code className="font-mono text-[var(--fleet-text)]">{JSON.stringify(value)}</code>;
   }
   return <span className="figures">{String(value)}</span>;
 }

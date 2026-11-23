@@ -321,6 +321,17 @@ class Runtime:
                     outcome=f"denied:{error.status}" if error.status == 403 else f"error:{error.status}",
                 )
             raise
+        except Exception as error:
+            with contextlib.suppress(Exception):
+                await self.record_audit(
+                    actor=actor,
+                    channel=channel,
+                    tier=tier,
+                    action=f"{service_id}.{action_id}",
+                    summary=f"Unexpected {type(error).__name__} during {bound.meta.title}",
+                    outcome="error:500",
+                )
+            raise
         finally:
             _INVOCATION_CTX.reset(token)
 

@@ -17,6 +17,7 @@ import {
   applyStreamMessage,
   callServiceAction,
   type DashboardState,
+  type Draft,
   type DriverDescriptor,
   type ExecutionPlan,
   type FleetNode,
@@ -254,13 +255,47 @@ export function App({
     };
   }, [disableLiveFetch]);
 
-  const invalidateDraftPlan = (draftId: string) => {
+  const mergeDraftIntoState = (updatedDraft: Draft) => {
+    if (!updatedDraft?.draft_id || !updatedDraft.graph) return;
+    setStates((prev) => {
+      const existingTopo = prev.topology;
+      if (!existingTopo) return prev;
+      const topoStateObj = existingTopo.state as Partial<TopologyState>;
+      const prevDrafts = Array.isArray(topoStateObj.drafts) ? topoStateObj.drafts : [];
+      const exists = prevDrafts.some((item) => item.draft_id === updatedDraft.draft_id);
+      const nextDrafts = exists
+        ? prevDrafts.map((item) => (item.draft_id === updatedDraft.draft_id ? updatedDraft : item))
+        : [updatedDraft, ...prevDrafts];
+      const nextStates: FleetStates = {
+        ...prev,
+        topology: {
+          ...existingTopo,
+          state: {
+            ...existingTopo.state,
+            drafts: nextDrafts as unknown as Record<string, unknown>,
+          },
+        },
+      };
+      statesRef.current = nextStates;
+      return nextStates;
+    });
+  };
+
+  const invalidateDraftPlan = (
+    draftId: string,
+    { markStale = true }: { markStale?: boolean } = {},
+  ) => {
     setPlansByDraft((prev) => {
       if (!(draftId in prev)) return prev;
       const next = { ...prev };
       delete next[draftId];
       return next;
     });
+    if (markStale) {
+      setStaleDraftIds((prev) => (prev.includes(draftId) ? prev : [...prev, draftId]));
+    } else {
+      setStaleDraftIds((prev) => prev.filter((id) => id !== draftId));
+    }
   };
 
   const dashboardState = (states.dashboard?.state ?? {}) as Partial<DashboardState>;
@@ -338,7 +373,7 @@ export function App({
             </button>
             <span className="font-mono text-xs text-[var(--fleet-muted)]">homelab-fleet</span>
             {connectionState === "reconnecting" ? (
-              <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+              <span className="rounded border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--fleet-warn-text)]">
                 reconnecting
               </span>
             ) : null}
@@ -365,7 +400,7 @@ export function App({
         {error ? (
           <div
             role="alert"
-            className="mx-6 mt-4 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-200"
+            className="mx-6 mt-4 rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
           >
             {error}
           </div>
@@ -394,26 +429,35 @@ export function App({
               drivers={driversState.drivers ?? []}
               onSaveNodeToDraft={async (draftId, node: FleetNode) => {
                 setError(null);
-                await callServiceAction("topology", "upsert-node", {
+                const updated = await callServiceAction<Draft>("topology", "upsert-node", {
                   draft_id: draftId,
                   node,
                 });
+                if (updated && typeof updated.draft_id === "string" && updated.graph) {
+                  mergeDraftIntoState(updated);
+                }
                 invalidateDraftPlan(draftId);
               }}
               onSaveEdgeToDraft={async (draftId, edge: TopologyEdge) => {
                 setError(null);
-                await callServiceAction("topology", "upsert-edge", {
+                const updated = await callServiceAction<Draft>("topology", "upsert-edge", {
                   draft_id: draftId,
                   edge,
                 });
+                if (updated && typeof updated.draft_id === "string" && updated.graph) {
+                  mergeDraftIntoState(updated);
+                }
                 invalidateDraftPlan(draftId);
               }}
               onDeleteEdgeFromDraft={async (draftId, edgeId: string) => {
                 setError(null);
-                await callServiceAction("topology", "delete-edge", {
+                const updated = await callServiceAction<Draft>("topology", "delete-edge", {
                   draft_id: draftId,
                   edge_id: edgeId,
                 });
+                if (updated && typeof updated.draft_id === "string" && updated.graph) {
+                  mergeDraftIntoState(updated);
+                }
                 invalidateDraftPlan(draftId);
               }}
             />
@@ -421,16 +465,20 @@ export function App({
           {activeView === "plan" ? (
             <PlanView
               drafts={topologyState.drafts ?? []}
+              committedRevision={topologyState.committed?.revision}
               lastPlan={plannerState.last_plan ?? null}
               plansByDraft={plansByDraft}
               staleDraftIds={staleDraftIds}
               onCreateDraft={async (draftId, title) => {
                 setError(null);
-                await callServiceAction("topology", "create-draft", {
+                const created = await callServiceAction<Draft>("topology", "create-draft", {
                   draft_id: draftId,
                   title,
                   source: "ui",
                 });
+                if (created && typeof created.draft_id === "string" && created.graph) {
+                  mergeDraftIntoState(created);
+                }
               }}
               onSimulate={async (draftId) => {
                 setError(null);
@@ -457,7 +505,7 @@ export function App({
                   expected_plan_id: expectedPlanId,
                   ...(approvalToken ? { approval_token: approvalToken } : {}),
                 });
-                invalidateDraftPlan(draftId);
+                invalidateDraftPlan(draftId, { markStale: false });
                 return result;
               }}
             />

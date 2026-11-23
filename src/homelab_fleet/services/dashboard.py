@@ -19,6 +19,7 @@ from homelab_fleet.domain.topology import (
     TrueNasBladeConfig,
     UniFiSwitchConfig,
     bounded_slug,
+    parse_http_url,
 )
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
@@ -31,6 +32,16 @@ if TYPE_CHECKING:
 
 CardStatus = Literal["online", "stopped", "planned", "degraded", "unknown"]
 StatusSource = Literal["observed", "modeled"]
+
+
+def _url_port(url: str, *, default: int) -> int:
+    try:
+        scheme, _host, port, _path, _query, _fragment = parse_http_url(url, "url")
+    except ValueError:
+        return default
+    if port is not None:
+        return port
+    return 443 if scheme == "https" else 80
 
 
 class ServiceCard(BaseModel):
@@ -173,13 +184,14 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 )
             elif isinstance(cfg, PiholeDnsConfig):
                 status, source = self._infra_status(cfg.host_node_id, node.lifecycle)
+                host_fmt = f"[{cfg.management_ip}]" if ":" in cfg.management_ip else cfg.management_ip
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
                         title=node.label,
                         category="Network & Core",
                         host_label=cfg.management_ip,
-                        launch_url=f"http://{cfg.management_ip}:{cfg.web_port}/admin",
+                        launch_url=f"http://{host_fmt}:{cfg.web_port}/admin",
                         port=cfg.web_port,
                         status=status,
                         status_source=source,
@@ -198,7 +210,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         category="Storage & Blades",
                         host_label=cfg.hostname,
                         launch_url=cfg.api_url,
-                        port=443,
+                        port=_url_port(cfg.api_url, default=443),
                         status=status,
                         status_source=source,
                         controllable=False,
@@ -216,7 +228,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         category="Network & Core",
                         host_label=cfg.management_ip,
                         launch_url=cfg.controller_url,
-                        port=8443,
+                        port=_url_port(cfg.controller_url, default=8443),
                         status=status,
                         status_source=source,
                         controllable=False,

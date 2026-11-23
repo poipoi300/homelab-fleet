@@ -1122,12 +1122,16 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
     assert applied["new_revision"] == 2
 
 
-def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path) -> None:
+def test_caddy_https_sso_uvicorn_proxy_and_ops_edge_cases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     import sqlite3
 
     import uvicorn
+    from starlette.websockets import WebSocketDisconnect
 
     from homelab_fleet.core.db import Database
+    from homelab_fleet.domain.topology import PiholeDnsConfig, TrueNasBladeConfig, UniFiSwitchConfig
     from homelab_fleet.drivers.catalog import discover_forge_projects
 
     # 1. Caddy HTTPS + Authelia SSO works for BOTH same-host loopback proxy and Docker bridge proxy
@@ -1140,6 +1144,8 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
     cfg = uvicorn.Config(same_host_app, host="127.0.0.1", port=8780, proxy_headers=False)
     cfg.load()
     assert cfg.loaded_app is same_host_app
+    # FastAPI app.openapi() still works for CLI export while live HTTP docs/schema routes are disabled (404)
+    assert same_host_app.openapi()["info"]["title"] == "homelab-fleet"
 
     sso_headers = {
         "Host": "fleet.home.arpa",
@@ -1150,6 +1156,8 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
         "Remote-Groups": "admins",
     }
     with TestClient(same_host_app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 51000)) as client:
+        for disabled_path in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(disabled_path, headers=sso_headers).status_code == 404
         assert client.get("/api/services", headers=sso_headers).status_code == 200
         created = client.post(
             "/api/services/topology/actions/create-draft",
@@ -1157,15 +1165,39 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
             json={"draft_id": "caddy-sso-draft", "title": "Via Caddy HTTPS", "source": "ui"},
         )
         assert created.status_code == 200
-        # Scheme/port downgrade Origin (http port 80 vs https port 443) is still rejected!
+        # Scheme/port downgrade Origin (http port 80 vs https port 443) and malformed X-Forwarded-Host are rejected
         bad_origin = client.post(
             "/api/services/topology/actions/create-draft",
             headers={**sso_headers, "Origin": "http://fleet.home.arpa"},
             json={"draft_id": "bad-origin", "title": "Downgraded", "source": "ui"},
         )
         assert bad_origin.status_code == 403
+        bad_xfh = client.get(
+            "/api/services",
+            headers={**sso_headers, "X-Forwarded-Host": "fleet.home.arpa:notaport"},
+        )
+        assert bad_xfh.status_code == 403
+        # Forbidden WebSocket origin closes cleanly with code 1008 without ASGI server error
+        with (
+            pytest.raises(WebSocketDisconnect) as ws_err,
+            client.websocket_connect("/api/events", headers={**sso_headers, "Origin": "https://evil.example"}) as ws,
+        ):
+            ws.receive_json()
+        assert ws_err.value.code == 1008
         with client.websocket_connect("/api/events", headers=sso_headers) as ws:
             assert ws.receive_json()["kind"] == "hello"
+
+    # --no-local-operator (allow_local_operator=False) rejects direct loopback while allowing trusted proxy
+    no_local_app = build_app(
+        paths=DataPaths(tmp_path / "sso-no-local"),
+        allowed_hosts=("127.0.0.1", "localhost", "fleet.home.arpa"),
+        trusted_proxies=("172.18.0.5",),
+        allow_local_operator=False,
+    )
+    with TestClient(no_local_app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 51500)) as local_denied:
+        assert local_denied.get("/api/services").status_code == 403
+    with TestClient(no_local_app, base_url="http://172.18.0.1:8780", client=("172.18.0.5", 51501)) as proxy_ok:
+        assert proxy_ok.get("/api/services", headers=sso_headers).status_code == 200
 
     docker_caddy_app = build_app(
         paths=DataPaths(tmp_path / "sso-docker"),
@@ -1227,11 +1259,13 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
             topo2 = rt2.services["topology"]
             dash1 = rt1.services["dashboard"]
             rack1 = rt1.services["rack"]
+            planner1 = rt1.services["planner"]
             assert isinstance(inv, InventoryService)
             assert isinstance(topo1, TopologyService)
             assert isinstance(topo2, TopologyService)
             assert isinstance(dash1, DashboardService)
             assert isinstance(rack1, RackService)
+            assert isinstance(planner1, PlannerService)
 
             # IPv6 + long-slug discovery imports cleanly into a draft
             await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(repos)]))
@@ -1245,6 +1279,85 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
             with pytest.raises(ActionError) as bad_host_err:
                 await inv.import_to_draft(ImportDiscoveredInput(draft_id="bad-host-import"))
             assert bad_host_err.value.status == 422
+
+            # PlannerService.apply clears last_plan so reusing a draft_id cannot resurrect an applied plan
+            await topo1.create_draft(CreateDraftInput(draft_id="reuse-me", title="First reuse"))
+            silly = topo1.committed.node_map()["sillytavern-app"]
+            assert isinstance(silly.config, AppServiceConfig)
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="reuse-me",
+                    node=silly.model_copy(update={"config": silly.config.model_copy(update={"enabled": False})}),
+                )
+            )
+            reuse_plan = await planner1.simulate(SimulateInput(draft_id="reuse-me"))
+            assert planner1.state.last_plan is not None
+            await rt1.invoke(
+                "planner",
+                "apply",
+                {"draft_id": "reuse-me", "expected_topology_hash": reuse_plan.topology_hash},
+                actor="operator",
+                channel="cli",
+                tier="full_operator",
+            )
+            assert planner1.state.last_plan is None
+
+            # Dashboard parses IPv6 Pi-hole URLs + actual TrueNAS/UniFi URL ports
+            await topo1.create_draft(CreateDraftInput(draft_id="card-ports", title="Card URL ports"))
+            pihole_node = topo1.committed.node_map()["pihole-1"]
+            blade_node = topo1.committed.node_map()["truenas-r1-c1"]
+            switch_node = topo1.committed.node_map()["unifi-sw-1"]
+            assert isinstance(pihole_node.config, PiholeDnsConfig)
+            assert isinstance(blade_node.config, TrueNasBladeConfig)
+            assert isinstance(switch_node.config, UniFiSwitchConfig)
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="card-ports",
+                    node=pihole_node.model_copy(
+                        update={"config": pihole_node.config.model_copy(update={"management_ip": "fd00::3"})}
+                    ),
+                )
+            )
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="card-ports",
+                    node=blade_node.model_copy(
+                        update={"config": blade_node.config.model_copy(update={"api_url": "https://192.168.2.4:9443"})}
+                    ),
+                )
+            )
+            await topo1.upsert_node(
+                UpsertNodeInput(
+                    draft_id="card-ports",
+                    node=switch_node.model_copy(
+                        update={
+                            "config": switch_node.config.model_copy(
+                                update={"controller_url": "https://192.168.2.2:9444"}
+                            )
+                        }
+                    ),
+                )
+            )
+            await topo1.commit_draft("card-ports")
+            cards_by_id = {card.node_id: card for card in (await dash1.refresh(NoInput())).cards}
+            assert cards_by_id["pihole-1"].launch_url == "http://[fd00::3]:80/admin"
+            assert cards_by_id["truenas-r1-c1"].port == 9443
+            assert cards_by_id["unifi-sw-1"].port == 9444
+            # Restore pihole IPv4 so subsequent preflight checks stay inside 192.168.2.0/24
+            await topo1.create_draft(CreateDraftInput(draft_id="restore-pi", title="Restore Pi-hole IP"))
+            await topo1.upsert_node(UpsertNodeInput(draft_id="restore-pi", node=pihole_node))
+            await topo1.commit_draft("restore-pi")
+
+            # Runtime.invoke records error:500 audit entry when an unexpected exception escapes an action
+            async def _boom() -> None:
+                raise RuntimeError("boom unexpected")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(topo1, "reload_from_db", _boom)
+                with pytest.raises(RuntimeError, match="boom unexpected"):
+                    await rt1.invoke("rack", "refresh", {}, actor="operator", channel="cli", tier="full_operator")
+            rows = await rt1.db.list_audit(10)
+            assert any(row.action == "rack.refresh" and row.outcome == "error:500" for row in rows)
 
             # Toggle on planned app fails 409 BEFORE committing (revision unchanged, no ghost drafts!)
             await topo1.create_draft(CreateDraftInput(draft_id="add-planned-app", title="Planned app"))
@@ -1273,7 +1386,7 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
             assert planned_toggle_err.value.status == 409
             assert topo1.committed.revision == rev_before
             # Live toggle commits directly without leaving any temporary toggle-* drafts; stale commit_direct 409s
-            await dash1.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=False))
+            await dash1.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
             assert not any(d.draft_id.startswith("toggle-") for d in topo1.state.drafts)
             with pytest.raises(ActionError) as direct_conflict:
                 await topo1.commit_direct(expected_revision=0, next_graph=topo1.committed, label="stale-direct")
@@ -1293,7 +1406,9 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
             await rt1.stop()
 
         # Future SQLite user_version > len(MIGRATIONS) raises RuntimeError instead of opening empty DB
-        future_db = tmp_path / "future.db"
+        future_dir = tmp_path / "future-cli"
+        future_db = DataPaths(future_dir).database
+        future_db.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(future_db)
         conn.execute("PRAGMA user_version = 99")
         conn.close()
@@ -1301,3 +1416,10 @@ def test_round5_caddy_https_sso_uvicorn_proxy_and_ops_regressions(tmp_path: Path
             await Database.open(future_db)
 
     asyncio.run(verify_ops_fixes())
+    for args in (
+        ["--data-dir", str(tmp_path / "future-cli"), "plan"],
+        ["--data-dir", str(tmp_path / "future-cli"), "approve", "--draft-id", "d1", "--topology-hash", "0" * 64],
+        ["--data-dir", str(tmp_path / "future-cli"), "apply", "--draft-id", "d1", "--topology-hash", "0" * 64],
+    ):
+        assert cli_main(args) == 1
+        assert "error (500): database schema user_version 99" in capsys.readouterr().out

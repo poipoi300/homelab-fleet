@@ -62,56 +62,64 @@ def _format_plan_text(plan: ExecutionPlan) -> str:
 async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
-    await runtime.start()
     try:
-        topology = runtime.services["topology"]
-        profiles = runtime.services["profiles"]
-        assert isinstance(topology, TopologyService)
-        assert isinstance(profiles, ProfilesService)
-        drafts = topology.state.drafts
-        if not drafts:
-            print("No open drafts.")
-            return 0
-        target = topology.get_draft(draft_id) if draft_id else drafts[0]
-        plan = build_plan(
-            topology.committed,
-            target,
-            profiles=profiles.profiles_map(),
-            mixins=profiles.mixins_map(),
-        )
-        if fmt == "text":
-            print(_format_plan_text(plan), end="")
-        else:
-            print(json.dumps(plan.model_dump(mode="json"), indent=2, sort_keys=True))
-        return 1 if plan.blocked else 0
+        await runtime.start()
+        try:
+            topology = runtime.services["topology"]
+            profiles = runtime.services["profiles"]
+            assert isinstance(topology, TopologyService)
+            assert isinstance(profiles, ProfilesService)
+            drafts = topology.state.drafts
+            if not drafts:
+                print("No open drafts.")
+                return 0
+            target = topology.get_draft(draft_id) if draft_id else drafts[0]
+            plan = build_plan(
+                topology.committed,
+                target,
+                profiles=profiles.profiles_map(),
+                mixins=profiles.mixins_map(),
+            )
+            if fmt == "text":
+                print(_format_plan_text(plan), end="")
+            else:
+                print(json.dumps(plan.model_dump(mode="json"), indent=2, sort_keys=True))
+            return 1 if plan.blocked else 0
+        finally:
+            await runtime.stop()
     except ActionError as error:
         print(f"error ({error.status}): {error.message}")
         return 1
-    finally:
-        await runtime.stop()
+    except RuntimeError as error:
+        print(f"error (500): {error}")
+        return 1
 
 
 async def _run_approve(draft_id: str, topology_hash: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
-    await runtime.start()
     try:
-        actor = getpass.getuser()
-        receipt = await runtime.invoke(
-            "planner",
-            "mint-approval",
-            {"draft_id": draft_id, "expected_topology_hash": topology_hash},
-            actor=actor,
-            channel="cli",
-            tier="full_operator",
-        )
-        print(json.dumps(receipt.model_dump(mode="json"), indent=2, sort_keys=True))
-        return 0
+        await runtime.start()
+        try:
+            actor = getpass.getuser()
+            receipt = await runtime.invoke(
+                "planner",
+                "mint-approval",
+                {"draft_id": draft_id, "expected_topology_hash": topology_hash},
+                actor=actor,
+                channel="cli",
+                tier="full_operator",
+            )
+            print(json.dumps(receipt.model_dump(mode="json"), indent=2, sort_keys=True))
+            return 0
+        finally:
+            await runtime.stop()
     except ActionError as error:
         print(f"error ({error.status}): {error.message}")
         return 1
-    finally:
-        await runtime.stop()
+    except RuntimeError as error:
+        print(f"error (500): {error}")
+        return 1
 
 
 async def _run_apply(
@@ -122,27 +130,31 @@ async def _run_apply(
 ) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
-    await runtime.start()
     try:
-        actor = getpass.getuser()
-        payload: dict[str, JsonValue] = {"draft_id": draft_id, "expected_topology_hash": topology_hash}
-        if approval_token is not None:
-            payload["approval_token"] = approval_token
-        result = await runtime.invoke(
-            "planner",
-            "apply",
-            payload,
-            actor=actor,
-            channel="cli",
-            tier="full_operator",
-        )
-        print(json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True))
-        return 0
+        await runtime.start()
+        try:
+            actor = getpass.getuser()
+            payload: dict[str, JsonValue] = {"draft_id": draft_id, "expected_topology_hash": topology_hash}
+            if approval_token is not None:
+                payload["approval_token"] = approval_token
+            result = await runtime.invoke(
+                "planner",
+                "apply",
+                payload,
+                actor=actor,
+                channel="cli",
+                tier="full_operator",
+            )
+            print(json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True))
+            return 0
+        finally:
+            await runtime.stop()
     except ActionError as error:
         print(f"error ({error.status}): {error.message}")
         return 1
-    finally:
-        await runtime.stop()
+    except RuntimeError as error:
+        print(f"error (500): {error}")
+        return 1
 
 
 async def _run_mcp(tier: CapabilityTier, actor: str, data_dir: Path | None) -> int:
@@ -167,6 +179,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve_cmd.add_argument("--port", type=int, default=8780)
     serve_cmd.add_argument("--allow-host", action="append", default=[], help="Additional allowed Host/Origin names.")
     serve_cmd.add_argument("--trusted-proxy", action="append", default=[], help="Trusted reverse-proxy IP for SSO.")
+    serve_cmd.add_argument(
+        "--no-local-operator",
+        action="store_true",
+        help="Disable direct unauthenticated loopback operator access (recommended on shared Docker hosts).",
+    )
 
     openapi_cmd = sub.add_parser("openapi", help="Export the live OpenAPI JSON schema.")
     openapi_cmd.add_argument("--output", type=Path, default=None)
@@ -221,7 +238,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "serve":
         paths = DataPaths(args.data_dir.resolve()) if args.data_dir else DataPaths.default()
         allowed = [*LOOPBACK_HOSTS, *args.allow_host]
-        app = build_app(paths=paths, allowed_hosts=allowed, trusted_proxies=args.trusted_proxy)
+        app = build_app(
+            paths=paths,
+            allowed_hosts=allowed,
+            trusted_proxies=args.trusted_proxy,
+            allow_local_operator=not args.no_local_operator,
+        )
         # Preserve the real TCP peer address so fail-closed trusted_proxies / OriginGuard cannot be bypassed.
         uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
         return 0
