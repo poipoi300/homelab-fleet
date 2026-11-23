@@ -1,48 +1,7 @@
+import type { FleetRackSnapshot } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
-export interface RackSnapshotData {
-  racks: {
-    rack: {
-      id: string;
-      name: string;
-      total_u: number;
-      chassis_id: string | null;
-      blade_rows: number;
-      blade_cols: number;
-    };
-    u_units: {
-      node_id: string;
-      label: string;
-      kind: string;
-      lifecycle: "live" | "planned" | "decommissioned";
-      u_start: number;
-      u_height: number;
-      management_ip: string | null;
-    }[];
-    blade_cells: {
-      row: number;
-      col: number;
-      expected_hostname: string;
-      node_id: string | null;
-      label: string | null;
-      lifecycle: "live" | "planned" | "decommissioned" | "empty";
-      management_ip: string | null;
-      bmc_ip: string | null;
-    }[];
-    switch_ports: {
-      switch_id: string;
-      port: number;
-      vlan_id: number | null;
-      poe: boolean;
-      speed_mbps: number | null;
-      target_node_id: string | null;
-      target_label: string | null;
-    }[];
-  }[];
-  off_rack_nodes: string[];
-}
-
-export function RackMapView({ snapshot }: { snapshot: RackSnapshotData }) {
+export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
       <div>
@@ -68,28 +27,31 @@ export function RackMapView({ snapshot }: { snapshot: RackSnapshotData }) {
               <h3 className="text-xs font-semibold tracking-wider text-zinc-400 uppercase">
                 Rack Units
               </h3>
-              {entry.u_units.map((unit) => (
-                <div
-                  key={unit.node_id}
-                  className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2"
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="figures w-10 font-mono text-xs text-zinc-500">
-                      U{unit.u_start}
-                    </span>
-                    <div>
-                      <div className="text-sm font-medium text-zinc-100">{unit.label}</div>
-                      <div className="figures font-mono text-xs text-zinc-400">
-                        {unit.management_ip ?? unit.kind}
+              <ul aria-label={`${entry.rack.name} U units`} className="flex flex-col gap-2">
+                {entry.u_units.map((unit) => (
+                  <li
+                    key={unit.node_id}
+                    aria-label={`U${unit.u_start} ${unit.label} ${unit.lifecycle}`}
+                    className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="figures w-10 font-mono text-xs text-zinc-500">
+                        U{unit.u_start}
+                      </span>
+                      <div>
+                        <div className="text-sm font-medium text-zinc-100">{unit.label}</div>
+                        <div className="figures font-mono text-xs text-zinc-400">
+                          {unit.management_ip ?? unit.kind}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <StatusBadge
-                    label={unit.lifecycle}
-                    tone={unit.lifecycle === "live" ? "good" : "info"}
-                  />
-                </div>
-              ))}
+                    <StatusBadge
+                      label={unit.lifecycle}
+                      tone={unit.lifecycle === "live" ? "good" : "info"}
+                    />
+                  </li>
+                ))}
+              </ul>
             </div>
 
             {entry.blade_cells.length > 0 ? (
@@ -97,15 +59,17 @@ export function RackMapView({ snapshot }: { snapshot: RackSnapshotData }) {
                 <h3 className="text-xs font-semibold tracking-wider text-zinc-400 uppercase">
                   Blade Chassis ({entry.rack.blade_rows} × {entry.rack.blade_cols})
                 </h3>
-                <div
+                <ul
+                  aria-label={`Blade chassis ${entry.rack.chassis_id ?? entry.rack.id}`}
                   className="grid gap-3"
                   style={{
                     gridTemplateColumns: `repeat(${entry.rack.blade_cols}, minmax(0, 1fr))`,
                   }}
                 >
                   {entry.blade_cells.map((cell) => (
-                    <div
+                    <li
                       key={cell.expected_hostname}
+                      aria-label={`Row ${cell.row} Column ${cell.col} ${cell.expected_hostname} ${cell.lifecycle}`}
                       className={
                         cell.lifecycle === "live"
                           ? "rounded-lg border border-emerald-800/60 bg-emerald-950/20 p-3"
@@ -131,9 +95,9 @@ export function RackMapView({ snapshot }: { snapshot: RackSnapshotData }) {
                         <div>Host: {cell.management_ip ?? "unassigned"}</div>
                         <div>IPMI: {cell.bmc_ip ?? "unassigned"}</div>
                       </div>
-                    </div>
+                    </li>
                   ))}
-                </div>
+                </ul>
               </div>
             ) : null}
           </div>
@@ -143,30 +107,35 @@ export function RackMapView({ snapshot }: { snapshot: RackSnapshotData }) {
               <h3 className="text-xs font-semibold tracking-wider text-zinc-400 uppercase">
                 Switch Faceplate ({entry.switch_ports.length} ports)
               </h3>
-              <div className="grid grid-cols-6 gap-1.5 sm:grid-cols-12">
-                {entry.switch_ports.map((port) => (
-                  <div
-                    key={`${port.switch_id}-${port.port}`}
-                    title={
-                      port.target_label
-                        ? `Port ${port.port}: ${port.target_label} (VLAN ${port.vlan_id ?? 1})`
-                        : `Port ${port.port}: unused`
-                    }
-                    className={
-                      port.target_node_id
-                        ? "rounded border border-sky-700/60 bg-sky-950/40 px-2 py-1.5 text-center"
-                        : "rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-center opacity-50"
-                    }
-                  >
-                    <div className="figures font-mono text-xs font-semibold text-zinc-100">
-                      P{port.port}
-                    </div>
-                    <div className="truncate text-[10px] text-zinc-400">
-                      {port.target_node_id ?? "free"}
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <ul
+                aria-label="UniFi switch faceplate ports"
+                className="grid grid-cols-6 gap-1.5 sm:grid-cols-12"
+              >
+                {entry.switch_ports.map((port) => {
+                  const label = port.target_label
+                    ? `Port ${port.port}: ${port.target_label} (VLAN ${port.vlan_id ?? 1})`
+                    : `Port ${port.port}: unused`;
+                  return (
+                    <li
+                      key={`${port.switch_id}-${port.port}`}
+                      aria-label={label}
+                      title={label}
+                      className={
+                        port.target_node_id
+                          ? "rounded border border-sky-700/60 bg-sky-950/40 px-2 py-1.5 text-center"
+                          : "rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-center opacity-50"
+                      }
+                    >
+                      <div className="figures font-mono text-xs font-semibold text-zinc-100">
+                        P{port.port}
+                      </div>
+                      <div className="truncate text-[10px] text-zinc-400">
+                        {port.target_node_id ?? "free"}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           ) : null}
         </div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
@@ -27,6 +28,8 @@ from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
+
+ObservationListener = Callable[[NodeObservation], None]
 
 
 class InventoryConfig(BaseModel):
@@ -71,11 +74,20 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     def __init__(self, runtime: Runtime, topology: TopologyService) -> None:
         super().__init__(runtime)
         self._topology = topology
+        self._listeners: list[ObservationListener] = []
+
+    def listen(self, callback: ObservationListener) -> None:
+        self._listeners.append(callback)
+
+    def _notify(self, obs: NodeObservation) -> None:
+        for callback in self._listeners:
+            callback(obs)
 
     @override
     async def start(self) -> None:
         obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
         self.set_state(InventoryState(local_observation=obs, discovered_services=[], last_scanned_at=obs.observed_at))
+        self._notify(obs)
 
     @action(title="Scan local host & forge projects", min_tier="plan_only")
     async def scan(self, _request: NoInput) -> InventoryState:
@@ -87,6 +99,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         )
         state = InventoryState(local_observation=obs, discovered_services=found, last_scanned_at=time.time())
         self.set_state(state)
+        self._notify(obs)
         return state
 
     @action(title="Import discovered services into draft", min_tier="plan_only")

@@ -13,7 +13,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from homelab_fleet.core.service import ActionError, CapabilityTier
+
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 _DNS_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 
 
@@ -45,6 +48,44 @@ def origin_host(origin: str) -> str | None:
     except ValueError:
         return None
     return host.lower() if parts.scheme in ("http", "https") and host else None
+
+
+def is_loopback_peer(client_host: str | None) -> bool:
+    """Return True when the direct TCP peer is local loopback (or Starlette TestClient)."""
+    if not client_host:
+        return False
+    if client_host in _LOOPBACK_PEERS:
+        return True
+    literal = _ip_literal(client_host)
+    return literal is not None and literal.is_loopback
+
+
+def resolve_http_identity(
+    headers: Headers,
+    client_host: str | None,
+    trusted_proxies: frozenset[str],
+) -> tuple[str, CapabilityTier]:
+    """Authenticate an HTTP caller into `(actor, tier)` enforcing trusted-proxy SSO boundaries.
+
+    - Direct peer in `trusted_proxies`: requires non-empty `Remote-User` (else 401); maps
+      `Remote-Groups` containing `fleet-readonly` -> `read_only`, `fleet-planner` -> `plan_only`,
+      otherwise `full_operator`.
+    - Local loopback peer (`127.0.0.1` / `::1`): `("local", "full_operator")`.
+    - Untrusted non-loopback peer: rejected with HTTP 403.
+    """
+    if client_host and client_host in trusted_proxies:
+        remote_user = headers.get("remote-user", "").strip()
+        if not remote_user:
+            raise ActionError("trusted proxy request missing Remote-User header", status=401)
+        groups = {part.strip().lower() for part in headers.get("remote-groups", "").split(",") if part.strip()}
+        if "fleet-readonly" in groups:
+            return remote_user, "read_only"
+        if "fleet-planner" in groups:
+            return remote_user, "plan_only"
+        return remote_user, "full_operator"
+    if is_loopback_peer(client_host):
+        return "local", "full_operator"
+    raise ActionError("direct non-loopback requests require an authenticated trusted reverse proxy", status=403)
 
 
 def resolve_actor(headers: Headers, client_host: str | None, trusted_proxies: frozenset[str]) -> str:

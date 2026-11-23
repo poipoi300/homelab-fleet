@@ -19,6 +19,7 @@ class ActionDescriptor(BaseModel):
     confirm: bool
     query: bool
     min_tier: CapabilityTier
+    interactive_only: bool = False
 
 
 class EventDescriptor(BaseModel):
@@ -59,6 +60,7 @@ def describe(service: Service[Any, Any]) -> ServiceDescriptor:
                 confirm=meta.confirm,
                 query=meta.query,
                 min_tier=meta.min_tier,
+                interactive_only=meta.interactive_only,
             )
             for action_id, meta, input_model, output_model in service.action_specs()
         ],

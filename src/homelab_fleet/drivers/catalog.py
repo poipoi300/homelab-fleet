@@ -191,11 +191,19 @@ def observe_local_host(node_id: str) -> NodeObservation:
         "ram_total_bytes": int(mem.total),
         "ram_percent": round(mem.percent, 1),
     }
+    listening: set[int] = set()
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                listening.add(int(conn.laddr.port))
+    except (psutil.AccessDenied, OSError):
+        pass
     return NodeObservation(
         node_id=node_id,
         status="online",
         observed_at=time.time(),
         detail=f"{metrics['hostname']} ({metrics['ram_percent']}% RAM)",
+        listening_ports=sorted(listening),
         metrics=metrics,
     )
 

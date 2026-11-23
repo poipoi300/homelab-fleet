@@ -2,9 +2,42 @@
 
 @layer base {
   :root {
-    color-scheme: dark;
+    color-scheme: dark light;
+    --fleet-bg: #09090b;
+    --fleet-surface: #18181b;
+    --fleet-border: #27272a;
+    --fleet-text: #f4f4f5;
+    --fleet-muted: #a1a1aa;
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --fleet-bg: #f8fafc;
+      --fleet-surface: #ffffff;
+      --fleet-border: #e2e8f0;
+      --fleet-text: #0f172a;
+      --fleet-muted: #475569;
+    }
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --fleet-bg: #f8fafc;
+    --fleet-surface: #ffffff;
+    --fleet-border: #e2e8f0;
+    --fleet-text: #0f172a;
+    --fleet-muted: #475569;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: var(--fleet-bg);
+    color: var(--fleet-text);
   }
 
   .figures {

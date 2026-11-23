@@ -8,11 +8,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation
 from homelab_fleet.domain.ui import ui
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+LINUX_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 BLADE_HOSTNAME_RE = re.compile(r"^truenas-r([1-9][0-9]*)-c([1-9][0-9]*)$")
-_INLINE_SECRET_MARKERS = ("-----BEGIN ", "sk-", "ghp_", "xai-", "op_service_account_")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 NodeKind = Literal[
     "gateway",
@@ -29,6 +32,7 @@ NodeKind = Literal[
     "t3_environment",
 ]
 
+HOST_NODE_KINDS: frozenset[NodeKind] = frozenset({"linux_host", "truenas_blade"})
 NodeLifecycle = Literal["live", "planned", "decommissioned"]
 ControlPlaneRole = Literal["hub", "operator", "critical_path", "workload"]
 SocketDirection = Literal["in", "out"]
@@ -51,6 +55,30 @@ def validate_slug(value: str, label: str = "id") -> str:
     """Validate stable lowercase slug identifiers."""
     if not SLUG_RE.fullmatch(value):
         raise ValueError(f"{label} {value!r} must match ^[a-z0-9][a-z0-9-]{{0,62}}$")
+    return value
+
+
+def validate_no_control_chars(value: str, label: str = "value") -> str:
+    """Reject ASCII control characters (including CR, LF, and NUL) in config strings."""
+    if _CONTROL_CHARS_RE.search(value):
+        raise ValueError(f"{label} must not contain control characters or newlines")
+    return value
+
+
+def validate_hostname(value: str, label: str = "hostname") -> str:
+    """Validate an RFC 1123 hostname (single-line, lowercase, no injection characters)."""
+    validate_no_control_chars(value, label)
+    normalized = value.lower()
+    if len(normalized) > 253 or not HOSTNAME_RE.fullmatch(normalized):
+        raise ValueError(f"{label} {value!r} must be a valid RFC 1123 hostname")
+    return normalized
+
+
+def validate_linux_user(value: str) -> str:
+    """Validate a safe POSIX username."""
+    validate_no_control_chars(value, "ssh_user")
+    if not LINUX_USER_RE.fullmatch(value):
+        raise ValueError(f"ssh_user {value!r} must match ^[A-Za-z_][A-Za-z0-9_.-]{{0,31}}$")
     return value
 
 
@@ -85,10 +113,11 @@ class SecretRef(BaseModel):
     @field_validator("ref")
     @classmethod
     def _reject_inline_secret(cls, value: str) -> str:
+        validate_no_control_chars(value, "SecretRef.ref")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("secret reference must not be blank")
-        if any(marker in trimmed for marker in _INLINE_SECRET_MARKERS):
+        if find_secret_violation(trimmed) is not None:
             raise ValueError("SecretRef must hold a lookup reference, never raw secret material")
         return trimmed
 
@@ -123,6 +152,11 @@ class GatewayConfig(BaseModel):
     def _check_ip(cls, value: str) -> str:
         return validate_ip(value)
 
+    @field_validator("dhcp_range_start", "dhcp_range_end")
+    @classmethod
+    def _check_optional_ip(cls, value: str | None) -> str | None:
+        return None if value is None else validate_ip(value)
+
     @field_validator("lan_cidr")
     @classmethod
     def _check_cidr(cls, value: str) -> str:
@@ -144,6 +178,11 @@ class UniFiSwitchConfig(BaseModel):
     @classmethod
     def _check_ip(cls, value: str) -> str:
         return validate_ip(value)
+
+    @field_validator("controller_url", "site")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        return validate_no_control_chars(value)
 
     @field_validator("vlans")
     @classmethod
@@ -177,6 +216,21 @@ class LinuxHostConfig(BaseModel):
         ),
     )
 
+    @field_validator("hostname")
+    @classmethod
+    def _check_hostname(cls, value: str) -> str:
+        return validate_hostname(value)
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _check_user(cls, value: str) -> str:
+        return validate_linux_user(value)
+
+    @field_validator("arcus_profile")
+    @classmethod
+    def _check_arcus_profile(cls, value: str | None) -> str | None:
+        return None if value is None else validate_slug(value, "arcus_profile")
+
     @field_validator("management_ip")
     @classmethod
     def _check_ip(cls, value: str) -> str:
@@ -188,11 +242,30 @@ class TrueNasBladeConfig(BaseModel):
 
     kind: Literal["truenas_blade"] = "truenas_blade"
     hostname: str = Field(min_length=1, json_schema_extra=ui(format="code", group="Blade"))
+    custom_hostname: bool = Field(
+        default=False,
+        json_schema_extra=ui(
+            widget="toggle",
+            group="Blade",
+            advanced=True,
+            help="Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+        ),
+    )
     management_ip: str = Field(json_schema_extra=ui(format="code", group="Network"))
     api_url: str = Field(json_schema_extra=ui(format="url", group="API"))
     bmc_node_id: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Hardware"))
     zfs_pools: list[str] = Field(default_factory=list, json_schema_extra=ui(widget="tags", group="Storage"))
     api_secret: SecretRef | None = Field(default=None, json_schema_extra=ui(group="Credentials", advanced=True))
+
+    @field_validator("hostname")
+    @classmethod
+    def _check_hostname(cls, value: str) -> str:
+        return validate_hostname(value)
+
+    @field_validator("api_url")
+    @classmethod
+    def _check_api_url(cls, value: str) -> str:
+        return validate_no_control_chars(value, "api_url")
 
     @field_validator("management_ip")
     @classmethod
@@ -233,6 +306,11 @@ class PiholeDnsConfig(BaseModel):
     @classmethod
     def _check_ip(cls, value: str) -> str:
         return validate_ip(value)
+
+    @field_validator("local_domain")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return validate_hostname(value, "local_domain")
 
 
 class CaddyProxyConfig(BaseModel):
@@ -281,6 +359,11 @@ class WireGuardVpnConfig(BaseModel):
     listen_port: int = Field(default=51820, ge=1, le=65535, json_schema_extra=ui(group="Network"))
     tunnel_cidr: str = Field(default="10.8.0.0/24", json_schema_extra=ui(format="code", group="Network"))
 
+    @field_validator("interface")
+    @classmethod
+    def _check_iface(cls, value: str) -> str:
+        return validate_slug(value, "interface")
+
     @field_validator("tunnel_cidr")
     @classmethod
     def _check_cidr(cls, value: str) -> str:
@@ -295,6 +378,11 @@ class DockerStackConfig(BaseModel):
     compose_project: str = Field(min_length=1, json_schema_extra=ui(format="code", group="Compose"))
     compose_path: str = Field(min_length=1, json_schema_extra=ui(format="path", group="Compose"))
     published_ports: list[int] = Field(default_factory=list, json_schema_extra=ui(group="Network"))
+
+    @field_validator("compose_project", "compose_path")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        return validate_no_control_chars(value)
 
     @field_validator("published_ports")
     @classmethod
@@ -322,6 +410,11 @@ class AppServiceConfig(BaseModel):
     controllable: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
     enabled: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
     forge_project_id: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Forge"))
+
+    @field_validator("category", "bind_host", "launch_url")
+    @classmethod
+    def _check_text(cls, value: str) -> str:
+        return validate_no_control_chars(value)
 
 
 class T3EnvironmentConfig(BaseModel):
@@ -354,6 +447,35 @@ NodeConfig = Annotated[
     | T3EnvironmentConfig,
     Field(discriminator="kind"),
 ]
+
+NODE_CONFIG_MODELS: dict[NodeKind, type[BaseModel]] = {
+    "gateway": GatewayConfig,
+    "unifi_switch": UniFiSwitchConfig,
+    "linux_host": LinuxHostConfig,
+    "truenas_blade": TrueNasBladeConfig,
+    "ipmi_bmc": IpmiBmcConfig,
+    "pihole_dns": PiholeDnsConfig,
+    "caddy_proxy": CaddyProxyConfig,
+    "authelia_auth": AutheliaAuthConfig,
+    "wireguard_vpn": WireGuardVpnConfig,
+    "docker_stack": DockerStackConfig,
+    "app_service": AppServiceConfig,
+    "t3_environment": T3EnvironmentConfig,
+}
+
+
+def node_kind_defaults(kind: NodeKind) -> dict[str, JsonValue]:
+    """Return Layer 0 schema defaults defined by the Pydantic config model for `kind`."""
+    model = NODE_CONFIG_MODELS[kind]
+    defaults: dict[str, JsonValue] = {}
+    for name, field_info in model.model_fields.items():
+        if name == "kind":
+            continue
+        if not field_info.is_required():
+            raw = field_info.get_default(call_default_factory=True)
+            if raw is not None:
+                defaults[name] = raw
+    return defaults
 
 
 class CanvasPosition(BaseModel):
@@ -418,8 +540,34 @@ class FleetNode(BaseModel):
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "node.id")
 
+    @field_validator("label")
+    @classmethod
+    def _check_label(cls, value: str) -> str:
+        return validate_no_control_chars(value, "node.label")
 
-# --- Typed edge metadata ---
+    @field_validator("overrides")
+    @classmethod
+    def _check_overrides(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        assert_no_inline_secrets(value, "node.overrides")
+        return value
+
+    @field_validator("params")
+    @classmethod
+    def _check_params(cls, value: dict[str, str | int | bool]) -> dict[str, str | int | bool]:
+        assert_no_inline_secrets(value, "node.params")
+        for key, item in value.items():
+            if isinstance(item, str):
+                validate_no_control_chars(item, f"node.params.{key}")
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def _check_tags(cls, value: list[str]) -> list[str]:
+        assert_no_inline_secrets(value, "node.tags")
+        return [validate_no_control_chars(tag, "node.tags") for tag in value]
+
+
+# --- Typed edge data (discriminated union) ---
 
 
 class EthernetEdgeData(BaseModel):
@@ -430,7 +578,7 @@ class EthernetEdgeData(BaseModel):
     vlan_id: int = Field(default=1, ge=1, le=4094)
     trunk_vlans: list[int] = Field(default_factory=list)
     poe: bool = False
-    speed_mbps: int | None = Field(default=None, ge=10, le=100000)
+    speed_mbps: int | None = Field(default=1000, ge=10, le=100000)
 
 
 class ManagesBmcEdgeData(BaseModel):
@@ -484,7 +632,7 @@ class WireGuardPeerEdgeData(BaseModel):
     @field_validator("allowed_ips")
     @classmethod
     def _check_cidrs(cls, values: list[str]) -> list[str]:
-        return [validate_cidr(value) for value in values]
+        return [validate_cidr(item) for item in values]
 
 
 class HostsWorkloadEdgeData(BaseModel):
@@ -708,12 +856,37 @@ class TopologyGraph(BaseModel):
                         f"{occupied_bays[bay_key]!r} and {node.id!r}"
                     )
                 occupied_bays[bay_key] = node.id
-                if isinstance(node.config, TrueNasBladeConfig):
+                if isinstance(node.config, TrueNasBladeConfig) and not node.config.custom_hostname:
                     expected = f"truenas-r{placement.row}-c{placement.col}"
                     if node.config.hostname != expected:
                         raise ValueError(
-                            f"blade {node.id!r} at bay r{placement.row}-c{placement.col} must use hostname {expected!r}"
+                            f"blade {node.id!r} at bay r{placement.row}-c{placement.col} "
+                            f"must use hostname {expected!r} (or set custom_hostname=true)"
                         )
+
+        # Cross-node reference validation (`host_node_id`, `bmc_node_id`, `target_node_id`)
+        for node in self.nodes:
+            host_ref = getattr(node.config, "host_node_id", None)
+            if isinstance(host_ref, str):
+                host_node = nodes_by_id.get(host_ref)
+                if host_node is None:
+                    raise ValueError(f"node {node.id!r} references missing host_node_id {host_ref!r}")
+                if host_node.kind not in HOST_NODE_KINDS:
+                    raise ValueError(
+                        f"node {node.id!r} host_node_id {host_ref!r} must be a host kind, got {host_node.kind!r}"
+                    )
+            if isinstance(node.config, TrueNasBladeConfig) and node.config.bmc_node_id is not None:
+                bmc_node = nodes_by_id.get(node.config.bmc_node_id)
+                if bmc_node is None or bmc_node.kind != "ipmi_bmc":
+                    raise ValueError(
+                        f"blade {node.id!r} references invalid or missing bmc_node_id {node.config.bmc_node_id!r}"
+                    )
+            if isinstance(node.config, IpmiBmcConfig):
+                target_node = nodes_by_id.get(node.config.target_node_id)
+                if target_node is None or target_node.kind not in HOST_NODE_KINDS:
+                    raise ValueError(
+                        f"BMC {node.id!r} references invalid or missing target_node_id {node.config.target_node_id!r}"
+                    )
 
         edge_ids: set[str] = set()
         for edge in self.edges:
@@ -737,6 +910,13 @@ class TopologyGraph(BaseModel):
                     f"edge {edge.id!r}: socket kind mismatch "
                     f"({src_sock.kind} -> {dst_sock.kind}, data={edge.data.kind})"
                 )
+            if isinstance(edge.data, HostsWorkloadEdgeData):
+                declared_host = getattr(target.config, "host_node_id", None)
+                if isinstance(declared_host, str) and declared_host != edge.source_node:
+                    raise ValueError(
+                        f"edge {edge.id!r}: hosts_workload source {edge.source_node!r} conflicts with "
+                        f"{target.id!r}.host_node_id {declared_host!r}"
+                    )
         return self
 
     def node_map(self) -> dict[str, FleetNode]:

@@ -33,6 +33,11 @@
             "title": "Input Schema",
             "type": "object"
           },
+          "interactive_only": {
+            "default": false,
+            "title": "Interactive Only",
+            "type": "boolean"
+          },
           "min_tier": {
             "enum": [
               "read_only",
@@ -68,7 +73,8 @@
           "danger",
           "confirm",
           "query",
-          "min_tier"
+          "min_tier",
+          "interactive_only"
         ],
         "title": "ActionDescriptor",
         "type": "object"
@@ -253,6 +259,11 @@
             "title": "Executed Steps",
             "type": "integer"
           },
+          "execution_mode": {
+            "default": "desired_state_commit_only",
+            "title": "Execution Mode",
+            "type": "string"
+          },
           "highest_risk": {
             "title": "Highest Risk",
             "type": "string"
@@ -270,7 +281,8 @@
           "plan_id",
           "new_revision",
           "executed_steps",
-          "highest_risk"
+          "highest_risk",
+          "execution_mode"
         ],
         "title": "ApplyResult",
         "type": "object"
@@ -286,6 +298,10 @@
             "title": "Expires At",
             "type": "number"
           },
+          "issued_by": {
+            "title": "Issued By",
+            "type": "string"
+          },
           "plan_id": {
             "title": "Plan Id",
             "type": "string"
@@ -299,6 +315,7 @@
           "approval_token",
           "plan_id",
           "topology_hash",
+          "issued_by",
           "expires_at"
         ],
         "title": "ApprovalReceipt",
@@ -685,14 +702,14 @@
         "additionalProperties": false,
         "description": "Input parameters for compiling a USB provisioning bundle.",
         "properties": {
-          "arcus_release_url": {
-            "default": "https://github.com/grunclepug/arcus/releases/latest/download/arcus",
-            "title": "Arcus Release Url",
-            "type": "string"
-          },
           "arcus_sha256": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Arcus Sha256",
+            "type": "string"
+          },
+          "arcus_version": {
+            "default": "v0.4.0",
+            "title": "Arcus Version",
             "type": "string"
           },
           "dns_ip": {
@@ -1171,6 +1188,33 @@
         "title": "DockerStackConfig",
         "type": "object"
       },
+      "Done": {
+        "description": "Simple success action response.",
+        "properties": {
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "ok": {
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "message"
+        ],
+        "title": "Done",
+        "type": "object"
+      },
       "Draft": {
         "additionalProperties": false,
         "description": "Staged desired-state mutation pinned to a committed base revision.",
@@ -1360,6 +1404,34 @@
         "title": "DriversStateSnapshot",
         "type": "object"
       },
+      "EnrollmentRedeemResult": {
+        "additionalProperties": false,
+        "properties": {
+          "consumed_at": {
+            "title": "Consumed At",
+            "type": "number"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "resolved": {
+            "$ref": "#/components/schemas/ResolvedProfile"
+          },
+          "token_id": {
+            "title": "Token Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_id",
+          "node_id",
+          "consumed_at",
+          "resolved"
+        ],
+        "title": "EnrollmentRedeemResult",
+        "type": "object"
+      },
       "EthernetEdgeData": {
         "additionalProperties": false,
         "properties": {
@@ -1385,6 +1457,7 @@
                 "type": "null"
               }
             ],
+            "default": 1000,
             "title": "Speed Mbps"
           },
           "switch_port": {
@@ -1976,7 +2049,7 @@
       },
       "HardwareMixin": {
         "additionalProperties": false,
-        "description": "Composable hardware or role overlay layered onto a profile.",
+        "description": "Ordered hardware or role overlay applied on top of a base profile.",
         "properties": {
           "applies_to": {
             "items": {
@@ -2503,6 +2576,13 @@
             "title": "Detail",
             "type": "string"
           },
+          "listening_ports": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Listening Ports",
+            "type": "array"
+          },
           "metrics": {
             "additionalProperties": {
               "$ref": "#/components/schemas/JsonValue"
@@ -2548,6 +2628,7 @@
           "status",
           "observed_at",
           "detail",
+          "listening_ports",
           "metrics"
         ],
         "title": "NodeObservation",
@@ -2555,7 +2636,7 @@
       },
       "NodeProfile": {
         "additionalProperties": false,
-        "description": "Reusable base configuration template with optional parent inheritance.",
+        "description": "Reusable base or derived profile for a specific node kind.",
         "properties": {
           "description": {
             "default": "",
@@ -2701,6 +2782,13 @@
             "title": "Depends On",
             "type": "array"
           },
+          "driver": {
+            "title": "Driver",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
           "node_id": {
             "title": "Node Id",
             "type": "string",
@@ -2794,6 +2882,7 @@
           "step_id",
           "node_id",
           "node_kind",
+          "driver",
           "operation",
           "risk",
           "summary",
@@ -3033,7 +3122,7 @@
       },
       "ProvisioningBundle": {
         "additionalProperties": false,
-        "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or installer USB.",
+        "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or post-install USB.",
         "properties": {
           "enrollment_token_id": {
             "title": "Enrollment Token Id",
@@ -3253,6 +3342,38 @@
         "title": "RackUnitSlot",
         "type": "object"
       },
+      "RedeemEnrollmentInput": {
+        "additionalProperties": false,
+        "properties": {
+          "node_id": {
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "one_time_token": {
+            "minLength": 16,
+            "title": "One Time Token",
+            "type": "string"
+          },
+          "wireguard_public_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wireguard Public Key"
+          }
+        },
+        "required": [
+          "node_id",
+          "one_time_token"
+        ],
+        "title": "RedeemEnrollmentInput",
+        "type": "object"
+      },
       "ResolveProfileInput": {
         "additionalProperties": false,
         "properties": {
@@ -3367,6 +3488,21 @@
           "provenance"
         ],
         "title": "ResolvedProfile",
+        "type": "object"
+      },
+      "RevokeEnrollmentInput": {
+        "additionalProperties": false,
+        "properties": {
+          "token_id": {
+            "minLength": 8,
+            "title": "Token Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_id"
+        ],
+        "title": "RevokeEnrollmentInput",
         "type": "object"
       },
       "RollbackSpec": {
@@ -3521,6 +3657,15 @@
               }
             }
           },
+          "status_source": {
+            "default": "modeled",
+            "enum": [
+              "observed",
+              "modeled"
+            ],
+            "title": "Status Source",
+            "type": "string"
+          },
           "tags": {
             "items": {
               "type": "string"
@@ -3541,6 +3686,7 @@
           "launch_url",
           "port",
           "status",
+          "status_source",
           "controllable",
           "enabled",
           "runtime",
@@ -4157,6 +4303,17 @@
               "group": "Hardware"
             }
           },
+          "custom_hostname": {
+            "default": false,
+            "title": "Custom Hostname",
+            "type": "boolean",
+            "x-ui": {
+              "advanced": true,
+              "group": "Blade",
+              "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+              "widget": "toggle"
+            }
+          },
           "hostname": {
             "minLength": 1,
             "title": "Hostname",
@@ -4734,7 +4891,7 @@
     },
     "/api/services/dashboard/actions/refresh": {
       "post": {
-        "description": "Recompute dashboard service cards from current topology.",
+        "description": "Recompute dashboard service cards from current topology and live observations.",
         "operationId": "dashboard_refresh",
         "requestBody": {
           "content": {
@@ -4776,7 +4933,7 @@
     },
     "/api/services/dashboard/actions/toggle-service": {
       "post": {
-        "description": "Start or stop a controllable non-critical app service via a validated topology update.",
+        "description": "Start or stop a controllable non-critical app service via full `build_plan` preflight.",
         "operationId": "dashboard_toggle_service",
         "requestBody": {
           "content": {
@@ -5394,7 +5551,7 @@
     },
     "/api/services/profiles/actions/build-usb-bundle": {
       "post": {
-        "description": "Mint a single-use enrollment token and compile a verified zero-secret USB bundle.",
+        "description": "Compile and verify a zero-secret USB bundle, then persist its hashed single-use token.",
         "operationId": "profiles_build_usb_bundle",
         "requestBody": {
           "content": {
@@ -5476,6 +5633,48 @@
         ]
       }
     },
+    "/api/services/profiles/actions/redeem-enrollment": {
+      "post": {
+        "description": "Verify and atomically burn a single-use enrollment token during first-boot registration.",
+        "operationId": "profiles_redeem_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemEnrollmentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentRedeemResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Redeem USB enrollment token",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
     "/api/services/profiles/actions/resolve": {
       "post": {
         "description": "Compute concrete config and per-field provenance for a profile + mixins + overrides.",
@@ -5513,6 +5712,48 @@
           }
         },
         "summary": "Resolve profile with provenance",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/services/profiles/actions/revoke-enrollment": {
+      "post": {
+        "description": "Revoke an unconsumed USB enrollment token before it can be redeemed.",
+        "operationId": "profiles_revoke_enrollment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeEnrollmentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke USB enrollment token",
         "tags": [
           "profiles"
         ]
@@ -5562,7 +5803,7 @@
     },
     "/api/services/profiles/actions/upsert-profile": {
       "post": {
-        "description": "Create or update a base or derived node profile, validating acyclic inheritance.",
+        "description": "Create or update a base or derived node profile, validating acyclic inheritance and children.",
         "operationId": "profiles_upsert_profile",
         "requestBody": {
           "content": {
@@ -5976,7 +6217,7 @@
     },
     "/api/services/topology/actions/reset-seed": {
       "post": {
-        "description": "Replace committed topology with the default seed network and clear open drafts.",
+        "description": "Replace committed topology with the default seed network at the next monotonic revision.",
         "operationId": "topology_reset_seed",
         "requestBody": {
           "content": {

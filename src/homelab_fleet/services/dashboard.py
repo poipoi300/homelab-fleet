@@ -1,4 +1,4 @@
-"""DashboardService: default Service Card Grid projection and safe app toggles."""
+"""DashboardService: default Service Card Grid projection and preflight-gated app toggles."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
+from homelab_fleet.domain.planner import build_plan
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
@@ -19,12 +20,15 @@ from homelab_fleet.domain.topology import (
     UniFiSwitchConfig,
 )
 from homelab_fleet.domain.ui import ui
+from homelab_fleet.drivers.base import NodeObservation
+from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
 CardStatus = Literal["online", "stopped", "planned", "degraded", "unknown"]
+StatusSource = Literal["observed", "modeled"]
 
 
 class ServiceCard(BaseModel):
@@ -44,6 +48,7 @@ class ServiceCard(BaseModel):
             tones={"online": "good", "stopped": "neutral", "planned": "info", "degraded": "warn", "unknown": "neutral"},
         )
     )
+    status_source: StatusSource = "modeled"
     controllable: bool = False
     enabled: bool = True
     runtime: str = "service"
@@ -88,15 +93,51 @@ class ServiceToggled(Event):
 class DashboardService(Service[DashboardConfig, DashboardState]):
     id = "dashboard"
     title = "Dashboard"
-    description = "Service card launchpad with live status, direct links, and safe app toggles."
+    description = "Service card launchpad with observed/modeled status, direct links, and safe app toggles."
     Config = DashboardConfig
     State = DashboardState
     events = (ServiceToggled,)
 
-    def __init__(self, runtime: Runtime, topology: TopologyService) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        topology: TopologyService,
+        inventory: InventoryService | None = None,
+    ) -> None:
         super().__init__(runtime)
         self._topology = topology
+        self._observations: dict[str, NodeObservation] = {}
         topology.listen(self._rebuild)
+        if inventory is not None:
+            inventory.listen(self._on_observation)
+
+    def _on_observation(self, obs: NodeObservation) -> None:
+        self._observations[obs.node_id] = obs
+        self._rebuild(self._topology.committed)
+
+    def _app_status(
+        self, host_node_id: str, port: int, lifecycle: str, enabled: bool
+    ) -> tuple[CardStatus, StatusSource]:
+        if lifecycle == "planned":
+            return "planned", "modeled"
+        if not enabled:
+            return "stopped", "modeled"
+        obs = self._observations.get(host_node_id)
+        if obs is not None:
+            if obs.status in {"offline", "degraded"}:
+                return "degraded", "observed"
+            if obs.listening_ports:
+                return ("online", "observed") if port in obs.listening_ports else ("degraded", "observed")
+            return "unknown", "observed"
+        return "unknown", "modeled"
+
+    def _infra_status(self, node_id: str, lifecycle: str) -> tuple[CardStatus, StatusSource]:
+        if lifecycle == "planned":
+            return "planned", "modeled"
+        obs = self._observations.get(node_id)
+        if obs is not None:
+            return ("online", "observed") if obs.status == "online" else ("degraded", "observed")
+        return "unknown", "modeled"
 
     def _rebuild(self, graph: TopologyGraph) -> None:
         nodes = graph.node_map()
@@ -109,9 +150,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             cfg = node.config
             if isinstance(cfg, AppServiceConfig):
                 host = nodes.get(cfg.host_node_id)
-                status: CardStatus = (
-                    "planned" if node.lifecycle == "planned" else ("online" if cfg.enabled else "stopped")
-                )
+                status, source = self._app_status(cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -121,6 +160,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         launch_url=cfg.launch_url,
                         port=cfg.port,
                         status=status,
+                        status_source=source,
                         controllable=cfg.controllable,
                         enabled=cfg.enabled,
                         runtime=cfg.runtime,
@@ -128,6 +168,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     )
                 )
             elif isinstance(cfg, PiholeDnsConfig):
+                status, source = self._infra_status(cfg.host_node_id, node.lifecycle)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -136,7 +177,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         host_label=cfg.management_ip,
                         launch_url=f"http://{cfg.management_ip}:{cfg.web_port}/admin",
                         port=cfg.web_port,
-                        status="online",
+                        status=status,
+                        status_source=source,
                         controllable=False,
                         enabled=True,
                         runtime="pihole",
@@ -144,6 +186,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     )
                 )
             elif isinstance(cfg, TrueNasBladeConfig):
+                status, source = self._infra_status(node.id, node.lifecycle)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -152,7 +195,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         host_label=cfg.hostname,
                         launch_url=cfg.api_url,
                         port=443,
-                        status="planned" if node.lifecycle == "planned" else "online",
+                        status=status,
+                        status_source=source,
                         controllable=False,
                         enabled=node.lifecycle == "live",
                         runtime="truenas_scale",
@@ -160,6 +204,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     )
                 )
             elif isinstance(cfg, UniFiSwitchConfig):
+                status, source = self._infra_status(node.id, node.lifecycle)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -168,7 +213,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         host_label=cfg.management_ip,
                         launch_url=cfg.controller_url,
                         port=8443,
-                        status="online",
+                        status=status,
+                        status_source=source,
                         controllable=False,
                         enabled=True,
                         runtime="unifi",
@@ -177,6 +223,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 )
             elif isinstance(cfg, AutheliaAuthConfig):
                 host = nodes.get(cfg.host_node_id)
+                status, source = self._infra_status(cfg.host_node_id, node.lifecycle)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -185,7 +232,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         host_label=host.label if host else cfg.host_node_id,
                         launch_url="https://auth.home.arpa",
                         port=cfg.port,
-                        status="online",
+                        status=status,
+                        status_source=source,
                         controllable=False,
                         enabled=True,
                         runtime="authelia",
@@ -213,13 +261,13 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     @action(title="Refresh service cards", query=True, min_tier="read_only")
     async def refresh(self, _request: NoInput) -> DashboardState:
-        """Recompute dashboard service cards from current topology."""
+        """Recompute dashboard service cards from current topology and live observations."""
         self._rebuild(self._topology.committed)
         return self.state
 
     @action(title="Toggle app service", confirm=True, min_tier="apply_safe")
     async def toggle_service(self, request: ToggleServiceInput) -> ServiceCard:
-        """Start or stop a controllable non-critical app service via a validated topology update."""
+        """Start or stop a controllable non-critical app service via full `build_plan` preflight."""
         graph = self._topology.committed
         node = graph.node_map().get(request.node_id)
         if node is None:
@@ -247,6 +295,16 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             created_at=time.time(),
             graph=next_graph,
         )
+        plan = build_plan(graph, draft)
+        if plan.blocked:
+            errors = [diag.code for diag in plan.diagnostics if diag.severity == "error"]
+            raise ActionError(f"cannot toggle {node.id!r}: blocked by {', '.join(errors)}", status=409)
+        if plan.highest_risk != "low":
+            raise ActionError(
+                f"cannot quick-toggle {node.id!r}: plan risk is {plan.highest_risk!r} (use Plan & Apply)",
+                status=403,
+            )
+
         await self._topology.save_draft(draft)
         await self._topology.commit_draft(draft_id)
         self.publish(ServiceToggled(node_id=node.id, enabled=request.enabled))

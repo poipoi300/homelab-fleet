@@ -1,4 +1,4 @@
-"""Layered profile composition, hardware mixins, node overrides, and field provenance."""
+"""Deterministic layered profile composition (defaults -> extends -> mixins -> overrides) with provenance."""
 
 from __future__ import annotations
 
@@ -9,17 +9,18 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
+from homelab_fleet.domain.secrets import assert_no_inline_secrets
 from homelab_fleet.domain.topology import NodeKind, validate_slug
 
-_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
 
 class ProfileError(ValueError):
-    """Raised when profile inheritance, mixins, or template parameters cannot resolve."""
+    """Raised when profile inheritance, mixins, or template parameters are invalid."""
 
 
 class NodeProfile(BaseModel):
-    """Reusable base configuration template with optional parent inheritance."""
+    """Reusable base or derived profile for a specific node kind."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -35,9 +36,15 @@ class NodeProfile(BaseModel):
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "profile.id")
 
+    @field_validator("values")
+    @classmethod
+    def _check_values(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        assert_no_inline_secrets(value, "profile.values")
+        return value
+
 
 class HardwareMixin(BaseModel):
-    """Composable hardware or role overlay layered onto a profile."""
+    """Ordered hardware or role overlay applied on top of a base profile."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -51,6 +58,12 @@ class HardwareMixin(BaseModel):
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_slug(value, "mixin.id")
+
+    @field_validator("values")
+    @classmethod
+    def _check_values(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        assert_no_inline_secrets(value, "mixin.values")
+        return value
 
 
 class ProvenanceEntry(BaseModel):
@@ -80,6 +93,15 @@ def _is_keyed_list(items: list[JsonValue]) -> bool:
     return bool(items) and all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in items)
 
 
+def _prune_provenance(provenance: dict[str, ProvenanceEntry], prefix: str) -> None:
+    """Drop stale child provenance entries when a subtree is replaced or removed."""
+    dot_prefix = f"{prefix}."
+    bracket_prefix = f"{prefix}["
+    stale = [key for key in provenance if key == prefix or key.startswith((dot_prefix, bracket_prefix))]
+    for key in stale:
+        provenance.pop(key, None)
+
+
 def _merge_keyed_lists(
     base: list[JsonValue],
     overlay: list[JsonValue],
@@ -104,6 +126,7 @@ def _merge_keyed_lists(
             merged.pop(item_id, None)
             if item_id in order:
                 order.remove(item_id)
+            _prune_provenance(provenance, item_path)
             provenance[item_path] = ProvenanceEntry(path=item_path, layer_kind=layer_kind, source_id=source_id)
             continue
         cleaned = {k: v for k, v in entry.items() if k != "$remove"}
@@ -124,9 +147,18 @@ def _record_tree(
     provenance: dict[str, ProvenanceEntry],
 ) -> None:
     if isinstance(value, dict):
+        if not value:
+            provenance[prefix] = ProvenanceEntry(path=prefix, layer_kind=layer_kind, source_id=source_id)
+            return
         for key, child in value.items():
             child_path = f"{prefix}.{key}" if prefix else key
             _record_tree(child, child_path, layer_kind, source_id, provenance)
+        return
+    if isinstance(value, list) and _is_keyed_list(value):
+        for entry in value:
+            assert isinstance(entry, dict)
+            item_id = str(entry["id"])
+            _record_tree(entry, f"{prefix}[{item_id}]", layer_kind, source_id, provenance)
         return
     provenance[prefix] = ProvenanceEntry(path=prefix, layer_kind=layer_kind, source_id=source_id)
 
@@ -146,6 +178,7 @@ def _merge_dicts(
         if isinstance(value, dict) and set(value) == {"$append"} and isinstance(value["$append"], list):
             prior = list(existing) if isinstance(existing, list) else []
             result[key] = prior + copy.deepcopy(value["$append"])
+            _prune_provenance(provenance, field_path)
             provenance[field_path] = ProvenanceEntry(path=field_path, layer_kind=layer_kind, source_id=source_id)
         elif isinstance(existing, dict) and isinstance(value, dict):
             result[key] = _merge_dicts(existing, value, field_path, layer_kind, source_id, provenance)
@@ -157,6 +190,7 @@ def _merge_dicts(
         ):
             result[key] = _merge_keyed_lists(existing, value, field_path, layer_kind, source_id, provenance)
         else:
+            _prune_provenance(provenance, field_path)
             result[key] = copy.deepcopy(value)
             _record_tree(value, field_path, layer_kind, source_id, provenance)
     return result
@@ -229,6 +263,7 @@ def resolve_profile(
         applied_mixins.append(mixin.id)
 
     if overrides:
+        assert_no_inline_secrets(dict(overrides), "overrides")
         merged = _merge_dicts(merged, dict(overrides), "", "override", node_id, provenance)
 
     resolved_values = _substitute_params(merged, params or {})

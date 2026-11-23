@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FORGE_REPO = "https://github.com/poipoi300/forge"
 FORGE_WORKFLOW = "poipoi300/forge/.github/workflows/gates.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+EXPECTED_OS = ["ubuntu-24.04", "macos-15", "windows-2025"]
 
 
 def _load_precommit() -> dict[str, Any]:
@@ -47,16 +48,26 @@ def _check_ci(workflow: dict[str, Any]) -> None:
     assert "os" not in gates["with"]
 
     web_gates = workflow["jobs"]["web-gates"]
-    assert web_gates["strategy"]["matrix"]["os"] == ["ubuntu-24.04", "macos-15", "windows-2025"]
-    runs = "\n".join(str(step.get("run", "")) for step in web_gates["steps"])
+    assert web_gates["strategy"]["matrix"]["os"] == EXPECTED_OS
+    web_runs = "\n".join(str(step.get("run", "")) for step in web_gates["steps"])
     for expected in (
         "bun install --cwd web --frozen-lockfile",
+        "openapi-typescript openapi.json",
         "bun run --cwd web lint",
         "bun run --cwd web typecheck",
         "bun run --cwd web build",
         "bun test --coverage",
     ):
-        assert expected in runs
+        assert expected in web_runs, f"missing command {expected!r} in web-gates"
+
+    assert "web-coverage" in workflow["jobs"], "web-coverage job missing from CI"
+    web_cov = workflow["jobs"]["web-coverage"]
+    assert web_cov.get("needs") == "web-gates"
+    cov_runs = "\n".join(str(step.get("run", "")) for step in web_cov["steps"])
+    assert "diff-cover" in cov_runs
+    assert "--fail-under=90" in cov_runs
+    for os_name in EXPECTED_OS:
+        assert f"lane-{os_name}/lcov.info" in cov_runs
 
     for job_name, job in workflow["jobs"].items():
         if job_name == "gates":
@@ -111,6 +122,12 @@ def test_ci_enforces_forge_and_web_gates() -> None:
     _check_ci(_load_ci())
 
 
+def _lower_web_threshold(wf: dict[str, Any]) -> None:
+    for step in wf["jobs"]["web-coverage"]["steps"]:
+        if "run" in step and "--fail-under=90" in step["run"]:
+            step["run"] = step["run"].replace("--fail-under=90", "--fail-under=70")
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -119,8 +136,18 @@ def test_ci_enforces_forge_and_web_gates() -> None:
         lambda wf: wf["jobs"]["gates"]["with"].__setitem__("os", '["ubuntu-24.04"]'),
         lambda wf: wf["jobs"]["web-gates"]["steps"][1].__setitem__("uses", "actions/checkout@v4"),
         lambda wf: wf["jobs"]["web-gates"]["strategy"]["matrix"].__setitem__("os", ["ubuntu-24.04"]),
+        lambda wf: wf["jobs"].pop("web-coverage"),
+        _lower_web_threshold,
     ],
-    ids=["drop-pr", "pass-secret", "linux-only-gates", "unpinned-action", "linux-only-web"],
+    ids=[
+        "drop-pr",
+        "pass-secret",
+        "linux-only-gates",
+        "unpinned-action",
+        "linux-only-web",
+        "drop-web-coverage",
+        "lower-web-coverage-threshold",
+    ],
 )
 def test_ci_policy_rejects_weakened_workflows(mutator: Any) -> None:
     wf = _load_ci()

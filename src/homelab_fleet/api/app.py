@@ -18,11 +18,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, create_model
 from pydantic.json_schema import models_json_schema
 
-from homelab_fleet.api.access import LOOPBACK_HOSTS, parse_host_name, resolve_actor, restrict_access
+from homelab_fleet.api.access import LOOPBACK_HOSTS, parse_host_name, resolve_http_identity, restrict_access
 from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
-from homelab_fleet.core.service import ActionError, BoundAction, Service
+from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, Service
 
 
 class Health(BaseModel):
@@ -117,21 +117,45 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
         f"{service.State.__name__}Snapshot", __base__=BaseModel, rev=(int, ...), state=(service.State, ...)
     )
 
-    async def get_config() -> BaseModel:
+    async def get_config(http_request: Request) -> BaseModel:
+        client_host = http_request.client.host if http_request.client else None
+        resolve_http_identity(http_request.headers, client_host, trusted_proxies)
         current: BaseModel = service.config
         return current
 
-    async def put_config(config: BaseModel) -> BaseModel:
+    async def put_config(http_request: Request, config: BaseModel) -> BaseModel:
+        client_host = http_request.client.host if http_request.client else None
+        actor, tier = resolve_http_identity(http_request.headers, client_host, trusted_proxies)
+        if TIER_ORDER[tier] < TIER_ORDER["full_operator"]:
+            await service.runtime.record_audit(
+                actor=actor,
+                channel="api",
+                tier=tier,
+                action=f"{service.id}.update-config",
+                summary=f"Denied config update for {service.id}: requires full_operator",
+                outcome="denied:403",
+            )
+            raise ActionError("updating service configuration requires full_operator tier", status=403)
         updated: BaseModel = await service.update_config(config)
+        await service.runtime.record_audit(
+            actor=actor,
+            channel="api",
+            tier=tier,
+            action=f"{service.id}.update-config",
+            summary=f"Updated {service.title} configuration",
+            outcome="ok",
+        )
         return updated
 
-    async def get_state() -> BaseModel:
+    async def get_state(http_request: Request) -> BaseModel:
+        client_host = http_request.client.host if http_request.client else None
+        resolve_http_identity(http_request.headers, client_host, trusted_proxies)
         service.runtime.states.flush()
         return snapshot_model(rev=service.runtime.states.snapshot(service.id).rev, state=service.state)
 
     router.add_api_route(
         f"{base}/config",
-        _typed_endpoint("config", None, service.Config, get_config),
+        _typed_endpoint("config", None, service.Config, get_config, with_request=True),
         methods=["GET"],
         response_model=service.Config,
         operation_id=f"{service.id}_get_config",
@@ -139,7 +163,7 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
     )
     router.add_api_route(
         f"{base}/config",
-        _typed_endpoint("config", service.Config, service.Config, put_config),
+        _typed_endpoint("config", service.Config, service.Config, put_config, with_request=True),
         methods=["PUT"],
         response_model=service.Config,
         operation_id=f"{service.id}_put_config",
@@ -147,7 +171,7 @@ def _mount_service(router: APIRouter, service: Service[Any, Any], trusted_proxie
     )
     router.add_api_route(
         f"{base}/state",
-        _typed_endpoint("state", None, snapshot_model, get_state),
+        _typed_endpoint("state", None, snapshot_model, get_state, with_request=True),
         methods=["GET"],
         response_model=snapshot_model,
         operation_id=f"{service.id}_get_state",
@@ -166,14 +190,14 @@ def _mount_action(
 ) -> None:
     async def invoke(http_request: Request, request: BaseModel) -> BaseModel:
         client_host = http_request.client.host if http_request.client else None
-        actor = resolve_actor(http_request.headers, client_host, trusted_proxies)
+        actor, tier = resolve_http_identity(http_request.headers, client_host, trusted_proxies)
         return await service.runtime.invoke(
             service.id,
             bound.id,
             request.model_dump(mode="json"),
             actor=actor,
             channel="api",
-            tier="full_operator",
+            tier=tier,
         )
 
     router.add_api_route(
@@ -275,11 +299,19 @@ def create_app(
         return Health(services=len(runtime.services))
 
     @app.get("/api/services", operation_id="list_services")
-    async def list_services() -> list[ServiceDescriptor]:
+    async def list_services(http_request: Request) -> list[ServiceDescriptor]:
+        client_host = http_request.client.host if http_request.client else None
+        resolve_http_identity(http_request.headers, client_host, proxy_set)
         return [describe(service) for service in runtime.services.values()]
 
     @app.websocket("/api/events")
     async def events(websocket: WebSocket) -> None:
+        client_host = websocket.client.host if websocket.client else None
+        try:
+            resolve_http_identity(websocket.headers, client_host, proxy_set)
+        except ActionError:
+            await websocket.close(code=1008)
+            return
         with contextlib.suppress(WebSocketDisconnect):
             await _stream(websocket, runtime)
 

@@ -530,12 +530,27 @@ def default_topology() -> TopologyGraph:
             data=AuthPolicyEdgeData(domain_pattern="*.home.arpa", policy="two_factor"),
         ),
         TopologyEdge(
+            id="auth-vault-bypass",
+            source_node="authelia-1",
+            source_socket="policies",
+            target_node="caddy-1",
+            target_socket="auth",
+            data=AuthPolicyEdgeData(
+                domain_pattern="vault.home.arpa",
+                policy="bypass",
+                justification=(
+                    "Bitwarden/Vaultwarden handles native mobile and desktop client auth and 2FA directly; "
+                    "forward-auth breaks native clients."
+                ),
+            ),
+        ),
+        TopologyEdge(
             id="http-vault",
             source_node="caddy-1",
             source_socket="upstreams",
             target_node="bitwarden-app",
             target_socket="http-in",
-            data=HttpUpstreamEdgeData(hostname="vault.home.arpa", upstream_port=8222, auth_required=True),
+            data=HttpUpstreamEdgeData(hostname="vault.home.arpa", upstream_port=8222, auth_required=False),
         ),
         TopologyEdge(
             id="http-sillytavern",

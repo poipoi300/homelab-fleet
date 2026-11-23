@@ -44,6 +44,7 @@
           "title": "CreateDraftInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -566,7 +567,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -1517,6 +1518,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -1851,6 +1863,7 @@
           "title": "DraftRef",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -2421,7 +2434,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -3372,6 +3385,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -3679,6 +3703,7 @@
           "title": "DeleteEdgeInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -4201,7 +4226,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -5150,6 +5175,17 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Hardware"
+                  }
+                },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
                   }
                 },
                 "hostname": {
@@ -5494,6 +5530,7 @@
           "title": "DeleteNodeInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -6016,7 +6053,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -6967,6 +7004,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -7282,7 +7330,7 @@
       {
         "confirm": true,
         "danger": true,
-        "description": "Replace committed topology with the default seed network and clear open drafts.",
+        "description": "Replace committed topology with the default seed network at the next monotonic revision.",
         "id": "reset-seed",
         "input_schema": {
           "description": "Empty action input model.",
@@ -7290,6 +7338,7 @@
           "title": "NoInput",
           "type": "object"
         },
+        "interactive_only": true,
         "min_tier": "full_operator",
         "output_schema": {
           "$defs": {
@@ -7812,7 +7861,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -8722,6 +8771,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -9164,7 +9224,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -9419,6 +9479,7 @@
           "title": "UpsertEdgeInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -9941,7 +10002,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -10890,6 +10951,17 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Hardware"
+                  }
+                },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
                   }
                 },
                 "hostname": {
@@ -12259,6 +12331,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -12503,6 +12586,7 @@
           "title": "UpsertNodeInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -13025,7 +13109,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -13976,6 +14060,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -14911,7 +15006,7 @@
                   "type": "null"
                 }
               ],
-              "default": null,
+              "default": 1000,
               "title": "Speed Mbps"
             },
             "switch_port": {
@@ -15862,6 +15957,17 @@
                 "group": "Hardware"
               }
             },
+            "custom_hostname": {
+              "default": false,
+              "title": "Custom Hostname",
+              "type": "boolean",
+              "x-ui": {
+                "advanced": true,
+                "group": "Blade",
+                "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                "widget": "toggle"
+              }
+            },
             "hostname": {
               "minLength": 1,
               "title": "Hostname",
@@ -16154,6 +16260,7 @@
           "title": "NoInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
@@ -16901,7 +17008,7 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Recompute dashboard service cards from current topology.",
+        "description": "Recompute dashboard service cards from current topology and live observations.",
         "id": "refresh",
         "input_schema": {
           "description": "Empty action input model.",
@@ -16909,6 +17016,7 @@
           "title": "NoInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
@@ -16986,6 +17094,15 @@
                     }
                   }
                 },
+                "status_source": {
+                  "default": "modeled",
+                  "enum": [
+                    "observed",
+                    "modeled"
+                  ],
+                  "title": "Status Source",
+                  "type": "string"
+                },
                 "tags": {
                   "items": {
                     "type": "string"
@@ -17045,7 +17162,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Start or stop a controllable non-critical app service via a validated topology update.",
+        "description": "Start or stop a controllable non-critical app service via full `build_plan` preflight.",
         "id": "toggle-service",
         "input_schema": {
           "additionalProperties": false,
@@ -17072,6 +17189,7 @@
           "title": "ToggleServiceInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "apply_safe",
         "output_schema": {
           "additionalProperties": false,
@@ -17147,6 +17265,15 @@
                 }
               }
             },
+            "status_source": {
+              "default": "modeled",
+              "enum": [
+                "observed",
+                "modeled"
+              ],
+              "title": "Status Source",
+              "type": "string"
+            },
             "tags": {
               "items": {
                 "type": "string"
@@ -17190,7 +17317,7 @@
       "title": "DashboardConfig",
       "type": "object"
     },
-    "description": "Service card launchpad with live status, direct links, and safe app toggles.",
+    "description": "Service card launchpad with observed/modeled status, direct links, and safe app toggles.",
     "events": [
       {
         "schema": {
@@ -17298,6 +17425,15 @@
                 }
               }
             },
+            "status_source": {
+              "default": "modeled",
+              "enum": [
+                "observed",
+                "modeled"
+              ],
+              "title": "Status Source",
+              "type": "string"
+            },
             "tags": {
               "items": {
                 "type": "string"
@@ -17358,7 +17494,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Mint a single-use enrollment token and compile a verified zero-secret USB bundle.",
+        "description": "Compile and verify a zero-secret USB bundle, then persist its hashed single-use token.",
         "id": "build-usb-bundle",
         "input_schema": {
           "$defs": {
@@ -17366,14 +17502,14 @@
               "additionalProperties": false,
               "description": "Input parameters for compiling a USB provisioning bundle.",
               "properties": {
-                "arcus_release_url": {
-                  "default": "https://github.com/grunclepug/arcus/releases/latest/download/arcus",
-                  "title": "Arcus Release Url",
-                  "type": "string"
-                },
                 "arcus_sha256": {
                   "pattern": "^[0-9a-f]{64}$",
                   "title": "Arcus Sha256",
+                  "type": "string"
+                },
+                "arcus_version": {
+                  "default": "v0.4.0",
+                  "title": "Arcus Version",
                   "type": "string"
                 },
                 "dns_ip": {
@@ -17435,10 +17571,11 @@
           "title": "BuildUsbBundleInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "full_operator",
         "output_schema": {
           "additionalProperties": false,
-          "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or installer USB.",
+          "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or post-install USB.",
           "properties": {
             "enrollment_token_id": {
               "title": "Enrollment Token Id",
@@ -17501,14 +17638,14 @@
               "additionalProperties": false,
               "description": "Input parameters for compiling a USB provisioning bundle.",
               "properties": {
-                "arcus_release_url": {
-                  "default": "https://github.com/grunclepug/arcus/releases/latest/download/arcus",
-                  "title": "Arcus Release Url",
-                  "type": "string"
-                },
                 "arcus_sha256": {
                   "pattern": "^[0-9a-f]{64}$",
                   "title": "Arcus Sha256",
+                  "type": "string"
+                },
+                "arcus_version": {
+                  "default": "v0.4.0",
+                  "title": "Arcus Version",
                   "type": "string"
                 },
                 "dns_ip": {
@@ -17570,10 +17707,11 @@
           "title": "BuildUsbBundleInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "additionalProperties": false,
-          "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or installer USB.",
+          "description": "Deterministic file tree ready to write onto a FAT32 CIDATA or post-install USB.",
           "properties": {
             "enrollment_token_id": {
               "title": "Enrollment Token Id",
@@ -17624,6 +17762,177 @@
         },
         "query": true,
         "title": "Preview USB provisioning bundle"
+      },
+      {
+        "confirm": false,
+        "danger": false,
+        "description": "Verify and atomically burn a single-use enrollment token during first-boot registration.",
+        "id": "redeem-enrollment",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "node_id": {
+              "minLength": 1,
+              "title": "Node Id",
+              "type": "string"
+            },
+            "one_time_token": {
+              "minLength": 16,
+              "title": "One Time Token",
+              "type": "string"
+            },
+            "wireguard_public_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Wireguard Public Key"
+            }
+          },
+          "required": [
+            "node_id",
+            "one_time_token"
+          ],
+          "title": "RedeemEnrollmentInput",
+          "type": "object"
+        },
+        "interactive_only": false,
+        "min_tier": "full_operator",
+        "output_schema": {
+          "$defs": {
+            "JsonValue": {},
+            "ProvenanceEntry": {
+              "additionalProperties": false,
+              "description": "Origin of one resolved field value.",
+              "properties": {
+                "layer_kind": {
+                  "enum": [
+                    "default",
+                    "profile",
+                    "mixin",
+                    "override"
+                  ],
+                  "title": "Layer Kind",
+                  "type": "string"
+                },
+                "path": {
+                  "title": "Path",
+                  "type": "string"
+                },
+                "source_id": {
+                  "title": "Source Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "layer_kind",
+                "source_id"
+              ],
+              "title": "ProvenanceEntry",
+              "type": "object"
+            },
+            "ResolvedProfile": {
+              "additionalProperties": false,
+              "description": "Concrete merged configuration plus per-field provenance chain.",
+              "properties": {
+                "applied_mixins": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Applied Mixins",
+                  "type": "array"
+                },
+                "chain": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Chain",
+                  "type": "array"
+                },
+                "node_kind": {
+                  "enum": [
+                    "gateway",
+                    "unifi_switch",
+                    "linux_host",
+                    "truenas_blade",
+                    "ipmi_bmc",
+                    "pihole_dns",
+                    "caddy_proxy",
+                    "authelia_auth",
+                    "wireguard_vpn",
+                    "docker_stack",
+                    "app_service",
+                    "t3_environment"
+                  ],
+                  "title": "Node Kind",
+                  "type": "string"
+                },
+                "profile_id": {
+                  "title": "Profile Id",
+                  "type": "string"
+                },
+                "provenance": {
+                  "items": {
+                    "$ref": "#/$defs/ProvenanceEntry"
+                  },
+                  "title": "Provenance",
+                  "type": "array"
+                },
+                "values": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/JsonValue"
+                  },
+                  "title": "Values",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "profile_id",
+                "node_kind",
+                "chain",
+                "applied_mixins",
+                "values",
+                "provenance"
+              ],
+              "title": "ResolvedProfile",
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "properties": {
+            "consumed_at": {
+              "title": "Consumed At",
+              "type": "number"
+            },
+            "node_id": {
+              "title": "Node Id",
+              "type": "string"
+            },
+            "resolved": {
+              "$ref": "#/$defs/ResolvedProfile"
+            },
+            "token_id": {
+              "title": "Token Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "token_id",
+            "node_id",
+            "consumed_at",
+            "resolved"
+          ],
+          "title": "EnrollmentRedeemResult",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Redeem USB enrollment token"
       },
       {
         "confirm": false,
@@ -17683,6 +17992,7 @@
           "title": "ResolveProfileInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
@@ -17788,6 +18098,55 @@
         "title": "Resolve profile with provenance"
       },
       {
+        "confirm": true,
+        "danger": false,
+        "description": "Revoke an unconsumed USB enrollment token before it can be redeemed.",
+        "id": "revoke-enrollment",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "token_id": {
+              "minLength": 8,
+              "title": "Token Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "token_id"
+          ],
+          "title": "RevokeEnrollmentInput",
+          "type": "object"
+        },
+        "interactive_only": true,
+        "min_tier": "full_operator",
+        "output_schema": {
+          "description": "Simple success action response.",
+          "properties": {
+            "message": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Message"
+            },
+            "ok": {
+              "default": true,
+              "title": "Ok",
+              "type": "boolean"
+            }
+          },
+          "title": "Done",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Revoke USB enrollment token"
+      },
+      {
         "confirm": false,
         "danger": false,
         "description": "Create or update a reusable hardware or role mixin.",
@@ -17796,7 +18155,7 @@
           "$defs": {
             "HardwareMixin": {
               "additionalProperties": false,
-              "description": "Composable hardware or role overlay layered onto a profile.",
+              "description": "Ordered hardware or role overlay applied on top of a base profile.",
               "properties": {
                 "applies_to": {
                   "items": {
@@ -17865,13 +18224,14 @@
           "title": "UpsertMixinInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
             "JsonValue": {}
           },
           "additionalProperties": false,
-          "description": "Composable hardware or role overlay layered onto a profile.",
+          "description": "Ordered hardware or role overlay applied on top of a base profile.",
           "properties": {
             "applies_to": {
               "items": {
@@ -17932,14 +18292,14 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Create or update a base or derived node profile, validating acyclic inheritance.",
+        "description": "Create or update a base or derived node profile, validating acyclic inheritance and children.",
         "id": "upsert-profile",
         "input_schema": {
           "$defs": {
             "JsonValue": {},
             "NodeProfile": {
               "additionalProperties": false,
-              "description": "Reusable base configuration template with optional parent inheritance.",
+              "description": "Reusable base or derived profile for a specific node kind.",
               "properties": {
                 "description": {
                   "default": "",
@@ -18015,13 +18375,14 @@
           "title": "UpsertProfileInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
             "JsonValue": {}
           },
           "additionalProperties": false,
-          "description": "Reusable base configuration template with optional parent inheritance.",
+          "description": "Reusable base or derived profile for a specific node kind.",
           "properties": {
             "description": {
               "default": "",
@@ -18132,7 +18493,7 @@
       "$defs": {
         "HardwareMixin": {
           "additionalProperties": false,
-          "description": "Composable hardware or role overlay layered onto a profile.",
+          "description": "Ordered hardware or role overlay applied on top of a base profile.",
           "properties": {
             "applies_to": {
               "items": {
@@ -18190,7 +18551,7 @@
         "JsonValue": {},
         "NodeProfile": {
           "additionalProperties": false,
-          "description": "Reusable base configuration template with optional parent inheritance.",
+          "description": "Reusable base or derived profile for a specific node kind.",
           "properties": {
             "description": {
               "default": "",
@@ -18315,6 +18676,7 @@
           "title": "ApplyPlanInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "apply_safe",
         "output_schema": {
           "additionalProperties": false,
@@ -18322,6 +18684,11 @@
             "executed_steps": {
               "title": "Executed Steps",
               "type": "integer"
+            },
+            "execution_mode": {
+              "default": "desired_state_commit_only",
+              "title": "Execution Mode",
+              "type": "string"
             },
             "highest_risk": {
               "title": "Highest Risk",
@@ -18376,6 +18743,7 @@
           "title": "MintApprovalInput",
           "type": "object"
         },
+        "interactive_only": true,
         "min_tier": "full_operator",
         "output_schema": {
           "additionalProperties": false,
@@ -18387,6 +18755,10 @@
             "expires_at": {
               "title": "Expires At",
               "type": "number"
+            },
+            "issued_by": {
+              "title": "Issued By",
+              "type": "string"
             },
             "plan_id": {
               "title": "Plan Id",
@@ -18401,6 +18773,7 @@
             "approval_token",
             "plan_id",
             "topology_hash",
+            "issued_by",
             "expires_at"
           ],
           "title": "ApprovalReceipt",
@@ -18431,6 +18804,7 @@
           "title": "SimulateInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
@@ -18510,6 +18884,13 @@
                   },
                   "title": "Depends On",
                   "type": "array"
+                },
+                "driver": {
+                  "title": "Driver",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
                 },
                 "node_id": {
                   "title": "Node Id",
@@ -18605,6 +18986,7 @@
                 "step_id",
                 "node_id",
                 "node_kind",
+                "driver",
                 "operation",
                 "risk",
                 "summary",
@@ -19051,6 +19433,13 @@
               "title": "Depends On",
               "type": "array"
             },
+            "driver": {
+              "title": "Driver",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
             "node_id": {
               "title": "Node Id",
               "type": "string",
@@ -19145,6 +19534,7 @@
             "step_id",
             "node_id",
             "node_kind",
+            "driver",
             "operation",
             "risk",
             "summary",
@@ -19334,6 +19724,7 @@
           "title": "ImportDiscoveredInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -19856,7 +20247,7 @@
                       "type": "null"
                     }
                   ],
-                  "default": null,
+                  "default": 1000,
                   "title": "Speed Mbps"
                 },
                 "switch_port": {
@@ -20807,6 +21198,17 @@
                     "group": "Hardware"
                   }
                 },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -21130,6 +21532,7 @@
           "title": "NoInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
@@ -21223,6 +21626,13 @@
                   "default": "",
                   "title": "Detail",
                   "type": "string"
+                },
+                "listening_ports": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "title": "Listening Ports",
+                  "type": "array"
                 },
                 "metrics": {
                   "additionalProperties": {
@@ -21438,6 +21848,13 @@
               "title": "Detail",
               "type": "string"
             },
+            "listening_ports": {
+              "items": {
+                "type": "integer"
+              },
+              "title": "Listening Ports",
+              "type": "array"
+            },
             "metrics": {
               "additionalProperties": {
                 "$ref": "#/$defs/JsonValue"
@@ -21540,6 +21957,7 @@
           "title": "NoInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
@@ -21891,6 +22309,7 @@
           "title": "ListAuditInput",
           "type": "object"
         },
+        "interactive_only": false,
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
@@ -21988,7 +22407,7 @@
       "title": "AuditConfig",
       "type": "object"
     },
-    "description": "Append-only ledger of mutations invoked via WebUI, REST API, CLI, and MCP.",
+    "description": "Append-only ledger of mutations and MCP operations invoked via WebUI, API, CLI, and MCP.",
     "events": [],
     "id": "audit",
     "state_schema": {

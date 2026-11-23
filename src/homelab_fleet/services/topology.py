@@ -268,13 +268,21 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         self._publish()
         return self.state
 
-    @action(title="Reset to default topology", danger=True, confirm=True, min_tier="full_operator")
+    @action(
+        title="Reset to default topology",
+        danger=True,
+        confirm=True,
+        min_tier="full_operator",
+        interactive_only=True,
+    )
     async def reset_seed(self, _request: NoInput) -> TopologyGraph:
-        """Replace committed topology with the default seed network and clear open drafts."""
-        self._committed = default_topology()
+        """Replace committed topology with the default seed network at the next monotonic revision."""
+        next_revision = self._committed.revision + 1
+        self._committed = default_topology().model_copy(update={"revision": next_revision})
         for draft_id in list(self._drafts):
             await self.runtime.db.kv_delete("drafts", draft_id)
         self._drafts.clear()
         await self.runtime.db.kv_put("topology", "committed", self._committed.model_dump(mode="json"))
+        self.publish(TopologyChanged(revision=next_revision, draft_id="reset-seed"))
         self._publish()
         return self._committed

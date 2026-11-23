@@ -1,23 +1,10 @@
 import { ExternalLink, Power, Search } from "lucide-react";
 import { useMemo, useState } from "react";
+import type { ServiceCard } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 import type { Tone } from "@/schema/schema";
 
-export interface ServiceCardData {
-  node_id: string;
-  title: string;
-  category: string;
-  host_label: string;
-  launch_url: string;
-  port: number | null;
-  status: "online" | "stopped" | "planned" | "degraded" | "unknown";
-  controllable: boolean;
-  enabled: boolean;
-  runtime: string;
-  tags: string[];
-}
-
-const STATUS_TONE: Record<ServiceCardData["status"], Tone> = {
+const STATUS_TONE: Record<ServiceCard["status"], Tone> = {
   online: "good",
   stopped: "neutral",
   planned: "info",
@@ -30,7 +17,7 @@ export function DashboardView({
   categories,
   onToggle,
 }: {
-  cards: ServiceCardData[];
+  cards: ServiceCard[];
   categories: string[];
   onToggle: (nodeId: string, enabled: boolean) => void;
 }) {
@@ -126,7 +113,10 @@ export function DashboardView({
                     {card.port ? <span className="figures"> · :{card.port}</span> : null}
                   </p>
                 </div>
-                <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
+                <div className="flex flex-col items-end gap-1">
+                  <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
+                  <span className="text-[10px] text-zinc-500">{card.status_source}</span>
+                </div>
               </div>
 
               <div className="flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">

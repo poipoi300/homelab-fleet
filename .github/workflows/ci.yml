@@ -39,6 +39,19 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: Install frontend dependencies
         run: bun install --cwd web --frozen-lockfile
+      - name: Verify generated TypeScript API schema matches OpenAPI
+        run: |
+          set -euo pipefail
+          bunx --cwd web openapi-typescript openapi.json -o "${RUNNER_TEMP}/schema.d.ts"
+          bun -e '
+          import { readFileSync } from "node:fs";
+          const expected = readFileSync("web/src/api/schema.d.ts", "utf8").replaceAll("\r\n", "\n");
+          const actual = readFileSync(process.argv[1], "utf8").replaceAll("\r\n", "\n");
+          if (expected !== actual) {
+            console.error("web/src/api/schema.d.ts drifted from web/openapi.json; run bun run --cwd web gen:api");
+            process.exit(1);
+          }
+          ' "${RUNNER_TEMP}/schema.d.ts"
       - name: Biome lint and format check
         run: bun run --cwd web lint
       - name: TypeScript typecheck

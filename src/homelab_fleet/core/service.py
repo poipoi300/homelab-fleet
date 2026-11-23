@@ -51,6 +51,7 @@ class ActionMeta:
     confirm: bool
     query: bool
     min_tier: CapabilityTier
+    interactive_only: bool = False
 
 
 ACTION_ATTRIBUTE = "__fleet_action__"
@@ -65,14 +66,15 @@ def action[F: ActionFn](
     confirm: bool = False,
     query: bool = False,
     min_tier: CapabilityTier | None = None,
+    interactive_only: bool = False,
 ) -> Callable[[F], F]:
-    """Declare a typed service action mounted on REST and projected to MCP."""
+    """Declare a typed service action mounted on REST and projected to MCP unless interactive_only."""
 
     def mark(fn: F) -> F:
         doc = inspect.getdoc(fn)
         summary = description if description is not None else (doc.split("\n\n", 1)[0] if doc else None)
         tier: CapabilityTier = min_tier if min_tier is not None else ("read_only" if query else "plan_only")
-        setattr(fn, ACTION_ATTRIBUTE, ActionMeta(title, summary, danger, confirm, query, tier))
+        setattr(fn, ACTION_ATTRIBUTE, ActionMeta(title, summary, danger, confirm, query, tier, interactive_only))
         return fn
 
     return mark

@@ -1,20 +1,22 @@
-"""CLI entrypoints for homelab-fleet: serve, openapi, descriptors, plan, mcp."""
+"""CLI entrypoints for homelab-fleet: serve, openapi, descriptors, plan, approve, apply, mcp."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 from collections.abc import Sequence
 from pathlib import Path
 
 import uvicorn
+from pydantic import JsonValue
 
 from homelab_fleet.api.access import LOOPBACK_HOSTS
 from homelab_fleet.core.descriptors import describe
 from homelab_fleet.core.paths import DataPaths
-from homelab_fleet.core.service import CapabilityTier
-from homelab_fleet.domain.planner import build_plan
+from homelab_fleet.core.service import ActionError, CapabilityTier
+from homelab_fleet.domain.planner import ExecutionPlan, build_plan
 from homelab_fleet.mcp_server.server import FleetMcpServer
 from homelab_fleet.server import build_app, build_runtime
 from homelab_fleet.services.topology import TopologyService
@@ -39,7 +41,23 @@ def export_descriptors_document() -> list[dict[str, object]]:
     return [describe(service).model_dump(mode="json", by_alias=True) for service in runtime.services.values()]
 
 
-async def _run_plan(draft_id: str | None, data_dir: Path | None) -> int:
+def _format_plan_text(plan: ExecutionPlan) -> str:
+    lines = [
+        f"Plan: {plan.plan_id} (draft={plan.draft_id}, rev={plan.committed_revision}, risk={plan.highest_risk})",
+        f"Status: {'BLOCKED' if plan.blocked else 'READY'} | Cut vertices: {', '.join(plan.cut_vertices) or 'none'}",
+    ]
+    if plan.diagnostics:
+        lines.append("Diagnostics:")
+        lines.extend(f"  [{diag.severity.upper()}] {diag.code}: {diag.message}" for diag in plan.diagnostics)
+    if plan.phases:
+        lines.append("Phases:")
+        for phase in plan.phases:
+            lines.append(f"  {phase.order}. {phase.title} ({'parallel-safe' if phase.parallel_safe else 'ordered'})")
+            lines.extend(f"     - [{step.risk}] {step.summary}" for step in phase.steps)
+    return "\n".join(lines) + "\n"
+
+
+async def _run_plan(draft_id: str | None, fmt: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
     await runtime.start()
@@ -52,8 +70,58 @@ async def _run_plan(draft_id: str | None, data_dir: Path | None) -> int:
             return 0
         target = topology.get_draft(draft_id) if draft_id else drafts[0]
         plan = build_plan(topology.committed, target)
-        print(json.dumps(plan.model_dump(mode="json"), indent=2, sort_keys=True))
+        if fmt == "text":
+            print(_format_plan_text(plan), end="")
+        else:
+            print(json.dumps(plan.model_dump(mode="json"), indent=2, sort_keys=True))
         return 1 if plan.blocked else 0
+    finally:
+        await runtime.stop()
+
+
+async def _run_approve(draft_id: str, issued_by: str, data_dir: Path | None) -> int:
+    paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
+    runtime = build_runtime(paths)
+    await runtime.start()
+    try:
+        receipt = await runtime.invoke(
+            "planner",
+            "mint-approval",
+            {"draft_id": draft_id, "issued_by": issued_by},
+            actor=issued_by,
+            channel="cli",
+            tier="full_operator",
+        )
+        print(json.dumps(receipt.model_dump(mode="json"), indent=2, sort_keys=True))
+        return 0
+    except ActionError as error:
+        print(f"error ({error.status}): {error.message}")
+        return 1
+    finally:
+        await runtime.stop()
+
+
+async def _run_apply(draft_id: str, approval_token: str | None, actor: str, data_dir: Path | None) -> int:
+    paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
+    runtime = build_runtime(paths)
+    await runtime.start()
+    try:
+        payload: dict[str, JsonValue] = {"draft_id": draft_id}
+        if approval_token is not None:
+            payload["approval_token"] = approval_token
+        result = await runtime.invoke(
+            "planner",
+            "apply",
+            payload,
+            actor=actor,
+            channel="cli",
+            tier="full_operator",
+        )
+        print(json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True))
+        return 0
+    except ActionError as error:
+        print(f"error ({error.status}): {error.message}")
+        return 1
     finally:
         await runtime.stop()
 
@@ -89,6 +157,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     plan_cmd = sub.add_parser("plan", help="Simulate `fleet plan` against a staged draft.")
     plan_cmd.add_argument("--draft-id", default=None)
+    plan_cmd.add_argument("--format", choices=("json", "text"), default="json")
+
+    approve_cmd = sub.add_parser("approve", help="Mint an interactive single-use human approval token for a draft.")
+    approve_cmd.add_argument("--draft-id", required=True)
+    approve_cmd.add_argument("--issued-by", default=getpass.getuser())
+
+    apply_cmd = sub.add_parser("apply", help="Apply a staged draft through preflight and approval gates.")
+    apply_cmd.add_argument("--draft-id", required=True)
+    apply_cmd.add_argument("--approval-token", default=None)
+    apply_cmd.add_argument("--actor", default=getpass.getuser())
 
     mcp_cmd = sub.add_parser("mcp", help="Run the policy-gated MCP server on stdio.")
     mcp_cmd.add_argument(
@@ -106,7 +184,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_json(args.output, export_descriptors_document())
         return 0
     if args.command == "plan":
-        return asyncio.run(_run_plan(args.draft_id, args.data_dir))
+        return asyncio.run(_run_plan(args.draft_id, args.format, args.data_dir))
+    if args.command == "approve":
+        return asyncio.run(_run_approve(args.draft_id, args.issued_by, args.data_dir))
+    if args.command == "apply":
+        return asyncio.run(_run_apply(args.draft_id, args.approval_token, args.actor, args.data_dir))
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":

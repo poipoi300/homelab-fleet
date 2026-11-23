@@ -6,7 +6,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,8 @@ class AuditEntry(BaseModel):
     summary: str
     outcome: str
 
+
+AuditListener = Callable[[AuditEntry], None]
 
 MIGRATIONS: tuple[str, ...] = (
     """
@@ -80,6 +82,10 @@ class Database:
         self._connection = connection
         self.path = path
         self._writing = asyncio.Lock()
+        self._audit_listeners: list[AuditListener] = []
+
+    def on_audit(self, callback: AuditListener) -> None:
+        self._audit_listeners.append(callback)
 
     @classmethod
     async def open(cls, path: Path) -> Database:
@@ -116,6 +122,12 @@ class Database:
             cursor = await self._connection.execute(sql, params)
             await self._connection.commit()
             return cursor.lastrowid or 0
+
+    async def execute_rowcount(self, sql: str, params: SqlParams = ()) -> int:
+        async with self._writing:
+            cursor = await self._connection.execute(sql, params)
+            await self._connection.commit()
+            return int(cursor.rowcount)
 
     async def execute_many(self, sql: str, rows: Iterable[SqlParams]) -> None:
         async with self._writing:
@@ -164,7 +176,7 @@ class Database:
             "INSERT INTO audit_log (ts, actor, channel, tier, action, summary, outcome) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (ts, actor, channel, tier, action, summary, outcome),
         )
-        return AuditEntry(
+        entry = AuditEntry(
             id=entry_id,
             ts=ts,
             actor=actor,
@@ -174,6 +186,9 @@ class Database:
             summary=summary,
             outcome=outcome,
         )
+        for listener in tuple(self._audit_listeners):
+            listener(entry)
+        return entry
 
     async def list_audit(self, limit: int = 100) -> list[AuditEntry]:
         rows = await self.fetch_all(

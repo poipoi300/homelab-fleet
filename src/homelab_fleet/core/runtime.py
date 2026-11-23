@@ -7,19 +7,36 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
 import jsonpatch
 from pydantic import BaseModel, JsonValue, ValidationError
 
-from homelab_fleet.core.db import Database
+from homelab_fleet.core.db import AuditEntry, Database
 from homelab_fleet.core.events import Event, EventBus, EventEnvelope
 from homelab_fleet.core.paths import DataPaths
-from homelab_fleet.core.service import ActionError, BoundAction, Service
+from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, CapabilityTier, Service
+from homelab_fleet.domain.secrets import redact_sensitive
 
 STATE_FLUSH_S = 0.05
 STATE_QUEUE_LIMIT = 500
+
+
+@dataclass(frozen=True)
+class InvocationContext:
+    actor: str
+    channel: str
+    tier: CapabilityTier
+
+
+_INVOCATION_CTX: ContextVar[InvocationContext | None] = ContextVar("fleet_invocation_ctx", default=None)
+
+
+def current_invocation() -> InvocationContext | None:
+    """Return the active invocation context (actor, channel, tier) if inside `Runtime.invoke`."""
+    return _INVOCATION_CTX.get()
 
 
 class StatePatch(BaseModel):
@@ -163,6 +180,28 @@ class Runtime:
         except KeyError:
             raise ActionError(f"unknown action {service_id}.{action_id}", status=404) from None
 
+    async def record_audit(
+        self,
+        *,
+        actor: str,
+        channel: str,
+        tier: str,
+        action: str,
+        summary: str,
+        outcome: str,
+    ) -> AuditEntry | None:
+        if self._db is None:
+            return None
+        clean_summary = str(redact_sensitive(summary))
+        return await self._db.record_audit(
+            actor=actor,
+            channel=channel,
+            tier=tier,
+            action=action,
+            summary=clean_summary,
+            outcome=outcome,
+        )
+
     async def invoke(
         self,
         service_id: str,
@@ -171,18 +210,59 @@ class Runtime:
         *,
         actor: str = "local",
         channel: str = "api",
-        tier: str = "full_operator",
+        tier: CapabilityTier = "full_operator",
     ) -> BaseModel:
         bound = self.action(service_id, action_id)
+        should_audit = channel == "mcp" or not bound.meta.query
+
+        if bound.meta.interactive_only and channel == "mcp":
+            await self.record_audit(
+                actor=actor,
+                channel=channel,
+                tier=tier,
+                action=f"{service_id}.{action_id}",
+                summary=f"Denied interactive-only action {bound.meta.title} on MCP channel",
+                outcome="denied:403",
+            )
+            raise ActionError(
+                f"action {service_id}.{action_id} is interactive-only (UI/CLI) and cannot be invoked over MCP",
+                status=403,
+            )
+
+        if TIER_ORDER[bound.meta.min_tier] > TIER_ORDER[tier]:
+            await self.record_audit(
+                actor=actor,
+                channel=channel,
+                tier=tier,
+                action=f"{service_id}.{action_id}",
+                summary=f"Denied: requires tier {bound.meta.min_tier}",
+                outcome="denied:403",
+            )
+            raise ActionError(
+                f"action {service_id}.{action_id} requires tier {bound.meta.min_tier!r}, caller has {tier!r}",
+                status=403,
+            )
+
         try:
             request = bound.input_model.model_validate(payload)
         except ValidationError as error:
+            if should_audit:
+                await self.record_audit(
+                    actor=actor,
+                    channel=channel,
+                    tier=tier,
+                    action=f"{service_id}.{action_id}",
+                    summary=f"Validation error on {bound.meta.title}",
+                    outcome="error:422",
+                )
             raise ActionError(f"invalid input for {service_id}.{action_id}: {error}", status=422) from error
+
+        token = _INVOCATION_CTX.set(InvocationContext(actor=actor, channel=channel, tier=tier))
         try:
             result = await bound.call(request)
         except ActionError as error:
-            if not bound.meta.query and self._db is not None:
-                await self._db.record_audit(
+            if should_audit:
+                await self.record_audit(
                     actor=actor,
                     channel=channel,
                     tier=tier,
@@ -191,8 +271,11 @@ class Runtime:
                     outcome=f"error:{error.status}",
                 )
             raise
-        if not bound.meta.query and self._db is not None:
-            await self._db.record_audit(
+        finally:
+            _INVOCATION_CTX.reset(token)
+
+        if should_audit:
+            await self.record_audit(
                 actor=actor,
                 channel=channel,
                 tier=tier,

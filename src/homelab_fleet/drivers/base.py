@@ -42,6 +42,7 @@ class NodeObservation(BaseModel):
     )
     observed_at: float = Field(json_schema_extra=ui(format="relative-time"))
     detail: str = ""
+    listening_ports: list[int] = Field(default_factory=list)
     metrics: dict[str, JsonValue] = Field(default_factory=dict)
 
 

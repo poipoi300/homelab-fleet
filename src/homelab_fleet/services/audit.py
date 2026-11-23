@@ -36,22 +36,29 @@ class ListAuditInput(BaseModel):
 class AuditService(Service[AuditConfig, AuditState]):
     id = "audit"
     title = "Audit Log"
-    description = "Append-only ledger of mutations invoked via WebUI, REST API, CLI, and MCP."
+    description = "Append-only ledger of mutations and MCP operations invoked via WebUI, API, CLI, and MCP."
     Config = AuditConfig
     State = AuditState
 
     def __init__(self, runtime: Runtime) -> None:
         super().__init__(runtime)
+        self._recent: list[AuditEntry] = []
+
+    def _on_entry(self, entry: AuditEntry) -> None:
+        self._recent = [entry, *self._recent][: self.config.default_limit]
+        self.set_state(AuditState(recent=list(self._recent)))
 
     @override
     async def start(self) -> None:
-        entries = await self.runtime.db.list_audit(self.config.default_limit)
-        self.set_state(AuditState(recent=entries))
+        self._recent = await self.runtime.db.list_audit(self.config.default_limit)
+        self.runtime.db.on_audit(self._on_entry)
+        self.set_state(AuditState(recent=list(self._recent)))
 
     @action(title="List recent audit entries", query=True, min_tier="read_only")
     async def list_recent(self, request: ListAuditInput) -> AuditState:
         """Read the latest recorded audit log entries."""
         entries = await self.runtime.db.list_audit(request.limit)
+        self._recent = entries[: self.config.default_limit]
         state = AuditState(recent=entries)
         self.set_state(state)
         return state

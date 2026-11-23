@@ -3,33 +3,40 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import ipaddress
 import json
+import re
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from homelab_fleet.domain.rack import management_ip_of
+from homelab_fleet.domain.secrets import redact_sensitive
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
     AuthPolicyEdgeData,
     CaddyProxyConfig,
+    DependsOnEdgeData,
     DnsRecordEdgeData,
     DockerStackConfig,
     Draft,
     EthernetEdgeData,
     FleetNode,
     GatewayConfig,
+    HostsWorkloadEdgeData,
     HttpUpstreamEdgeData,
+    ManagesBmcEdgeData,
     NodeKind,
     PiholeDnsConfig,
     T3EnvironmentConfig,
     TopologyEdge,
     TopologyGraph,
+    TrueNasBladeConfig,
     UniFiSwitchConfig,
     WireGuardVpnConfig,
 )
@@ -39,28 +46,35 @@ DiagnosticSeverity = Literal["error", "warning", "info"]
 RiskLevel = Literal["low", "medium", "high", "control_plane_critical"]
 StepOperation = Literal["create", "update", "delete", "start", "stop", "restart"]
 
+_RISK_RANK: dict[RiskLevel, int] = {
+    "low": 0,
+    "medium": 1,
+    "high": 2,
+    "control_plane_critical": 3,
+}
+
 _SPINE_KINDS: frozenset[NodeKind] = frozenset(
     {"gateway", "unifi_switch", "pihole_dns", "caddy_proxy", "authelia_auth", "wireguard_vpn"}
 )
 
+# Hosts come before network services hosted on them; DNS records expand before Caddy ingress cutover.
 _CREATE_STAGE_ORDER: dict[NodeKind, tuple[int, str]] = {
     "gateway": (1, "physical-l2"),
     "unifi_switch": (1, "physical-l2"),
     "ipmi_bmc": (1, "physical-l2"),
-    "wireguard_vpn": (2, "network-vpn"),
-    "linux_host": (3, "host-storage"),
-    "truenas_blade": (3, "host-storage"),
+    "linux_host": (2, "host-storage"),
+    "truenas_blade": (2, "host-storage"),
+    "wireguard_vpn": (3, "network-vpn"),
     "docker_stack": (4, "workloads"),
     "app_service": (4, "workloads"),
     "t3_environment": (4, "workloads"),
-    "caddy_proxy": (5, "ingress-auth"),
-    "authelia_auth": (5, "ingress-auth"),
-    "pihole_dns": (6, "dns"),
+    "pihole_dns": (5, "dns"),
+    "authelia_auth": (6, "ingress-auth"),
+    "caddy_proxy": (6, "ingress-auth"),
 }
 
-_CONNECTIVITY_EDGE_KINDS: frozenset[str] = frozenset(
-    {"ethernet", "wireguard_peer", "hosts_workload", "dns_record", "manages_bmc"}
-)
+# Only physical/transport/hosting links form reachability paths (logical dns_record edges do not).
+_CONNECTIVITY_EDGE_KINDS: frozenset[str] = frozenset({"ethernet", "wireguard_peer", "hosts_workload", "manages_bmc"})
 
 
 class PreflightDiagnostic(BaseModel):
@@ -108,6 +122,7 @@ class PlanStep(BaseModel):
     step_id: str = Field(json_schema_extra=ui(format="code"))
     node_id: str = Field(json_schema_extra=ui(format="code"))
     node_kind: NodeKind
+    driver: str = Field(json_schema_extra=ui(format="code"))
     operation: StepOperation = Field(json_schema_extra=ui(format="badge"))
     risk: RiskLevel = Field(
         json_schema_extra=ui(
@@ -185,6 +200,105 @@ def _binds_overlap(first: str, second: str) -> bool:
     return first == second or first in wildcards or second in wildcards
 
 
+def _upstream_ports_of(node: FleetNode) -> set[int] | None:
+    """Return the TCP port(s) exposed by an HTTP upstream target, or None if unbounded."""
+    cfg = node.config
+    if isinstance(cfg, AppServiceConfig):
+        return {cfg.port}
+    if isinstance(cfg, PiholeDnsConfig):
+        return {cfg.web_port}
+    if isinstance(cfg, AutheliaAuthConfig):
+        return {cfg.port}
+    if isinstance(cfg, T3EnvironmentConfig):
+        return {cfg.port}
+    if isinstance(cfg, DockerStackConfig):
+        return set(cfg.published_ports)
+    if isinstance(cfg, TrueNasBladeConfig):
+        match = re.match(r"^(https?)://[^/:]+(?::(\d+))?", cfg.api_url.strip().lower())
+        if match and match.group(2):
+            return {int(match.group(2))}
+        return {443} if (match and match.group(1) == "https") else {80}
+    return None
+
+
+def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[str]], list[str]]:
+    """Build the undirected connectivity subgraph strictly over `lifecycle == 'live'` nodes."""
+    live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
+    adjacency: dict[str, set[str]] = {node_id: set() for node_id in live_ids}
+    for edge in graph.edges:
+        if edge.data.kind not in _CONNECTIVITY_EDGE_KINDS:
+            continue
+        if edge.source_node in live_ids and edge.target_node in live_ids:
+            adjacency[edge.source_node].add(edge.target_node)
+            adjacency[edge.target_node].add(edge.source_node)
+
+    for node in graph.nodes:
+        if node.id not in live_ids:
+            continue
+        host_id = getattr(node.config, "host_node_id", None)
+        if isinstance(host_id, str) and host_id in live_ids:
+            adjacency[node.id].add(host_id)
+            adjacency[host_id].add(node.id)
+
+    roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "hub")
+    if not roots:
+        roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "operator")
+    return live_ids, adjacency, roots
+
+
+def reachable_live_nodes(graph: TopologyGraph) -> set[str]:
+    """Return all live node IDs reachable from live hub/operator roots."""
+    _live_ids, adjacency, roots = _live_connectivity(graph)
+    visited: set[str] = set()
+    queue: deque[str] = deque(roots)
+    while queue:
+        node_id = queue.popleft()
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        for neighbor in sorted(adjacency.get(node_id, ())):
+            if neighbor not in visited:
+                queue.append(neighbor)
+    return visited
+
+
+def find_cut_vertices(graph: TopologyGraph) -> list[str]:
+    """Identify articulation points (single points of failure) in the live connectivity subgraph."""
+    _live_ids, adjacency, roots = _live_connectivity(graph)
+    start_nodes = roots or sorted(adjacency)
+
+    disc: dict[str, int] = {}
+    low: dict[str, int] = {}
+    parent: dict[str, str | None] = {}
+    articulation: set[str] = set()
+    timer = 0
+
+    def dfs(u: str) -> None:
+        nonlocal timer
+        timer += 1
+        disc[u] = low[u] = timer
+        children = 0
+        for v in sorted(adjacency[u]):
+            if v not in disc:
+                parent[v] = u
+                children += 1
+                dfs(v)
+                low[u] = min(low[u], low[v])
+                if parent.get(u) is None and children > 1:
+                    articulation.add(u)
+                if parent.get(u) is not None and low[v] >= disc[u]:
+                    articulation.add(u)
+            elif v != parent.get(u):
+                low[u] = min(low[u], disc[v])
+
+    for root in start_nodes:
+        if root in adjacency and root not in disc:
+            parent[root] = None
+            dfs(root)
+
+    return sorted(articulation)
+
+
 def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic]:
     graph = draft.graph
     nodes = graph.node_map()
@@ -202,11 +316,11 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
             )
         )
 
-    # 1. IP collisions and gateway LAN CIDR checks
+    # 1. IP collisions and gateway LAN CIDR checks (outside LAN CIDR is an error per SPEC)
     lan_networks = [
         ipaddress.ip_network(node.config.lan_cidr, strict=False)
         for node in graph.nodes
-        if isinstance(node.config, GatewayConfig)
+        if isinstance(node.config, GatewayConfig) and node.lifecycle != "decommissioned"
     ]
     ip_owners: dict[str, list[str]] = defaultdict(list)
     for node in graph.nodes:
@@ -222,14 +336,13 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
                 diagnostics.append(
                     PreflightDiagnostic(
                         code="IP_OUTSIDE_LAN_CIDR",
-                        severity="warning",
+                        severity="error",
                         message=f"Node {node.id!r} IP {ip_text} is outside declared gateway LAN CIDR(s).",
                         node_ids=[node.id],
                     )
                 )
 
     for ip_text, owners in sorted(ip_owners.items()):
-        # A service node (like pihole_dns) may legitimately share its host_node_id's IP.
         independent: list[str] = []
         for owner_id in owners:
             host_ref = getattr(nodes[owner_id].config, "host_node_id", None)
@@ -349,30 +462,30 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
                     edge_ids=[edge.id],
                 )
             )
-        if isinstance(target.config, AppServiceConfig):
-            if not target.config.enabled:
-                diagnostics.append(
-                    PreflightDiagnostic(
-                        code="DISABLED_UPSTREAM",
-                        severity="warning",
-                        message=f"Caddy route {edge.data.hostname!r} points to disabled app {target.id!r}.",
-                        node_ids=[edge.source_node, target.id],
-                        edge_ids=[edge.id],
-                    )
+        if isinstance(target.config, AppServiceConfig) and not target.config.enabled:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="DISABLED_UPSTREAM",
+                    severity="warning",
+                    message=f"Caddy route {edge.data.hostname!r} points to disabled app {target.id!r}.",
+                    node_ids=[edge.source_node, target.id],
+                    edge_ids=[edge.id],
                 )
-            if target.config.port != edge.data.upstream_port:
-                diagnostics.append(
-                    PreflightDiagnostic(
-                        code="UPSTREAM_PORT_MISMATCH",
-                        severity="error",
-                        message=(
-                            f"Caddy route {edge.data.hostname!r} forwards to port {edge.data.upstream_port}, "
-                            f"but {target.id!r} listens on {target.config.port}."
-                        ),
-                        node_ids=[edge.source_node, target.id],
-                        edge_ids=[edge.id],
-                    )
+            )
+        expected_ports = _upstream_ports_of(target)
+        if expected_ports is not None and edge.data.upstream_port not in expected_ports:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="UPSTREAM_PORT_MISMATCH",
+                    severity="error",
+                    message=(
+                        f"Caddy route {edge.data.hostname!r} forwards to port {edge.data.upstream_port}, "
+                        f"but {target.id!r} exposes {sorted(expected_ports)}."
+                    ),
+                    node_ids=[edge.source_node, target.id],
+                    edge_ids=[edge.id],
                 )
+            )
         if edge.data.hostname.lower() not in dns_fqdns:
             diagnostics.append(
                 PreflightDiagnostic(
@@ -402,6 +515,33 @@ def _preflight(current: TopologyGraph, draft: Draft) -> list[PreflightDiagnostic
                     )
                 )
 
+    # 5. Control-plane reachability: refuse changes that delete the hub or strand live nodes
+    current_hubs = {node.id for node in current.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
+    draft_hubs = {node.id for node in graph.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
+    if current_hubs and not draft_hubs:
+        diagnostics.append(
+            PreflightDiagnostic(
+                code="CONTROL_PLANE_STRANDED",
+                severity="error",
+                message="Draft removes or decommissions the last live control-plane hub node.",
+                node_ids=sorted(current_hubs),
+            )
+        )
+
+    before_reachable = reachable_live_nodes(current)
+    after_reachable = reachable_live_nodes(graph)
+    draft_live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
+    stranded = sorted((before_reachable & draft_live_ids) - after_reachable)
+    if stranded:
+        diagnostics.append(
+            PreflightDiagnostic(
+                code="CONTROL_PLANE_STRANDED",
+                severity="error",
+                message=(f"Draft strands live node(s) unreachable from the control-plane hub: {', '.join(stranded)}."),
+                node_ids=stranded,
+            )
+        )
+
     return diagnostics
 
 
@@ -416,69 +556,8 @@ def _domain_matches(hostname: str, pattern: str) -> bool:
     return False
 
 
-def find_cut_vertices(graph: TopologyGraph) -> list[str]:
-    """Identify articulation points (single points of failure) in the active connectivity subgraph."""
-    adjacency: dict[str, set[str]] = defaultdict(set)
-    active_ids = {node.id for node in graph.nodes if node.lifecycle != "decommissioned"}
-    for edge in graph.edges:
-        if edge.data.kind not in _CONNECTIVITY_EDGE_KINDS:
-            continue
-        if edge.source_node in active_ids and edge.target_node in active_ids:
-            adjacency[edge.source_node].add(edge.target_node)
-            adjacency[edge.target_node].add(edge.source_node)
-
-    # Also treat explicit `host_node_id` references as physical hosting links.
-    for node in graph.nodes:
-        if node.id not in active_ids:
-            continue
-        host_id = getattr(node.config, "host_node_id", None)
-        if isinstance(host_id, str) and host_id in active_ids:
-            adjacency[node.id].add(host_id)
-            adjacency[host_id].add(node.id)
-
-    roots = [
-        node.id for node in graph.nodes if node.id in active_ids and node.control_plane_role in {"hub", "operator"}
-    ]
-    start_nodes = roots or sorted(adjacency)
-
-    disc: dict[str, int] = {}
-    low: dict[str, int] = {}
-    parent: dict[str, str | None] = {}
-    articulation: set[str] = set()
-    timer = 0
-
-    def dfs(u: str) -> None:
-        nonlocal timer
-        timer += 1
-        disc[u] = low[u] = timer
-        children = 0
-        for v in sorted(adjacency[u]):
-            if v not in disc:
-                parent[v] = u
-                children += 1
-                dfs(v)
-                low[u] = min(low[u], low[v])
-                if parent.get(u) is None and children > 1:
-                    articulation.add(u)
-                if parent.get(u) is not None and low[v] >= disc[u]:
-                    articulation.add(u)
-            elif v != parent.get(u):
-                low[u] = min(low[u], disc[v])
-
-    for root in start_nodes:
-        if root in adjacency and root not in disc:
-            parent[root] = None
-            dfs(root)
-
-    return sorted(articulation)
-
-
 def _redact(value: JsonValue) -> JsonValue:
-    if isinstance(value, dict):
-        return {k: _redact(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact(item) for item in value]
-    return value
+    return redact_sensitive(value)
 
 
 def _diff_nodes(before: FleetNode, after: FleetNode) -> list[FieldChange]:
@@ -493,48 +572,229 @@ def _diff_nodes(before: FleetNode, after: FleetNode) -> list[FieldChange]:
     return changes
 
 
-def _classify_risk(node: FleetNode, operation: StepOperation, cut_vertices: set[str]) -> RiskLevel:
-    if node.kind in _SPINE_KINDS or node.control_plane_role in {"hub", "critical_path"} or node.id in cut_vertices:
+def _is_pure_controllable_toggle(
+    before: FleetNode | None,
+    after: FleetNode | None,
+    operation: StepOperation,
+    changes: list[FieldChange],
+) -> bool:
+    if operation not in {"start", "stop"} or before is None or after is None:
+        return False
+    if not (isinstance(before.config, AppServiceConfig) and isinstance(after.config, AppServiceConfig)):
+        return False
+    if not (before.config.controllable and after.config.controllable):
+        return False
+    if len(changes) != 1 or changes[0].field != "config":
+        return False
+    before_cfg = before.config.model_dump(mode="json")
+    after_cfg = after.config.model_dump(mode="json")
+    diff_keys = {key for key in set(before_cfg) | set(after_cfg) if before_cfg.get(key) != after_cfg.get(key)}
+    return diff_keys == {"enabled"}
+
+
+def _classify_single(node: FleetNode, operation: StepOperation, cut_vertices: set[str]) -> RiskLevel:
+    if (
+        node.kind in _SPINE_KINDS
+        or node.control_plane_role in {"hub", "operator", "critical_path"}
+        or node.id in cut_vertices
+    ):
         return "control_plane_critical"
     if node.kind in {"truenas_blade", "ipmi_bmc", "linux_host"}:
         return "high" if operation == "delete" else "medium"
-    if node.kind == "app_service" and operation in {"start", "stop", "update"}:
-        return "low"
+    if isinstance(node.config, AppServiceConfig) and not node.config.controllable:
+        return "high"
     return "medium"
 
 
+def _classify_risk(
+    before: FleetNode | None,
+    after: FleetNode | None,
+    operation: StepOperation,
+    cut_vertices: set[str],
+    changes: list[FieldChange],
+) -> RiskLevel:
+    candidates = [node for node in (before, after) if node is not None]
+    assert candidates
+    # Never allow a draft to downgrade a critical/hub/cut-vertex node by editing its metadata.
+    for node in candidates:
+        if (
+            node.kind in _SPINE_KINDS
+            or node.control_plane_role in {"hub", "operator", "critical_path"}
+            or node.id in cut_vertices
+        ):
+            return "control_plane_critical"
+    if _is_pure_controllable_toggle(before, after, operation, changes):
+        return "low"
+    levels = [_classify_single(node, operation, cut_vertices) for node in candidates]
+    return max(levels, key=lambda level: _RISK_RANK[level])
+
+
 def _step_for(
-    node: FleetNode,
+    before: FleetNode | None,
+    after: FleetNode | None,
     operation: StepOperation,
     changes: list[FieldChange],
     cut_vertices: set[str],
 ) -> PlanStep:
-    risk = _classify_risk(node, operation, cut_vertices)
+    primary = after if after is not None else before
+    assert primary is not None
+    risk = _classify_risk(before, after, operation, cut_vertices, changes)
     if risk == "control_plane_critical":
         rollback = RollbackSpec(
             strategy="deadman_revert",
             deadman_timeout_s=120,
-            notes="Auto-revert if hub fails to verify reachability and confirm before timer expires.",
+            notes="Dead-man revert policy (120s); enforced by Phase 2 live hardware executor.",
         )
-        verification = VerificationSpec(check_kind="reachability", target=node.id, timeout_s=45)
+        verification = VerificationSpec(check_kind="reachability", target=primary.id, timeout_s=45)
     elif operation in {"start", "stop"}:
         rollback = RollbackSpec(strategy="reverse_toggle", notes="Restore prior service running state.")
-        verification = VerificationSpec(check_kind="port_listen", target=node.id, timeout_s=20)
+        verification = VerificationSpec(check_kind="port_listen", target=primary.id, timeout_s=20)
     else:
         rollback = RollbackSpec(strategy="restore_previous_config", notes="Re-apply prior revision state.")
-        verification = VerificationSpec(check_kind="driver_observe", target=node.id, timeout_s=30)
+        verification = VerificationSpec(check_kind="driver_observe", target=primary.id, timeout_s=30)
 
     return PlanStep(
-        step_id=f"{operation}-{node.id}",
-        node_id=node.id,
-        node_kind=node.kind,
+        step_id=f"{operation}-{primary.id}",
+        node_id=primary.id,
+        node_kind=primary.kind,
+        driver=primary.kind,
         operation=operation,
         risk=risk,
-        summary=f"{operation.capitalize()} {node.kind} {node.label} ({node.id})",
+        summary=f"{operation.capitalize()} {primary.kind} {primary.label} ({primary.id})",
         changes=changes,
         rollback=rollback,
         verification=verification,
+        requires_break_glass=(risk == "control_plane_critical" and rollback is None),
     )
+
+
+def _step_dependencies(
+    steps_by_node: Mapping[str, PlanStep],
+    current: TopologyGraph,
+    target: TopologyGraph,
+) -> dict[str, set[str]]:
+    """Derive real step dependencies from graph edges and expand-before-contract rules."""
+    deps: dict[str, set[str]] = {step.step_id: set() for step in steps_by_node.values()}
+
+    def add_dep(before_node: str, after_node: str) -> None:
+        first = steps_by_node.get(before_node)
+        second = steps_by_node.get(after_node)
+        if first is None or second is None or first.step_id == second.step_id:
+            return
+        deps[second.step_id].add(first.step_id)
+
+    # 1. Dependency edges for creates/updates (using target graph)
+    for edge in target.edges:
+        src_step = steps_by_node.get(edge.source_node)
+        dst_step = steps_by_node.get(edge.target_node)
+        if src_step is None or dst_step is None:
+            continue
+        if src_step.operation == "delete" or dst_step.operation == "delete":
+            continue
+        if isinstance(edge.data, (HostsWorkloadEdgeData, EthernetEdgeData, ManagesBmcEdgeData)):
+            add_dep(edge.source_node, edge.target_node)
+        elif isinstance(edge.data, DependsOnEdgeData):
+            # source depends on target -> target must exist before source
+            add_dep(edge.target_node, edge.source_node)
+        elif isinstance(edge.data, DnsRecordEdgeData):
+            # DNS record exists before ingress cutover
+            add_dep(edge.source_node, edge.target_node)
+
+    # Also honor explicit `host_node_id` on created/updated workloads
+    for node in target.nodes:
+        host_ref = getattr(node.config, "host_node_id", None)
+        if isinstance(host_ref, str):
+            host_step = steps_by_node.get(host_ref)
+            node_step = steps_by_node.get(node.id)
+            if host_step and node_step and host_step.operation != "delete" and node_step.operation != "delete":
+                add_dep(host_ref, node.id)
+
+    # 2. Reverse dependency edges for deletes (using current graph)
+    for edge in current.edges:
+        src_step = steps_by_node.get(edge.source_node)
+        dst_step = steps_by_node.get(edge.target_node)
+        if src_step is None or dst_step is None:
+            continue
+        if src_step.operation == "delete" and dst_step.operation == "delete":
+            if isinstance(edge.data, (HostsWorkloadEdgeData, EthernetEdgeData, ManagesBmcEdgeData)):
+                add_dep(edge.target_node, edge.source_node)
+            elif isinstance(edge.data, DependsOnEdgeData):
+                add_dep(edge.source_node, edge.target_node)
+
+    # 3. Expand-before-contract: creates complete before critical spine updates or any deletes
+    create_steps = [step for step in steps_by_node.values() if step.operation == "create"]
+    for step in steps_by_node.values():
+        if step.operation == "delete":
+            for created in create_steps:
+                deps[step.step_id].add(created.step_id)
+        elif step.operation == "update" and step.risk == "control_plane_critical":
+            for created in create_steps:
+                if created.node_id != step.node_id and created.step_id not in deps:
+                    continue
+                # Avoid cycles if a newly created node depends on the updated node.
+                if step.step_id not in deps[created.step_id]:
+                    deps[step.step_id].add(created.step_id)
+
+    return deps
+
+
+def _toposort_layers(steps: list[PlanStep], deps: Mapping[str, set[str]]) -> list[list[PlanStep]]:
+    """Group steps into topologically valid execution waves using Kahn's algorithm."""
+    if not steps:
+        return []
+    by_id = {step.step_id: step for step in steps}
+    remaining_deps: dict[str, set[str]] = {
+        step.step_id: {dep for dep in deps.get(step.step_id, set()) if dep in by_id} for step in steps
+    }
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for step_id, step_deps in remaining_deps.items():
+        for dep in step_deps:
+            dependents[dep].append(step_id)
+
+    def sort_key(step: PlanStep) -> tuple[int, int, str]:
+        stage_num, _stage_name = _CREATE_STAGE_ORDER[step.node_kind]
+        if step.operation == "delete":
+            return (2, 100 - stage_num, step.step_id)
+        if step.operation == "update" and step.risk == "control_plane_critical":
+            return (1, stage_num, step.step_id)
+        return (0, stage_num, step.step_id)
+
+    ready_heap: list[tuple[tuple[int, int, str], str]] = []
+    for step in steps:
+        if not remaining_deps[step.step_id]:
+            heapq.heappush(ready_heap, (sort_key(step), step.step_id))
+
+    ordered_waves: list[list[PlanStep]] = []
+    placed: set[str] = set()
+    while ready_heap:
+        # Drain all currently ready steps sharing the same (phase_group, stage_num) into one wave.
+        first_key, first_id = heapq.heappop(ready_heap)
+        wave_group = (first_key[0], first_key[1])
+        wave_ids = [first_id]
+        deferred: list[tuple[tuple[int, int, str], str]] = []
+        while ready_heap:
+            nxt_key, nxt_id = heapq.heappop(ready_heap)
+            if (nxt_key[0], nxt_key[1]) == wave_group:
+                wave_ids.append(nxt_id)
+            else:
+                deferred.append((nxt_key, nxt_id))
+        for item in deferred:
+            heapq.heappush(ready_heap, item)
+
+        wave_steps = [by_id[sid] for sid in wave_ids]
+        ordered_waves.append(wave_steps)
+        for sid in wave_ids:
+            placed.add(sid)
+            for child in dependents[sid]:
+                remaining_deps[child].discard(sid)
+                if not remaining_deps[child] and child not in placed:
+                    heapq.heappush(ready_heap, (sort_key(by_id[child]), child))
+
+    # Defensive fallback if a dependency cycle exists in user-authored depends_on edges
+    leftover = [by_id[sid] for sid in sorted(set(by_id) - placed)]
+    if leftover:
+        ordered_waves.append(leftover)
+    return ordered_waves
 
 
 def build_plan(
@@ -546,38 +806,51 @@ def build_plan(
 ) -> ExecutionPlan:
     """Compile a deterministic, reachability-aware execution plan from `current` to `draft`."""
     diagnostics = _preflight(current, draft)
-    cut_vertices = find_cut_vertices(draft.graph)
-    cut_set = set(cut_vertices)
+    cuts_before = set(find_cut_vertices(current))
+    cuts_after = set(find_cut_vertices(draft.graph))
+    cut_set = cuts_before | cuts_after
+    cut_vertices = sorted(cut_set)
 
     before_nodes = current.node_map()
     after_nodes = draft.graph.node_map()
     before_edges = current.edge_map()
     after_edges = draft.graph.edge_map()
 
-    # Only edges whose source owns live network/ingress/DNS/auth rules mutate the source node.
     config_owning_edge_kinds = {"ethernet", "http_upstream", "auth_policy", "dns_record", "wireguard_peer"}
-    edge_touched_nodes: set[str] = set()
-    for edge_id in set(before_edges) ^ set(after_edges):
-        edge = after_edges.get(edge_id) or before_edges[edge_id]
-        if edge.data.kind in config_owning_edge_kinds:
-            edge_touched_nodes.add(edge.source_node)
-    for edge_id in set(before_edges) & set(after_edges):
-        if before_edges[edge_id] != after_edges[edge_id] and after_edges[edge_id].data.kind in config_owning_edge_kinds:
-            edge_touched_nodes.add(after_edges[edge_id].source_node)
+    edge_changes_by_node: dict[str, list[FieldChange]] = defaultdict(list)
+    for edge_id in sorted(set(before_edges) | set(after_edges)):
+        b_edge = before_edges.get(edge_id)
+        a_edge = after_edges.get(edge_id)
+        if b_edge == a_edge:
+            continue
+        ref_edge = a_edge or b_edge
+        assert ref_edge is not None
+        if ref_edge.data.kind not in config_owning_edge_kinds:
+            continue
+        edge_changes_by_node[ref_edge.source_node].append(
+            FieldChange(
+                field=f"edge:{edge_id}",
+                before=_redact(b_edge.model_dump(mode="json")) if b_edge else None,
+                after=_redact(a_edge.model_dump(mode="json")) if a_edge else None,
+            )
+        )
 
-    create_buckets: dict[tuple[int, str], list[PlanStep]] = defaultdict(list)
-    delete_buckets: dict[tuple[int, str], list[PlanStep]] = defaultdict(list)
+    steps_by_node: dict[str, PlanStep] = {}
 
     for node_id in sorted(after_nodes):
         after = after_nodes[node_id]
         before = before_nodes.get(node_id)
         if before is None:
-            step = _step_for(after, "create", [FieldChange(field="node", before=None, after=after.id)], cut_set)
-            create_buckets[_CREATE_STAGE_ORDER[after.kind]].append(step)
+            step = _step_for(
+                None,
+                after,
+                "create",
+                [FieldChange(field="node", before=None, after=after.id), *edge_changes_by_node.get(node_id, [])],
+                cut_set,
+            )
+            steps_by_node[node_id] = step
             continue
-        changes = _diff_nodes(before, after)
-        if node_id in edge_touched_nodes and not changes:
-            changes.append(FieldChange(field="edges", before="previous", after="updated"))
+        changes = _diff_nodes(before, after) + edge_changes_by_node.get(node_id, [])
         if not changes:
             continue
         operation: StepOperation = "update"
@@ -586,66 +859,70 @@ def build_plan(
             and isinstance(after.config, AppServiceConfig)
             and before.config.enabled != after.config.enabled
             and len(changes) == 1
+            and changes[0].field == "config"
         ):
-            operation = "start" if after.config.enabled else "stop"
-        step = _step_for(after, operation, changes, cut_set)
-        create_buckets[_CREATE_STAGE_ORDER[after.kind]].append(step)
+            before_cfg = before.config.model_dump(mode="json")
+            after_cfg = after.config.model_dump(mode="json")
+            diff_keys = {k for k in set(before_cfg) | set(after_cfg) if before_cfg.get(k) != after_cfg.get(k)}
+            if diff_keys == {"enabled"}:
+                operation = "start" if after.config.enabled else "stop"
+        steps_by_node[node_id] = _step_for(before, after, operation, changes, cut_set)
 
     for node_id in sorted(before_nodes):
         if node_id in after_nodes:
             continue
         before = before_nodes[node_id]
-        step = _step_for(before, "delete", [FieldChange(field="node", before=before.id, after=None)], cut_set)
-        stage_num, stage_name = _CREATE_STAGE_ORDER[before.kind]
-        delete_buckets[(100 - stage_num, f"teardown-{stage_name}")].append(step)
+        steps_by_node[node_id] = _step_for(
+            before,
+            None,
+            "delete",
+            [FieldChange(field="node", before=before.id, after=None)],
+            cut_set,
+        )
+
+    step_list = list(steps_by_node.values())
+    deps = _step_dependencies(steps_by_node, current, draft.graph)
+    waves = _toposort_layers(step_list, deps)
 
     phases: list[ExecutionPhase] = []
-    prior_step_ids: list[str] = []
-    phase_order = 0
+    for phase_order, wave_steps in enumerate(waves, start=1):
+        has_critical = any(step.risk == "control_plane_critical" for step in wave_steps)
+        first = wave_steps[0]
+        _stage_num, stage_name = _CREATE_STAGE_ORDER[first.node_kind]
+        if first.operation == "delete":
+            phase_slug = f"teardown-{stage_name}"
+        elif first.operation == "update" and has_critical:
+            phase_slug = f"contract-{stage_name}"
+        else:
+            phase_slug = f"expand-{stage_name}"
 
-    for (_stage_num, stage_name), steps in sorted(create_buckets.items()):
-        phase_order += 1
-        has_critical = any(step.risk == "control_plane_critical" for step in steps)
         wired: list[PlanStep] = []
-        for step in steps:
-            wired.append(step.model_copy(update={"depends_on": list(prior_step_ids)}))
-            if step.risk == "control_plane_critical":
+        for step in wave_steps:
+            wired_step = step.model_copy(update={"depends_on": sorted(deps.get(step.step_id, set()))})
+            wired.append(wired_step)
+            if wired_step.risk == "control_plane_critical":
+                timeout = wired_step.rollback.deadman_timeout_s if wired_step.rollback else 0
                 diagnostics.append(
                     PreflightDiagnostic(
                         code="CONTROL_PLANE_CRITICAL_STEP",
                         severity="info",
                         message=(
-                            f"Step {step.step_id!r} mutates control-plane/cut-vertex node {step.node_id!r}; "
-                            f"dead-man rollback ({step.rollback.deadman_timeout_s if step.rollback else 0}s) armed."
+                            f"Step {wired_step.step_id!r} mutates control-plane/cut-vertex node "
+                            f"{wired_step.node_id!r}; dead-man rollback policy ({timeout}s) required "
+                            "on live hardware apply (Phase 2)."
                         ),
-                        node_ids=[step.node_id],
+                        node_ids=[wired_step.node_id],
                     )
                 )
         phases.append(
             ExecutionPhase(
-                phase_id=f"phase-{phase_order}-{stage_name}",
-                title=stage_name.replace("-", " ").title(),
+                phase_id=f"phase-{phase_order}-{phase_slug}",
+                title=phase_slug.replace("-", " ").title(),
                 order=phase_order,
                 parallel_safe=not has_critical and len(wired) > 1,
                 steps=wired,
             )
         )
-        prior_step_ids = [step.step_id for step in wired]
-
-    for (_stage_num, stage_name), steps in sorted(delete_buckets.items()):
-        phase_order += 1
-        has_critical = any(step.risk == "control_plane_critical" for step in steps)
-        wired = [step.model_copy(update={"depends_on": list(prior_step_ids)}) for step in steps]
-        phases.append(
-            ExecutionPhase(
-                phase_id=f"phase-{phase_order}-{stage_name}",
-                title=stage_name.replace("-", " ").title(),
-                order=phase_order,
-                parallel_safe=not has_critical and len(wired) > 1,
-                steps=wired,
-            )
-        )
-        prior_step_ids = [step.step_id for step in wired]
 
     if observed_node_states:
         for step in [s for phase in phases for s in phase.steps]:
@@ -659,11 +936,10 @@ def build_plan(
                     )
                 )
 
-    risk_rank: dict[RiskLevel, int] = {"low": 0, "medium": 1, "high": 2, "control_plane_critical": 3}
     all_steps = [step for phase in phases for step in phase.steps]
     highest: RiskLevel = "low"
     for step in all_steps:
-        if risk_rank[step.risk] > risk_rank[highest]:
+        if _RISK_RANK[step.risk] > _RISK_RANK[highest]:
             highest = step.risk
 
     canonical = json.dumps(draft.graph.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))

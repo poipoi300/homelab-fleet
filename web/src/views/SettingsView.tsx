@@ -18,6 +18,7 @@ export function SettingsView({
   });
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>(configs);
   const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   return (
     <section className="mx-auto flex w-full max-w-3xl flex-col gap-6">
@@ -35,6 +36,14 @@ export function SettingsView({
           {status}
         </div>
       ) : null}
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-md border border-rose-700/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200"
+        >
+          {error}
+        </div>
+      ) : null}
       {configurable.map((desc) => {
         const current = drafts[desc.id] ?? configs[desc.id] ?? {};
         return (
@@ -42,7 +51,13 @@ export function SettingsView({
             key={desc.id}
             onSubmit={(event) => {
               event.preventDefault();
-              void onSave(desc.id, current).then(() => setStatus(`Saved ${desc.title} settings.`));
+              setError(null);
+              void onSave(desc.id, current)
+                .then(() => setStatus(`Saved ${desc.title} settings.`))
+                .catch((err: unknown) => {
+                  setStatus(null);
+                  setError(`Failed to save ${desc.title}: ${String(err)}`);
+                });
             }}
             className="flex flex-col gap-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5"
           >

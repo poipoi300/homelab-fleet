@@ -25,6 +25,7 @@ import {
 } from "@/schema/schema";
 import { NodeCanvasView } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
+import { SettingsView } from "@/views/SettingsView";
 
 const ORIGINAL_FETCH = globalThis.fetch;
 
@@ -43,10 +44,11 @@ const SAMPLE_SCHEMA: JsonSchema = {
     mode: { $ref: "#/$defs/Mode", "x-ui": { order: 2, enum_labels: { quiet: "Quiet" } } },
     port: { type: "integer", minimum: 1, maximum: 65535, "x-ui": { order: 3, unit: "tcp" } },
     tags: { type: "array", items: { type: "string" }, "x-ui": { order: 4 } },
+    vlans: { type: "array", items: { type: "integer" }, "x-ui": { order: 5 } },
     secret_note: {
       type: "string",
       "x-ui": {
-        order: 5,
+        order: 6,
         advanced: true,
         widget: "secret",
         visible_if: { field: "enabled", equals: true },
@@ -81,11 +83,77 @@ const SAMPLE_DESCRIPTORS: ServiceDescriptor[] = [
   },
 ];
 
+const SAMPLE_NODES = [
+  {
+    id: "brain-1",
+    label: "Brain (.2)",
+    lifecycle: "live",
+    control_plane_role: "hub",
+    profile_id: "ubuntu-server-base",
+    mixins: [],
+    overrides: {},
+    params: {},
+    rack_placement: null,
+    config: {
+      kind: "linux_host",
+      hostname: "brain-1",
+      os_family: "ubuntu",
+      management_ip: "192.168.2.2",
+      ssh_user: "operator",
+      ssh_port: 22,
+      arcus_profile: "server-brain",
+      keep_lightweight: true,
+    },
+    canvas_pos: { x: 40, y: 40 },
+    tags: ["brain"],
+  },
+  {
+    id: "sillytavern-app",
+    label: "SillyTavern",
+    lifecycle: "live",
+    control_plane_role: "workload",
+    profile_id: null,
+    mixins: [],
+    overrides: {},
+    params: {},
+    rack_placement: null,
+    config: {
+      kind: "app_service",
+      host_node_id: "brain-1",
+      category: "AI & Creative",
+      runtime: "external",
+      bind_host: "0.0.0.0",
+      port: 8000,
+      protocol: "tcp",
+      launch_url: "http://192.168.2.50:8000",
+      health_path: "/",
+      controllable: true,
+      enabled: true,
+      forge_project_id: null,
+    },
+    canvas_pos: { x: 320, y: 40 },
+    tags: ["ai"],
+  },
+];
+
+const SAMPLE_EDGES = [
+  {
+    id: "e1",
+    source_node: "brain-1",
+    source_socket: "workloads",
+    target_node: "sillytavern-app",
+    target_socket: "hosted-on",
+    data: { kind: "hosts_workload", isolation: "native" },
+  },
+];
+
 const SAMPLE_STATES: FleetStates = {
   dashboard: {
     rev: 1,
     state: {
       categories: ["AI & Creative", "Core"],
+      online_count: 1,
+      total_count: 2,
       cards: [
         {
           node_id: "sillytavern-app",
@@ -95,6 +163,7 @@ const SAMPLE_STATES: FleetStates = {
           launch_url: "http://192.168.2.50:8000",
           port: 8000,
           status: "online",
+          status_source: "observed",
           controllable: true,
           enabled: true,
           runtime: "external",
@@ -107,7 +176,8 @@ const SAMPLE_STATES: FleetStates = {
           host_label: "Brain (.2)",
           launch_url: "https://vault.home.arpa",
           port: 8222,
-          status: "online",
+          status: "unknown",
+          status_source: "modeled",
           controllable: false,
           enabled: true,
           runtime: "docker",
@@ -191,36 +261,28 @@ const SAMPLE_STATES: FleetStates = {
     rev: 1,
     state: {
       committed: {
-        nodes: [
-          {
-            id: "brain-1",
-            label: "Brain (.2)",
-            lifecycle: "live",
-            control_plane_role: "hub",
-            config: { kind: "linux_host", management_ip: "192.168.2.2" },
-            canvas_pos: { x: 40, y: 40 },
-          },
-          {
-            id: "sillytavern-app",
-            label: "SillyTavern",
-            lifecycle: "live",
-            control_plane_role: "workload",
-            config: { kind: "app_service", port: 8000 },
-            canvas_pos: { x: 320, y: 40 },
-          },
-        ],
-        edges: [
-          {
-            id: "e1",
-            source_node: "brain-1",
-            source_socket: "workloads",
-            target_node: "sillytavern-app",
-            target_socket: "hosted-on",
-            data: { kind: "hosts_workload" },
-          },
-        ],
+        schema_version: 1,
+        revision: 1,
+        racks: [],
+        nodes: SAMPLE_NODES,
+        edges: SAMPLE_EDGES,
       },
-      drafts: [{ draft_id: "demo-draft", title: "Demo Draft", base_revision: 1, source: "ui" }],
+      drafts: [
+        {
+          draft_id: "demo-draft",
+          title: "Demo Draft",
+          base_revision: 1,
+          source: "ui",
+          created_at: 1,
+          graph: {
+            schema_version: 1,
+            revision: 1,
+            racks: [],
+            nodes: SAMPLE_NODES,
+            edges: SAMPLE_EDGES,
+          },
+        },
+      ],
     },
   },
   drivers: {
@@ -232,7 +294,27 @@ const SAMPLE_STATES: FleetStates = {
           title: "Linux Host",
           description: "Ubuntu host",
           category: "compute",
+          supports_observe: true,
+          supports_apply: false,
           transport: "SSH",
+          sockets: [
+            {
+              id: "nic",
+              label: "NIC",
+              kind: "ethernet",
+              direction: "in",
+              layer: "physical",
+              multi: true,
+            },
+            {
+              id: "workloads",
+              label: "Workloads",
+              kind: "hosts_workload",
+              direction: "out",
+              layer: "apps",
+              multi: true,
+            },
+          ],
           config_schema: {
             type: "object",
             properties: {
@@ -246,30 +328,51 @@ const SAMPLE_STATES: FleetStates = {
   planner: {
     rev: 1,
     state: {
+      applied_count: 0,
       last_plan: {
         plan_id: "plan-demo",
         draft_id: "demo-draft",
+        base_revision: 1,
+        committed_revision: 1,
+        generated_at: 1,
+        topology_hash: "abc12345def67890",
         blocked: false,
-        highest_risk: "low",
+        highest_risk: "control_plane_critical",
         cut_vertices: ["unifi-sw-1"],
         diagnostics: [
-          { code: "INFO", severity: "info", message: "All clear" },
-          { code: "WARN", severity: "warning", message: "Cut vertex nearby" },
-          { code: "ERR", severity: "error", message: "Example blocker" },
+          { code: "INFO", severity: "info", message: "All clear", node_ids: [], edge_ids: [] },
+          {
+            code: "WARN",
+            severity: "warning",
+            message: "Cut vertex nearby",
+            node_ids: [],
+            edge_ids: [],
+          },
         ],
         phases: [
           {
             phase_id: "phase-1",
-            title: "Workloads",
+            title: "Contract Host Storage",
             order: 1,
             parallel_safe: false,
             steps: [
               {
-                step_id: "stop-silly",
-                node_id: "sillytavern-app",
-                operation: "stop",
-                risk: "low",
-                summary: "Stop SillyTavern",
+                step_id: "update-brain-1",
+                node_id: "brain-1",
+                node_kind: "linux_host",
+                driver: "linux_host",
+                operation: "update",
+                risk: "control_plane_critical",
+                summary: "Update linux_host Brain (.2)",
+                changes: [{ field: "config", before: { ssh_port: 22 }, after: { ssh_port: 2222 } }],
+                depends_on: [],
+                rollback: {
+                  strategy: "deadman_revert",
+                  deadman_timeout_s: 120,
+                  notes: "Auto revert policy",
+                },
+                verification: { check_kind: "reachability", target: "brain-1", timeout_s: 45 },
+                requires_break_glass: false,
               },
             ],
           },
@@ -282,11 +385,20 @@ const SAMPLE_STATES: FleetStates = {
     state: {
       profiles: [
         {
-          id: "blade-truenas-scale",
-          title: "TrueNAS SCALE Blade",
-          node_kind: "truenas_blade",
-          extends: "base-linux",
-          description: "Base blade",
+          id: "ubuntu-server-base",
+          title: "Ubuntu Server Base",
+          node_kind: "linux_host",
+          extends: null,
+          description: "Base Ubuntu",
+          values: {},
+        },
+        {
+          id: "ubuntu-t3-worker",
+          title: "Ubuntu T3 Worker",
+          node_kind: "linux_host",
+          extends: "ubuntu-server-base",
+          description: "Worker VM",
+          values: {},
         },
       ],
       mixins: [
@@ -295,6 +407,7 @@ const SAMPLE_STATES: FleetStates = {
           title: "10GbE NIC",
           applies_to: ["truenas_blade"],
           description: "SFP+ card",
+          values: {},
         },
       ],
     },
@@ -302,7 +415,7 @@ const SAMPLE_STATES: FleetStates = {
 };
 
 describe("API client and stream patches", () => {
-  test("applies hello, RFC 6902 state patches, missing service no-op, and events", () => {
+  test("applies hello, sequential RFC 6902 patches, detects rev gaps, and handles events", () => {
     const initial = applyStreamMessage(
       {},
       {
@@ -310,9 +423,10 @@ describe("API client and stream patches", () => {
         states: [{ service: "dashboard", rev: 1, state: { online_count: 2 } }],
       },
     );
-    expect(initial.dashboard?.state.online_count).toBe(2);
+    expect(initial.needsResync).toBe(false);
+    expect(initial.states.dashboard?.state.online_count).toBe(2);
 
-    const updated = applyStreamMessage(initial, {
+    const updated = applyStreamMessage(initial.states, {
       kind: "state",
       patch: {
         service: "dashboard",
@@ -320,20 +434,37 @@ describe("API client and stream patches", () => {
         ops: [{ op: "replace", path: "/online_count", value: 3 }],
       },
     });
-    expect(updated.dashboard?.rev).toBe(2);
-    expect(updated.dashboard?.state.online_count).toBe(3);
+    expect(updated.needsResync).toBe(false);
+    expect(updated.states.dashboard?.rev).toBe(2);
+    expect(updated.states.dashboard?.state.online_count).toBe(3);
 
-    const unknownSvc = applyStreamMessage(updated, {
+    // Revision gap triggers needsResync
+    const gap = applyStreamMessage(updated.states, {
+      kind: "state",
+      patch: { service: "dashboard", rev: 5, ops: [] },
+    });
+    expect(gap.needsResync).toBe(true);
+
+    const unknownSvc = applyStreamMessage(updated.states, {
       kind: "state",
       patch: { service: "unknown", rev: 1, ops: [] },
     });
-    expect(unknownSvc).toBe(updated);
+    expect(unknownSvc.needsResync).toBe(true);
 
-    const eventNoop = applyStreamMessage(updated, {
+    const eventNoop = applyStreamMessage(updated.states, {
       kind: "event",
-      event: { type: "plan.simulated" },
+      event: {
+        seq: 1,
+        ts: 1,
+        service: "planner",
+        type: "plan.simulated",
+        title: "Simulated",
+        severity: "info",
+        node_id: null,
+        data: {},
+      },
     });
-    expect(eventNoop).toBe(updated);
+    expect(eventNoop.needsResync).toBe(false);
   });
 
   test("executes HTTP fetches and surfaces ApiError on failure", async () => {
@@ -397,9 +528,7 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     const refResolved = deref({ $ref: "#/$defs/Mode" }, SAMPLE_SCHEMA);
     expect(refResolved.enum).toEqual(["quiet", "balanced"]);
 
-    const circularRoot: JsonSchema = {
-      $defs: { Loop: { $ref: "#/$defs/Loop" } },
-    };
+    const circularRoot: JsonSchema = { $defs: { Loop: { $ref: "#/$defs/Loop" } } };
     expect(() => deref({ $ref: "#/$defs/Loop" }, circularRoot)).toThrow(/circular/);
     expect(deref({ $ref: "#/$defs/Missing" }, SAMPLE_SCHEMA).$ref).toBe("#/$defs/Missing");
 
@@ -428,12 +557,13 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     }
   });
 
-  test("renders and mutates all SchemaForm controls and SchemaView scalar formats", () => {
+  test("renders and mutates SchemaForm controls (including comma-friendly arrays) and SchemaView", () => {
     let latest: Record<string, unknown> = {
       enabled: true,
       mode: "quiet",
       port: 8000,
       tags: ["ai"],
+      vlans: [1, 10],
       secret_note: "secret",
       status: "online",
       url: "https://vault.home.arpa",
@@ -460,8 +590,7 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     );
 
     fireEvent.click(screen.getByText(/Show advanced/));
-    const secretInput = screen.getByLabelText("Secret note");
-    fireEvent.change(secretInput, { target: { value: "updated" } });
+    fireEvent.change(screen.getByLabelText("Secret note"), { target: { value: "updated" } });
     expect(latest.secret_note).toBe("updated");
 
     fireEvent.change(screen.getByLabelText("Mode"), { target: { value: "balanced" } });
@@ -473,8 +602,18 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
     fireEvent.change(screen.getByLabelText(/Port/), { target: { value: "" } });
     expect(latest.port).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("Tags"), { target: { value: "ai, local" } });
+    // Array input preserves trailing comma while typing and commits on blur/Enter
+    const tagsInput = screen.getByLabelText("Tags") as HTMLInputElement;
+    fireEvent.change(tagsInput, { target: { value: "ai, " } });
+    expect(tagsInput.value).toBe("ai, ");
+    fireEvent.change(tagsInput, { target: { value: "ai, local" } });
+    fireEvent.blur(tagsInput);
     expect(latest.tags).toEqual(["ai", "local"]);
+
+    const vlansInput = screen.getByLabelText("Vlans");
+    fireEvent.change(vlansInput, { target: { value: "1, 20, 30" } });
+    fireEvent.keyDown(vlansInput, { key: "Enter" });
+    expect(latest.vlans).toEqual([1, 20, 30]);
 
     fireEvent.click(screen.getByLabelText("Enabled"));
     expect(latest.enabled).toBe(false);
@@ -484,15 +623,73 @@ describe("schema resolution, SchemaForm, and SchemaView", () => {
   });
 });
 
-describe("App shell, default-hidden sidebar, and views", () => {
-  test("starts on Dashboard service card grid with sidebar collapsed and navigates all operator views", async () => {
+describe("App shell, default-hidden sidebar, and interactive operator views", () => {
+  test("navigates all operator views and exercises draft, approval, apply, provenance, and USB flows", async () => {
     const fetchMock = mock(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.includes("/actions/toggle-service")) {
         return new Response(JSON.stringify({ detail: "Simulated denial" }), { status: 403 });
       }
+      if (url.includes("/actions/create-draft")) {
+        return new Response(JSON.stringify({ draft_id: "new-draft" }), { status: 200 });
+      }
+      if (url.includes("/actions/upsert-node")) {
+        return new Response(JSON.stringify({ draft_id: "demo-draft" }), { status: 200 });
+      }
       if (url.includes("/actions/simulate")) {
-        return new Response(JSON.stringify({ plan_id: "plan-new" }), { status: 200 });
+        return new Response(JSON.stringify({ plan_id: "plan-demo" }), { status: 200 });
+      }
+      if (url.includes("/actions/mint-approval")) {
+        return new Response(
+          JSON.stringify({
+            approval_token: "apr_mocktoken1234567890",
+            plan_id: "plan-demo",
+            topology_hash: "abc12345def67890",
+            issued_by: "operator",
+            expires_at: 9999999999,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/apply")) {
+        return new Response(
+          JSON.stringify({
+            plan_id: "plan-demo",
+            new_revision: 2,
+            executed_steps: 1,
+            highest_risk: "control_plane_critical",
+            execution_mode: "desired_state_commit_only",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/resolve")) {
+        return new Response(
+          JSON.stringify({
+            profile_id: "ubuntu-server-base",
+            node_kind: "linux_host",
+            chain: ["ubuntu-server-base"],
+            applied_mixins: [],
+            values: { ssh_user: "operator" },
+            provenance: [
+              { path: "ssh_user", layer_kind: "profile", source_id: "ubuntu-server-base" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/actions/preview-usb-bundle")) {
+        return new Response(
+          JSON.stringify({
+            node_id: "brain-1",
+            target_os: "ubuntu",
+            profile_id: "ubuntu-server-base",
+            enrollment_token_id: "preview-only-token",
+            files: { "user-data": "#cloud-config", SHA256SUMS: "abc" },
+            sha256sums: { "user-data": "abc" },
+          }),
+          { status: 200 },
+        );
       }
       if (url.includes("/config")) {
         return new Response(JSON.stringify({ show_planned_cards: false }), { status: 200 });
@@ -510,26 +707,26 @@ describe("App shell, default-hidden sidebar, and views", () => {
       />,
     );
 
-    // Default view is Dashboard cards, sidebar is collapsed
+    // Default view is Dashboard cards, sidebar is collapsed, theme toggle works
     expect(screen.getByText("SillyTavern")).toBeTruthy();
-    expect(screen.getByText("Bitwarden")).toBeTruthy();
+    expect(screen.getByText("observed")).toBeTruthy();
     expect(screen.queryByLabelText("Operator navigation")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Toggle color theme"));
+    expect(document.documentElement.dataset.theme).toBe("light");
 
     // Category filter & empty search state
     fireEvent.click(screen.getByRole("tab", { name: "Core" }));
     expect(screen.queryByText("SillyTavern")).toBeNull();
-    expect(screen.getByText("Bitwarden")).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "All (2)" }));
-
     fireEvent.change(screen.getByLabelText("Filter services"), { target: { value: "no-match" } });
     expect(screen.getByText("No services match the current filter.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Filter services"), { target: { value: "" } });
 
-    // Trigger Stop toggle on controllable card and observe error banner from mocked 403
+    // Trigger Stop toggle on controllable card -> error alert
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
 
-    // Open sidebar with button, then close with X button, then reopen with '['
+    // Open/close sidebar via button, X, and '[' shortcut
     fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
     expect(screen.getByLabelText("Operator navigation")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Close sidebar"));
@@ -537,48 +734,80 @@ describe("App shell, default-hidden sidebar, and views", () => {
     fireEvent.keyDown(window, { key: "[" });
     expect(screen.getByLabelText("Operator navigation")).toBeTruthy();
 
-    // Navigate to Rack Map
+    // Rack Map semantic ARIA lists
     fireEvent.click(screen.getByRole("button", { name: "Rack Map" }));
     expect(screen.getByText("Physical Rack Map")).toBeTruthy();
-    expect(screen.getByText("truenas-r1-c1")).toBeTruthy();
-    expect(screen.getByText("truenas-r1-c2")).toBeTruthy();
+    expect(screen.getByRole("list", { name: /Blade chassis/ })).toBeTruthy();
+    expect(screen.getByRole("list", { name: "UniFi switch faceplate ports" })).toBeTruthy();
 
-    // Navigate to Node Canvas, switch layer, and select a second node
+    // Node Canvas: sockets rendered, switch to Draft graph and save node edit
     fireEvent.click(screen.getByRole("button", { name: "Node Canvas" }));
     expect(screen.getByRole("heading", { name: "Node Canvas" })).toBeTruthy();
+    expect(screen.getByText(/workloads ●/)).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "apps" }));
-    fireEvent.click(screen.getByRole("button", { name: /SillyTavern/ }));
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "demo-draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save node to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Updated brain-1"),
+    );
 
-    // Navigate to Plan & Apply and trigger simulate
+    // Plan & Apply: create draft, simulate, mint human approval token, then apply!
     fireEvent.click(screen.getByRole("button", { name: "Plan & Apply" }));
-    expect(screen.getByText("plan-demo")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("add-caddy-route"), {
+      target: { value: "new-draft" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Describe the change..."), {
+      target: { value: "New Draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
     fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
 
-    // Navigate to Profiles & USB
-    fireEvent.click(screen.getByRole("button", { name: "Profiles & USB" }));
-    expect(screen.getByText("TrueNAS SCALE Blade")).toBeTruthy();
-    expect(screen.getByText("extends base-linux")).toBeTruthy();
+    const applyBtn = screen.getByRole("button", { name: "Apply Plan" }) as HTMLButtonElement;
+    expect(applyBtn.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    await waitFor(() => expect(applyBtn.disabled).toBe(false));
+    fireEvent.click(applyBtn);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("revision 2"));
 
-    // Navigate to Settings and submit form
+    // Profiles & USB: inspect provenance and preview USB bundle
+    fireEvent.click(screen.getByRole("button", { name: "Profiles & USB" }));
+    const [firstInspect] = screen.getAllByRole("button", { name: "Inspect provenance" });
+    expect(firstInspect).toBeDefined();
+    if (firstInspect) fireEvent.click(firstInspect);
+    await waitFor(() => expect(screen.getByText(/Field Provenance/)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Preview USB Bundle" }));
+    await waitFor(() => expect(screen.getByText("user-data")).toBeTruthy());
+
+    // Settings: save succeeds
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     fireEvent.click(screen.getByRole("button", { name: "Save Dashboard" }));
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toContain("Saved Dashboard"),
     );
 
-    // Close sidebar via keyboard shortcut '['
     fireEvent.keyDown(window, { key: "[" });
     expect(screen.queryByLabelText("Operator navigation")).toBeNull();
   });
 
-  test("renders empty states for NodeCanvasView and PlanView", () => {
+  test("renders empty states and SettingsView save failure alert", async () => {
     render(
       <div>
-        <NodeCanvasView nodes={[]} edges={[]} drivers={[]} />
+        <NodeCanvasView nodes={[]} edges={[]} drafts={[]} drivers={[]} />
         <PlanView drafts={[]} lastPlan={null} onSimulate={() => {}} />
+        <SettingsView
+          descriptors={SAMPLE_DESCRIPTORS}
+          configs={{ dashboard: { show_planned_cards: true } }}
+          onSave={async () => {
+            throw new Error("403 forbidden");
+          }}
+        />
       </div>,
     );
     expect(screen.getByText("Select a node to inspect its schema.")).toBeTruthy();
     expect(screen.getByText(/No staged drafts yet/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save Dashboard" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("403 forbidden"));
   });
 });

@@ -49,6 +49,8 @@ class FleetMcpServer:
         for service in self.runtime.services.values():
             descriptor = describe(service)
             for action in descriptor.actions:
+                if action.interactive_only:
+                    continue
                 if TIER_ORDER[action.min_tier] > TIER_ORDER[self.tier]:
                     continue
                 detail = action.description or descriptor.description
@@ -65,18 +67,57 @@ class FleetMcpServer:
         if name == "fleet_state":
             service_id = arguments.get("service_id")
             if not isinstance(service_id, str) or service_id not in self.runtime.services:
+                await self.runtime.record_audit(
+                    actor=self.actor,
+                    channel="mcp",
+                    tier=self.tier,
+                    action="fleet.state",
+                    summary=f"Unknown service_id {service_id!r}",
+                    outcome="error:404",
+                )
                 raise ActionError(f"unknown service_id {service_id!r}", status=404)
             self.runtime.states.flush()
-            return self.runtime.states.snapshot(service_id).model_dump(mode="json")
+            snap = self.runtime.states.snapshot(service_id).model_dump(mode="json")
+            await self.runtime.record_audit(
+                actor=self.actor,
+                channel="mcp",
+                tier=self.tier,
+                action="fleet.state",
+                summary=f"Read state snapshot for {service_id}",
+                outcome="ok",
+            )
+            return snap
 
         if "__" not in name:
+            await self.runtime.record_audit(
+                actor=self.actor,
+                channel="mcp",
+                tier=self.tier,
+                action=f"mcp.{name}",
+                summary=f"Unknown MCP tool {name!r}",
+                outcome="error:404",
+            )
             raise ActionError(f"unknown MCP tool {name!r}", status=404)
         service_id, raw_action = name.split("__", 1)
         action_id = raw_action.replace("_", "-")
         bound = self.runtime.action(service_id, action_id)
 
+        if bound.meta.interactive_only:
+            await self.runtime.record_audit(
+                actor=self.actor,
+                channel="mcp",
+                tier=self.tier,
+                action=f"{service_id}.{action_id}",
+                summary=f"Denied interactive-only action {bound.meta.title}",
+                outcome="denied:403",
+            )
+            raise ActionError(
+                f"tool {name!r} is interactive-only (UI/CLI) and cannot be invoked via MCP",
+                status=403,
+            )
+
         if TIER_ORDER[bound.meta.min_tier] > TIER_ORDER[self.tier]:
-            await self.runtime.db.record_audit(
+            await self.runtime.record_audit(
                 actor=self.actor,
                 channel="mcp",
                 tier=self.tier,
@@ -97,7 +138,7 @@ class FleetMcpServer:
                 draft = topology.get_draft(draft_id)
                 plan = build_plan(topology.committed, draft)
                 if plan.highest_risk != "low":
-                    await self.runtime.db.record_audit(
+                    await self.runtime.record_audit(
                         actor=self.actor,
                         channel="mcp",
                         tier=self.tier,
@@ -122,8 +163,10 @@ class FleetMcpServer:
 
     async def handle_jsonrpc(self, request: Mapping[str, Any]) -> dict[str, Any] | None:
         method = request.get("method")
+        has_id = "id" in request
         req_id = request.get("id")
-        if method == "notifications/initialized":
+        # JSON-RPC 2.0 notifications omit `id` and must never receive a response.
+        if not has_id:
             return None
         if method == "initialize":
             return {
@@ -142,9 +185,21 @@ class FleetMcpServer:
                 "result": {"tools": [tool.model_dump(mode="json") for tool in self.list_tools()]},
             }
         if method == "tools/call":
-            params = request.get("params") or {}
+            params = request.get("params")
+            if not isinstance(params, Mapping):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params"},
+                }
             tool_name = str(params.get("name", ""))
             args = params.get("arguments") or {}
+            if not isinstance(args, Mapping):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Tool arguments must be an object"},
+                }
             try:
                 payload = await self.call_tool(tool_name, args)
                 return {
@@ -177,7 +232,34 @@ class FleetMcpServer:
             raw = line.strip()
             if not raw:
                 continue
-            response = await self.handle_jsonrpc(json.loads(raw))
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as error:
+                response: dict[str, Any] | None = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {error.msg}"},
+                }
+            else:
+                if not isinstance(parsed, Mapping):
+                    response = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                    }
+                else:
+                    try:
+                        response = await self.handle_jsonrpc(parsed)
+                    except Exception as error:
+                        response = (
+                            {
+                                "jsonrpc": "2.0",
+                                "id": parsed.get("id"),
+                                "error": {"code": -32603, "message": f"Internal error: {error}"},
+                            }
+                            if "id" in parsed
+                            else None
+                        )
             if response is not None:
                 writer.write(json.dumps(response) + "\n")
                 writer.flush()

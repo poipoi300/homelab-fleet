@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { fieldsOf, isVisible, type JsonSchema, labelOf, type ResolvedField } from "./schema";
 
 export interface SchemaFormProps {
@@ -6,6 +6,64 @@ export interface SchemaFormProps {
   value: Record<string, unknown>;
   onChange: (next: Record<string, unknown>) => void;
   omit?: string[];
+}
+
+function ArrayFieldControl({
+  id,
+  field,
+  value,
+  onChange,
+}: {
+  id: string;
+  field: ResolvedField;
+  value: unknown;
+  onChange: (next: unknown) => void;
+}) {
+  const serialized = Array.isArray(value) ? value.map(String).join(", ") : "";
+  const [draft, setDraft] = useState(serialized);
+
+  useEffect(() => {
+    setDraft(serialized);
+  }, [serialized]);
+
+  const commit = (text: string) => {
+    const itemType = field.schema.items?.type;
+    const rawParts = text
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (itemType === "integer") {
+      const nums = rawParts
+        .map((part) => Number.parseInt(part, 10))
+        .filter((num) => !Number.isNaN(num));
+      onChange(nums);
+      return;
+    }
+    if (itemType === "number") {
+      const nums = rawParts.map(Number).filter((num) => !Number.isNaN(num));
+      onChange(nums);
+      return;
+    }
+    onChange(rawParts);
+  };
+
+  return (
+    <input
+      id={id}
+      type="text"
+      value={draft}
+      placeholder={field.ui.placeholder ?? "comma-separated values"}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={(event) => commit(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          commit(draft);
+        }
+      }}
+      className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
+    />
+  );
 }
 
 function renderControl(
@@ -72,24 +130,7 @@ function renderControl(
   }
 
   if (type === "array") {
-    const list = Array.isArray(value) ? value.map(String).join(", ") : "";
-    return (
-      <input
-        id={id}
-        type="text"
-        value={list}
-        placeholder={field.ui.placeholder ?? "comma-separated values"}
-        onChange={(event) =>
-          onChange(
-            event.target.value
-              .split(",")
-              .map((part) => part.trim())
-              .filter(Boolean),
-          )
-        }
-        className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100"
-      />
-    );
+    return <ArrayFieldControl id={id} field={field} value={value} onChange={onChange} />;
   }
 
   return (

@@ -104,7 +104,7 @@ export interface paths {
         put?: never;
         /**
          * Refresh service cards
-         * @description Recompute dashboard service cards from current topology.
+         * @description Recompute dashboard service cards from current topology and live observations.
          */
         post: operations["dashboard_refresh"];
         delete?: never;
@@ -124,7 +124,7 @@ export interface paths {
         put?: never;
         /**
          * Toggle app service
-         * @description Start or stop a controllable non-critical app service via a validated topology update.
+         * @description Start or stop a controllable non-critical app service via full `build_plan` preflight.
          */
         post: operations["dashboard_toggle_service"];
         delete?: never;
@@ -404,7 +404,7 @@ export interface paths {
         put?: never;
         /**
          * Build USB provisioning bundle
-         * @description Mint a single-use enrollment token and compile a verified zero-secret USB bundle.
+         * @description Compile and verify a zero-secret USB bundle, then persist its hashed single-use token.
          */
         post: operations["profiles_build_usb_bundle"];
         delete?: never;
@@ -433,6 +433,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/profiles/actions/redeem-enrollment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem USB enrollment token
+         * @description Verify and atomically burn a single-use enrollment token during first-boot registration.
+         */
+        post: operations["profiles_redeem_enrollment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/profiles/actions/resolve": {
         parameters: {
             query?: never;
@@ -447,6 +467,26 @@ export interface paths {
          * @description Compute concrete config and per-field provenance for a profile + mixins + overrides.
          */
         post: operations["profiles_resolve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/profiles/actions/revoke-enrollment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke USB enrollment token
+         * @description Revoke an unconsumed USB enrollment token before it can be redeemed.
+         */
+        post: operations["profiles_revoke_enrollment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -484,7 +524,7 @@ export interface paths {
         put?: never;
         /**
          * Save node profile
-         * @description Create or update a base or derived node profile, validating acyclic inheritance.
+         * @description Create or update a base or derived node profile, validating acyclic inheritance and children.
          */
         post: operations["profiles_upsert_profile"];
         delete?: never;
@@ -674,7 +714,7 @@ export interface paths {
         put?: never;
         /**
          * Reset to default topology
-         * @description Replace committed topology with the default seed network and clear open drafts.
+         * @description Replace committed topology with the default seed network at the next monotonic revision.
          */
         post: operations["topology_reset_seed"];
         delete?: never;
@@ -777,6 +817,11 @@ export interface components {
                 [key: string]: components["schemas"]["JsonValue"];
             };
             /**
+             * Interactive Only
+             * @default false
+             */
+            interactive_only: boolean;
+            /**
              * Min Tier
              * @enum {string}
              */
@@ -851,6 +896,11 @@ export interface components {
         ApplyResult: {
             /** Executed Steps */
             executed_steps: number;
+            /**
+             * Execution Mode
+             * @default desired_state_commit_only
+             */
+            execution_mode: string;
             /** Highest Risk */
             highest_risk: string;
             /** New Revision */
@@ -864,6 +914,8 @@ export interface components {
             approval_token: string;
             /** Expires At */
             expires_at: number;
+            /** Issued By */
+            issued_by: string;
             /** Plan Id */
             plan_id: string;
             /** Topology Hash */
@@ -1004,13 +1056,13 @@ export interface components {
          * @description Input parameters for compiling a USB provisioning bundle.
          */
         BundleRequest: {
-            /**
-             * Arcus Release Url
-             * @default https://github.com/grunclepug/arcus/releases/latest/download/arcus
-             */
-            arcus_release_url: string;
             /** Arcus Sha256 */
             arcus_sha256: string;
+            /**
+             * Arcus Version
+             * @default v0.4.0
+             */
+            arcus_version: string;
             /**
              * Dns Ip
              * @default 192.168.2.3
@@ -1214,6 +1266,19 @@ export interface components {
             published_ports?: number[];
         };
         /**
+         * Done
+         * @description Simple success action response.
+         */
+        Done: {
+            /** Message */
+            message: string | null;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+        };
+        /**
          * Draft
          * @description Staged desired-state mutation pinned to a committed base revision.
          */
@@ -1290,6 +1355,16 @@ export interface components {
             rev: number;
             state: components["schemas"]["DriversState"];
         };
+        /** EnrollmentRedeemResult */
+        EnrollmentRedeemResult: {
+            /** Consumed At */
+            consumed_at: number;
+            /** Node Id */
+            node_id: string;
+            resolved: components["schemas"]["ResolvedProfile"];
+            /** Token Id */
+            token_id: string;
+        };
         /** EthernetEdgeData */
         EthernetEdgeData: {
             /**
@@ -1302,8 +1377,11 @@ export interface components {
              * @default false
              */
             poe: boolean;
-            /** Speed Mbps */
-            speed_mbps?: number | null;
+            /**
+             * Speed Mbps
+             * @default 1000
+             */
+            speed_mbps: number | null;
             /** Switch Port */
             switch_port: number;
             /** Trunk Vlans */
@@ -1488,7 +1566,7 @@ export interface components {
         };
         /**
          * HardwareMixin
-         * @description Composable hardware or role overlay layered onto a profile.
+         * @description Ordered hardware or role overlay applied on top of a base profile.
          */
         HardwareMixin: {
             /** Applies To */
@@ -1716,6 +1794,8 @@ export interface components {
              * @default
              */
             detail: string;
+            /** Listening Ports */
+            listening_ports: number[];
             /** Metrics */
             metrics: {
                 [key: string]: components["schemas"]["JsonValue"];
@@ -1732,7 +1812,7 @@ export interface components {
         };
         /**
          * NodeProfile
-         * @description Reusable base configuration template with optional parent inheritance.
+         * @description Reusable base or derived profile for a specific node kind.
          */
         NodeProfile: {
             /**
@@ -1785,6 +1865,8 @@ export interface components {
             changes: components["schemas"]["FieldChange"][];
             /** Depends On */
             depends_on: string[];
+            /** Driver */
+            driver: string;
             /** Node Id */
             node_id: string;
             /**
@@ -1901,7 +1983,7 @@ export interface components {
         };
         /**
          * ProvisioningBundle
-         * @description Deterministic file tree ready to write onto a FAT32 CIDATA or installer USB.
+         * @description Deterministic file tree ready to write onto a FAT32 CIDATA or post-install USB.
          */
         ProvisioningBundle: {
             /** Enrollment Token Id */
@@ -1986,6 +2068,15 @@ export interface components {
             /** U Start */
             u_start: number;
         };
+        /** RedeemEnrollmentInput */
+        RedeemEnrollmentInput: {
+            /** Node Id */
+            node_id: string;
+            /** One Time Token */
+            one_time_token: string;
+            /** Wireguard Public Key */
+            wireguard_public_key?: string | null;
+        };
         /** ResolveProfileInput */
         ResolveProfileInput: {
             /** Mixin Ids */
@@ -2028,6 +2119,11 @@ export interface components {
             values: {
                 [key: string]: components["schemas"]["JsonValue"];
             };
+        };
+        /** RevokeEnrollmentInput */
+        RevokeEnrollmentInput: {
+            /** Token Id */
+            token_id: string;
         };
         /** RollbackSpec */
         RollbackSpec: {
@@ -2092,6 +2188,12 @@ export interface components {
              * @enum {string}
              */
             status: "online" | "stopped" | "planned" | "degraded" | "unknown";
+            /**
+             * Status Source
+             * @default modeled
+             * @enum {string}
+             */
+            status_source: "observed" | "modeled";
             /** Tags */
             tags: string[];
             /** Title */
@@ -2317,6 +2419,11 @@ export interface components {
             api_url: string;
             /** Bmc Node Id */
             bmc_node_id?: string | null;
+            /**
+             * Custom Hostname
+             * @default false
+             */
+            custom_hostname: boolean;
             /** Hostname */
             hostname: string;
             /**
@@ -3242,6 +3349,39 @@ export interface operations {
             };
         };
     };
+    profiles_redeem_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedeemEnrollmentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentRedeemResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     profiles_resolve: {
         parameters: {
             query?: never;
@@ -3262,6 +3402,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResolvedProfile"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    profiles_revoke_enrollment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeEnrollmentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
                 };
             };
             /** @description Validation Error */
