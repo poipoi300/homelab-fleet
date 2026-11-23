@@ -1,0 +1,193 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-23T18:35:00Z",
+  "title": "Design System: homelab-fleet",
+  "extensions": {
+    "colorMeta": {
+      "primary-sky": {
+        "role": "primary",
+        "displayName": "Signal Sky (Dark)",
+        "canonical": "#38bdf8",
+        "tonalRamp": ["#082f49", "#0c4a6e", "#075985", "#0369a1", "#0284c7", "#38bdf8", "#7dd3fc", "#e0f2fe"]
+      },
+      "primary-sky-light": {
+        "role": "primary",
+        "displayName": "Signal Sky (Light)",
+        "canonical": "#0369a1",
+        "tonalRamp": ["#082f49", "#0c4a6e", "#075985", "#0369a1", "#0284c7", "#38bdf8", "#7dd3fc", "#f0f9ff"]
+      },
+      "canvas-dark": {
+        "role": "neutral",
+        "displayName": "Obsidian Rack",
+        "canonical": "#09090b",
+        "tonalRamp": ["#09090b", "#111114", "#18181b", "#27272a", "#3f3f46", "#71717a", "#a1a1aa", "#f4f4f5"]
+      },
+      "surface-dark": {
+        "role": "neutral",
+        "displayName": "Chassis Surface",
+        "canonical": "#18181b",
+        "tonalRamp": ["#09090b", "#111114", "#18181b", "#27272a", "#3f3f46", "#71717a", "#d4d4d8", "#f4f4f5"]
+      },
+      "canvas-light": {
+        "role": "neutral",
+        "displayName": "Paper Slate",
+        "canonical": "#f8fafc",
+        "tonalRamp": ["#0f172a", "#1e293b", "#334155", "#475569", "#94a3b8", "#cbd5e1", "#e2e8f0", "#f8fafc"]
+      },
+      "status-good-dark": {
+        "role": "secondary",
+        "displayName": "Verified Emerald",
+        "canonical": "#6ee7b7",
+        "tonalRamp": ["#022c22", "#064e3b", "#065f46", "#047857", "#10b981", "#34d399", "#6ee7b7", "#ecfdf5"]
+      },
+      "status-warn-dark": {
+        "role": "tertiary",
+        "displayName": "Caution Amber",
+        "canonical": "#fcd34d",
+        "tonalRamp": ["#451a03", "#78350f", "#92400e", "#b45309", "#d97706", "#f59e0b", "#fcd34d", "#fffbeb"]
+      },
+      "status-bad-dark": {
+        "role": "tertiary",
+        "displayName": "Critical Rose",
+        "canonical": "#fda4af",
+        "tonalRamp": ["#4c0519", "#881337", "#9f1239", "#be123c", "#e11d48", "#fb7185", "#fda4af", "#fff1f2"]
+      }
+    },
+    "typographyMeta": {
+      "headline": { "displayName": "Headline", "purpose": "Top-of-view page titles." },
+      "title": { "displayName": "Title", "purpose": "Rack container and service card titles." },
+      "body": { "displayName": "Body", "purpose": "Operational subtitles, guidance, and help copy." },
+      "label": { "displayName": "Label", "purpose": "Buttons, status badges, chips, and form labels." },
+      "code": { "displayName": "Code & Figures", "purpose": "IPs, ports, VLANs, hashes, diffs, and tabular timers." }
+    },
+    "shadows": [
+      {
+        "name": "active-node",
+        "value": "0 10px 15px -3px rgba(0, 0, 0, 0.25), 0 4px 6px -4px rgba(0, 0, 0, 0.2)",
+        "purpose": "Lifts only the currently selected node card on the Node Canvas."
+      },
+      {
+        "name": "mobile-drawer",
+        "value": "0 20px 25px -5px rgba(0, 0, 0, 0.35), 0 8px 10px -6px rgba(0, 0, 0, 0.25)",
+        "purpose": "Separates the fixed off-canvas navigation drawer on mobile screens."
+      }
+    ],
+    "motion": [
+      {
+        "name": "duration-ui",
+        "value": "150ms",
+        "purpose": "Color and border transitions on hover, theme toggle, and focus state."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "0.01ms",
+        "purpose": "Honors prefers-reduced-motion across all transitions and animations."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" },
+      { "name": "xl", "value": "1280px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Action Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary non-destructive operator action (Run fleet plan, Save node to draft, Preview USB Bundle).",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">Run fleet plan</button>",
+      "css": ".ds-btn-primary { background: #0369a1; color: #ffffff; border: 1px solid #0369a1; border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 150ms ease; } .ds-btn-primary:hover { background: #075985; } .ds-btn-primary:focus-visible { outline: 2px solid var(--fleet-accent, #38bdf8); outline-offset: 2px; }"
+    },
+    {
+      "name": "Confirm & Commit Button",
+      "kind": "button",
+      "refersTo": "button-confirm",
+      "description": "High-confidence commit action (Apply Plan, Confirm Reachability & Commit, Mint Live USB Bundle).",
+      "html": "<button type=\"button\" class=\"ds-btn-confirm\">Confirm Reachability &amp; Commit</button>",
+      "css": ".ds-btn-confirm { background: #047857; color: #ffffff; border: 1px solid #047857; border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 150ms ease; } .ds-btn-confirm:hover { background: #065f46; } .ds-btn-confirm:focus-visible { outline: 2px solid var(--fleet-accent, #38bdf8); outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Outline Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Restrained utility control (Menu, Probe fleet, Clone live blade to planned bays).",
+      "html": "<button type=\"button\" class=\"ds-btn-secondary\">Probe fleet</button>",
+      "css": ".ds-btn-secondary { background: var(--fleet-surface, #18181b); color: var(--fleet-text, #f4f4f5); border: 1px solid var(--fleet-border, #27272a); border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 500; cursor: pointer; transition: border-color 150ms ease; } .ds-btn-secondary:hover { border-color: #71717a; } .ds-btn-secondary:focus-visible { outline: 2px solid var(--fleet-accent, #38bdf8); outline-offset: 2px; }"
+    },
+    {
+      "name": "Status Badge",
+      "kind": "chip",
+      "refersTo": "chip-filter",
+      "description": "Semantic status pill pairing tinted surface, hairline border, and AA contrast ink.",
+      "html": "<span class=\"ds-badge-good\">online</span>",
+      "css": ".ds-badge-good { display: inline-flex; align-items: center; border-radius: 9999px; border: 1px solid var(--fleet-good-border, rgba(4, 120, 87, 0.65)); background: var(--fleet-good-bg, rgba(2, 44, 34, 0.7)); color: var(--fleet-good-text, #6ee7b7); padding: 2px 8px; font-size: 12px; font-weight: 500; line-height: 1.3; }"
+    },
+    {
+      "name": "Service Launch Card",
+      "kind": "card",
+      "refersTo": "card-surface",
+      "description": "Calm landing dashboard card with direct link, host telemetry, and observed badge.",
+      "html": "<article class=\"ds-service-card\"><div class=\"ds-card-top\"><div><div class=\"ds-card-title\">SillyTavern</div><div class=\"ds-card-meta\">workstation-1.home.arpa · :8000</div></div><span class=\"ds-badge-good\">online</span></div><div class=\"ds-card-foot\"><span>AI &amp; Creative</span><span class=\"ds-card-open\">Open</span></div></article>",
+      "css": ".ds-service-card { display: flex; flex-direction: column; gap: 14px; border-radius: 12px; border: 1px solid var(--fleet-border, #27272a); background: var(--fleet-surface, #18181b); padding: 16px; color: var(--fleet-text, #f4f4f5); transition: border-color 150ms ease; } .ds-service-card:hover { border-color: #52525b; } .ds-card-top, .ds-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; } .ds-card-title { font-size: 15px; font-weight: 500; } .ds-card-meta { font-size: 12px; color: var(--fleet-muted, #a1a1aa); font-variant-numeric: tabular-nums; } .ds-card-foot { border-top: 1px solid var(--fleet-border, #27272a); padding-top: 12px; font-size: 12px; color: var(--fleet-muted, #a1a1aa); } .ds-card-open { background: #27272a; color: #f4f4f5; padding: 4px 10px; border-radius: 6px; font-weight: 500; }"
+    },
+    {
+      "name": "Schema Input Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Recessed form input rendered by SchemaForm with clear accent focus ring.",
+      "html": "<input type=\"text\" class=\"ds-input\" value=\"192.168.2.4\" aria-label=\"Management IP\" />",
+      "css": ".ds-input { width: 100%; border-radius: 6px; border: 1px solid var(--fleet-border, #27272a); background: var(--fleet-surface-subtle, #111114); color: var(--fleet-text, #f4f4f5); padding: 6px 10px; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; } .ds-input:focus-visible { outline: 2px solid var(--fleet-accent, #38bdf8); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Calm Control Rack",
+    "overview": "homelab-fleet is an Operate-mode interface built for daily homelab access and high-consequence infrastructure planning. The landing surface stays quiet and immediate: neutral slate and zinc containers frame crisp service launch cards with real observed status badges, while physical rack geometry, typed node wiring, preflight plans, dead-man rollback controls, and zero-secret USB provisioning stay one keystroke ([) away in an expandable operator sidebar. Every surface trades ornamentation for legibility and predictability. Fixed rem typography, tabular numeric alignment on ports, IPs, U-slots, and countdowns, full-perimeter semantic borders, and flash-free dark/light parity let operators trust every control at a glance without hunting through visual noise.",
+    "keyCharacteristics": [
+      "Neutral layered zinc (dark) and slate (light) surfaces with a single crisp sky-blue accent reserved for selection, links, focus rings, and topology wiring.",
+      "Strictly semantic status tones (emerald, amber, rose, sky, neutral) that always pair tint, border, text contrast (WCAG AA+), and explicit label.",
+      "Flat structural elevation using hairline 1px borders and subtle background stepping rather than ambient drop shadows.",
+      "Schema-driven forms and inspectors generated directly from backend Pydantic JSON Schema (x-ui) with zero parallel form definitions."
+    ],
+    "rules": [
+      {
+        "name": "The Restrained Signal Rule",
+        "body": "Primary accent and semantic colors appear only on active selections, primary actions, interactive sockets, and live status indicators—never as decorative page backgrounds or inactive chrome.",
+        "section": "colors"
+      },
+      {
+        "name": "The Dual-Theme Parity Rule",
+        "body": "Every surface, border, badge, and browser primitive (caret-color, ::selection, :focus-visible) binds to --fleet-* custom properties so toggling between dark and light never leaves orphaned contrast failures.",
+        "section": "colors"
+      },
+      {
+        "name": "The Honest Monospace Rule",
+        "body": "Monospace is used strictly for real identifiers, addresses, ports, hashes, diffs, and config previews—never as stylistic decoration on ordinary prose or button labels.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tabular Telemetry Rule",
+        "body": "Every numeric counter, port number, U-slot, duration, and countdown uses .figures (tabular-nums) so live WebSocket updates and countdown ticks never cause horizontal jitter.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-By-Default Rule",
+        "body": "Cards, forms, panels, and buttons carry zero drop shadow at rest. Elevation appears only for overlay drawers and active canvas selection.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do derive every new configuration, node, and edge form from backend Pydantic JSON Schema via <SchemaForm> rather than hand-coding parallel inputs.",
+      "Do apply --fleet-* CSS custom properties on all text, borders, surfaces, and status banners so both dark and light themes preserve >=4.5:1 AA contrast.",
+      "Do keep tabular numerals (.figures) on all IP addresses, ports, VLANs, U-slots, and live execution timers.",
+      "Do use semantic HTML landmarks, native <button> controls (never nested interactive buttons), and role=\"alert\" / role=\"status\" live feedback regions."
+    ],
+    "donts": [
+      "Don't add eyebrow/kicker labels above headings, gradient text, decorative glow shadows, or one-sided accent bars on rounded boxes.",
+      "Don't expose operator power tools on the default landing screen before the user toggles the sidebar (Menu or [).",
+      "Don't render modal dialogs for routine inline workflows (draft creation, USB minting, or edge wiring) when inline panels or <details> disclosures work cleanly.",
+      "Don't render raw URLs without safeHttpUrl() validation or display resolved secret material anywhere in the DOM."
+    ]
+  }
+}

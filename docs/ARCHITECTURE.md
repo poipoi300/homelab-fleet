@@ -10,11 +10,11 @@
 | --- | --- | --- | --- |
 | `homelab_fleet.domain` | Secret hygiene, typed nodes/sockets/edges, rack geometry, layered profile resolver with provenance, `fleet plan` preflight & reachability planner, USB provisioning bundle compiler, default homelab seed | *(none)* | `fastapi`, `starlette`, `uvicorn`, `aiosqlite`, `httpx`, `psutil`, `websockets`, `subprocess`, `socket`, `sqlite3`, `urllib`, `http`, `requests`, `shutil`, `tempfile`, `os`, `pathlib`, `io` (plus builtin `open()`) |
 | `homelab_fleet.core` | Self-describing `Service` base, `ServiceDescriptor`, `EventBus`, `StateHub` (RFC 6902 patches), `Runtime` with invocation context and audit hooks, SQLite WAL `Database` with `BEGIN IMMEDIATE` atomic transactions, `DataPaths` | `domain` | `fastapi`, `starlette`, `uvicorn` |
-| `homelab_fleet.drivers` | `NodeDriver` descriptors, live local `psutil` observer (CPU, RAM, listening ports), read-only `forge.project.toml` discovery | `domain`, `core` | `fastapi`, `starlette`, `uvicorn` |
+| `homelab_fleet.drivers` | `NodeDriver` descriptors and `edge_schema_catalog()`, `SecretValue` / `RuntimeSecretResolver`, live drivers (`brain.py`, `pihole.py`, `truenas.py`, `ipmi.py`, `unifi.py`, `registry.py`), local `psutil` observer, read-only `forge.project.toml` discovery | `domain`, `core` | `fastapi`, `starlette`, `uvicorn` |
 | `homelab_fleet.services` | Concrete self-describing services (`dashboard`, `topology`, `rack`, `profiles`, `planner`, `inventory`, `drivers`, `audit`) | `domain`, `core`, `drivers` | `fastapi`, `starlette`, `uvicorn` |
 | `homelab_fleet.api` | FastAPI app factory, `OriginGuard`, `TrustedHostMiddleware`, fail-closed `resolve_http_identity`, rate-limited `/api/enroll`, `/api/events` WebSocket stream, OpenAPI post-processing, static SPA hosting | `domain`, `core`, `drivers`, `services` | *(none)* |
 | `homelab_fleet.mcp_server` | MCP tool projection excluding `interactive_only` actions, capability-tier policy enforcement, resilient JSON-RPC 2.0 stdio transport | `domain`, `core`, `services` | `uvicorn` |
-| `homelab_fleet.cli` / `homelab_fleet.server` | Thin CLI (`serve`, `openapi`, `descriptors`, `plan`, `approve`, `apply`, `mcp`) and uvicorn assembly | all | *(none)* |
+| `homelab_fleet.cli` / `homelab_fleet.server` | Thin CLI (`serve`, `openapi`, `descriptors`, `plan`, `approve`, `apply`, `clone-blade`, `mcp`) and uvicorn assembly | all | *(none)* |
 
 ## Key decisions
 
@@ -24,7 +24,7 @@ Every backend service and node driver emits JSON Schema annotated with `x-ui` di
 
 `require_output_fields` marks every property required on response-only OpenAPI schemas because Pydantic always serializes defaulted fields. Input schemas keep optional fields intact. `bun run --cwd web gen:api` regenerates `web/openapi.json`, `web/test/fixtures/services.json`, and `web/src/api/schema.d.ts` from the live app. `web/src/api/client.ts` imports generated types straight from `schema.d.ts`, and both `test/test_api_schema_drift.py` and CI `web-gates` fail on drift.
 
-UI/UX craft follows `impeccable` in **Operate** mode: `PRODUCT.md` captures durable product truth, `web/src/index.html` and `web/src/styles.css` deliver flash-free dark/light parity and themed browser surfaces, `impeccable detect` checks mechanical craft rules on edits, and Phase 2 captures `DESIGN.md` with live-browser `/impeccable polish` and `/impeccable audit`.
+UI/UX craft follows `impeccable` in **Operate** mode: `PRODUCT.md` captures durable product truth, `DESIGN.md` and `.impeccable/design.json` capture the verified visual system, `web/src/index.html` and `web/src/styles.css` deliver flash-free dark/light parity and themed browser surfaces, `drivers.edge_schemas` powers schema-driven typed edge forms alongside drag-and-drop node repositioning and socket-to-socket wiring in `NodeCanvasView`, and `impeccable detect` (static + live Chromium CDP) enforces mechanical craft rules.
 
 ### 2. Splitting TrueNAS SCALE blades into appliance and VM layers
 
