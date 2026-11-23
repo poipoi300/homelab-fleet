@@ -5,6 +5,7 @@ import {
   Menu,
   Moon,
   Network,
+  ScrollText,
   Server,
   Settings,
   Sun,
@@ -14,6 +15,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   type ApplyResult,
   type ApprovalReceipt,
+  type AuditState,
   applyStreamMessage,
   callServiceAction,
   type DashboardState,
@@ -36,6 +38,7 @@ import {
   type TopologyState,
   updateServiceConfig,
 } from "./api/client";
+import { AuditView } from "./views/AuditView";
 import { DashboardView } from "./views/DashboardView";
 import { NodeCanvasView } from "./views/NodeCanvasView";
 import { PlanView } from "./views/PlanView";
@@ -43,7 +46,7 @@ import { ProfilesView } from "./views/ProfilesView";
 import { RackMapView } from "./views/RackMapView";
 import { SettingsView } from "./views/SettingsView";
 
-export type ViewId = "dashboard" | "rack" | "canvas" | "plan" | "profiles" | "settings";
+export type ViewId = "dashboard" | "rack" | "canvas" | "plan" | "profiles" | "audit" | "settings";
 
 const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutGrid }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutGrid },
@@ -51,6 +54,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutGrid }[] = [
   { id: "canvas", label: "Node Canvas", icon: Network },
   { id: "plan", label: "Plan & Apply", icon: GitBranch },
   { id: "profiles", label: "Profiles & USB", icon: Layers },
+  { id: "audit", label: "Audit Log", icon: ScrollText },
   { id: "settings", label: "Settings", icon: Settings },
 ];
 
@@ -761,6 +765,11 @@ export function App({
                   },
                 );
               }}
+            />
+          ) : null}
+          {activeView === "audit" ? (
+            <AuditView
+              entries={((states.audit?.state ?? {}) as Partial<AuditState>).recent ?? []}
             />
           ) : null}
           {activeView === "settings" ? (

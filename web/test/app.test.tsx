@@ -34,6 +34,7 @@ import {
   resolve,
   toneFor,
 } from "@/schema/schema";
+import { AuditView } from "@/views/AuditView";
 import { NodeCanvasView } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
@@ -3420,5 +3421,227 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         .getAllByText("decommissioned")
         .some((el) => el.parentElement?.className.includes("--fleet-neutral")),
     ).toBe(true);
+  });
+
+  test("AuditView renders live audit rows, NodeCanvasView zooms with descriptive edge labels and advanced edge options, RackMapView disambiguates ports with h2 off-rack heading, and SchemaForm warns on invalid numeric array items", async () => {
+    // 1. AuditView empty and populated states
+    render(<AuditView entries={[]} />);
+    expect(screen.getByText(/No audit events recorded yet/i)).toBeTruthy();
+    cleanup();
+
+    render(
+      <AuditView
+        entries={[
+          {
+            id: 1,
+            ts: 1732300000,
+            actor: "operator",
+            channel: "ui",
+            tier: "full_operator",
+            action: "planner.apply",
+            summary: "Applied rev 2",
+            outcome: "ok",
+          },
+          {
+            id: 2,
+            ts: 1732300010,
+            actor: "agent-1",
+            channel: "mcp",
+            tier: "plan_only",
+            action: "planner.apply",
+            summary: "Denied apply",
+            outcome: "denied:403",
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText("Applied rev 2")).toBeTruthy();
+    expect(screen.getByText("ok").parentElement?.className).toContain("--fleet-good");
+    expect(screen.getByText("denied:403").parentElement?.className).toContain("--fleet-bad");
+    cleanup();
+
+    // 2. RackMapView uses h2 for Off-Rack Nodes and disambiguates truenas-r1-c1 vs truenas-r1-c1-ipmi
+    render(
+      <RackMapView
+        snapshot={{
+          racks: [
+            {
+              rack: {
+                id: "rack-main",
+                name: "Home Rack 1",
+                total_u: 12,
+                chassis_id: null,
+                blade_rows: 0,
+                blade_cols: 0,
+              },
+              u_units: [],
+              blade_cells: [],
+              switch_ports: [
+                {
+                  switch_id: "unifi-sw-1",
+                  port: 4,
+                  vlan_id: 1,
+                  trunk_vlans: [],
+                  poe: false,
+                  speed_mbps: 1000,
+                  target_node_id: "truenas-r1-c1",
+                  target_label: "Blade R1-C1",
+                },
+                {
+                  switch_id: "unifi-sw-1",
+                  port: 5,
+                  vlan_id: 1,
+                  trunk_vlans: [],
+                  poe: false,
+                  speed_mbps: 1000,
+                  target_node_id: "truenas-r1-c1-ipmi",
+                  target_label: "Blade R1-C1 IPMI",
+                },
+              ],
+            },
+          ],
+          off_rack_nodes: ["workstation-1"],
+        }}
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 2, name: "Off-Rack Nodes" })).toBeTruthy();
+    expect(screen.getByText("r1-c1")).toBeTruthy();
+    expect(screen.getByText("r1-c1-ipmi")).toBeTruthy();
+    cleanup();
+
+    // 3. SchemaForm numeric ArrayFieldControl surfaces inline warning when invalid tokens are entered
+    let capturedVlans: unknown = null;
+    render(
+      <SchemaForm
+        schema={{
+          type: "object",
+          properties: {
+            vlans: { type: "array", items: { type: "integer" } },
+          },
+        }}
+        value={{ vlans: [1, 10] }}
+        onChange={(next) => {
+          capturedVlans = next.vlans;
+        }}
+      />,
+    );
+    const vlanInput = screen.getByLabelText("Vlans");
+    fireEvent.change(vlanInput, { target: { value: "1, abc, 20" } });
+    fireEvent.blur(vlanInput);
+    expect(capturedVlans).toEqual([1, 20]);
+    expect(screen.getByRole("status").textContent).toContain("abc");
+    cleanup();
+
+    // 4. NodeCanvasView zoom presets, descriptive edge labels, and advanced edge options
+    let savedEdge: unknown = null;
+    const swNode: FleetNode = {
+      id: "unifi-sw-1",
+      label: "UniFi Switch",
+      lifecycle: "live",
+      control_plane_role: "critical_path",
+      profile_id: null,
+      mixins: [],
+      overrides: {},
+      params: {},
+      rack_placement: null,
+      canvas_pos: { x: 40, y: 40 },
+      tags: [],
+      config: {
+        kind: "unifi_switch",
+        management_ip: "192.168.2.20",
+        controller_url: "https://192.168.2.2:8443",
+        site: "default",
+        port_count: 24,
+        vlans: [1, 10, 20],
+        api_secret: null,
+      },
+    };
+    const hostNode: FleetNode = {
+      id: "brain-1",
+      label: "Brain (.2)",
+      lifecycle: "live",
+      control_plane_role: "hub",
+      profile_id: null,
+      mixins: [],
+      overrides: {},
+      params: {},
+      rack_placement: null,
+      canvas_pos: { x: 440, y: 40 },
+      tags: [],
+      config: {
+        kind: "linux_host",
+        hostname: "brain-1",
+        host_node_id: null,
+        os_family: "ubuntu",
+        management_ip: "192.168.2.2",
+        ssh_user: "operator",
+        ssh_port: 22,
+        arcus_profile: "server-brain",
+        keep_lightweight: true,
+      },
+    };
+    render(
+      <NodeCanvasView
+        nodes={[swNode, hostNode]}
+        edges={[
+          {
+            id: "eth-p2",
+            source_node: "unifi-sw-1",
+            source_socket: "ports",
+            target_node: "brain-1",
+            target_socket: "nic",
+            data: {
+              kind: "ethernet",
+              switch_port: 2,
+              vlan_id: 10,
+              trunk_vlans: [],
+              poe: false,
+              speed_mbps: 1000,
+            },
+          },
+        ]}
+        drafts={[
+          {
+            draft_id: "adv-edge-draft",
+            title: "Edge options",
+            base_revision: 1,
+            source: "ui",
+            created_at: 1,
+            topology_hash: "a".repeat(64),
+            graph: {
+              schema_version: 1,
+              revision: 1,
+              racks: [],
+              nodes: [swNode, hostNode],
+              edges: [],
+            },
+          },
+        ]}
+        drivers={[]}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          savedEdge = edge;
+        }}
+      />,
+    );
+    expect(screen.getByText("P2 · V10")).toBeTruthy();
+    const fitBtn = screen.getByRole("button", { name: "Fit" });
+    fireEvent.click(fitBtn);
+    expect(fitBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "adv-edge-draft" },
+    });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "eth-trunk" } });
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "ethernet" } });
+    fireEvent.change(screen.getByLabelText("Ethernet trunk VLANs"), {
+      target: { value: "10, 20" },
+    });
+    fireEvent.change(screen.getByLabelText("Ethernet speed Mbps"), { target: { value: "10000" } });
+    fireEvent.click(screen.getByLabelText("PoE"));
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() => expect(savedEdge).not.toBeNull());
+    expect(savedEdge).toMatchObject({
+      id: "eth-trunk",
+      data: { kind: "ethernet", trunk_vlans: [10, 20], poe: true, speed_mbps: 10000 },
+    });
   });
 });

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import os
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -228,7 +229,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     apply_cmd = sub.add_parser("apply", help="Apply a staged draft through preflight and approval gates.")
     apply_cmd.add_argument("--draft-id", required=True)
-    apply_cmd.add_argument("--approval-token", default=None)
+    apply_cmd.add_argument(
+        "--approval-token",
+        default=None,
+        help="Approval token, '-' to read from stdin, or omit to use HOMELAB_FLEET_APPROVAL_TOKEN.",
+    )
     apply_cmd.add_argument(
         "--topology-hash",
         required=True,
@@ -255,7 +260,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "approve":
         return asyncio.run(_run_approve(args.draft_id, args.topology_hash, args.data_dir))
     if args.command == "apply":
-        return asyncio.run(_run_apply(args.draft_id, args.approval_token, args.topology_hash, args.data_dir))
+        token = args.approval_token
+        if token == "-":
+            token = sys.stdin.read().strip() or None
+        elif token is None:
+            token = os.environ.get("HOMELAB_FLEET_APPROVAL_TOKEN") or None
+        return asyncio.run(_run_apply(args.draft_id, token, args.topology_hash, args.data_dir))
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":

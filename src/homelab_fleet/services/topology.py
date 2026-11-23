@@ -211,8 +211,13 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         if stored is not None:
             self._committed = self._validate_stored_graph(stored)
         elif self.config.auto_seed_default_network:
-            self._committed = default_topology()
-            await self.runtime.db.kv_put("topology", "committed", self._committed.model_dump(mode="json"))
+            seed = default_topology()
+            inserted = await self.runtime.db.kv_insert_only("topology", "committed", seed.model_dump(mode="json"))
+            if inserted:
+                self._committed = seed
+            else:
+                raced = await self.runtime.db.kv_get("topology", "committed")
+                self._committed = self._validate_stored_graph(raced) if raced is not None else seed
         else:
             self._committed = TopologyGraph()
 

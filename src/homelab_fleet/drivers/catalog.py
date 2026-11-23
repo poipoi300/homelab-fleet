@@ -16,7 +16,7 @@ from typing import Any, Literal
 import psutil
 from pydantic import BaseModel, JsonValue
 
-from homelab_fleet.domain.secrets import find_secret_violation, redact_sensitive
+from homelab_fleet.domain.secrets import find_secret_violation, redact_sensitive, scrub_secrets_in_text
 from homelab_fleet.domain.topology import (
     NODE_SOCKETS,
     AppServiceConfig,
@@ -220,9 +220,15 @@ def _safe_id_part(raw: str) -> str:
 
 
 def _sanitize_source_path(path: Path) -> str:
-    """Redact any filesystem path component that contains secret-shaped material."""
+    """Redact any single or cross-component filesystem path segment that matches secret-shaped material."""
     parts = [part if find_secret_violation(part) is None else "[REDACTED]" for part in path.parts]
-    return str(Path(*parts)) if parts else str(path)
+    joined = str(Path(*parts)) if parts else str(path)
+    if find_secret_violation(joined) is None:
+        return joined
+    scrubbed = scrub_secrets_in_text(joined)
+    if find_secret_violation(scrubbed) is None:
+        return scrubbed
+    return f"[REDACTED]/{path.name}" if path.name and find_secret_violation(path.name) is None else "[REDACTED]"
 
 
 def _slugify(raw: str) -> str:
@@ -272,7 +278,8 @@ def _walk_forge_manifests(
         current, depth = queue.pop(0)
         manifest = current / "forge.project.toml"
         try:
-            is_manifest = manifest.is_file() and not manifest.is_symlink()
+            is_symlink = manifest.is_symlink()
+            is_manifest = (not is_symlink) and manifest.is_file()
             real_manifest = manifest.resolve() if is_manifest else None
         except OSError as error:
             if warnings is not None:
@@ -280,6 +287,8 @@ def _walk_forge_manifests(
                     f"skipped unreadable directory {_sanitize_source_path(current)}: {type(error).__name__}"
                 )
             continue
+        if is_symlink and warnings is not None:
+            warnings.append(f"skipped symlinked manifest: {_sanitize_source_path(manifest)}")
         if real_manifest is not None:
             rel_parts = (
                 real_manifest.relative_to(resolved_root).parts[:-1]
@@ -408,20 +417,27 @@ def discover_forge_projects(
                 safe_url = f"http://127.0.0.1:{port}/" if find_secret_violation(raw_url) is not None else raw_url
                 safe_proj_val = redact_sensitive(project_id)
                 safe_proj_id = safe_proj_val if isinstance(safe_proj_val, str) else safe_proj_part
-                discovered.append(
-                    DiscoveredService(
-                        suggested_id=suggested,
-                        label=safe_label,
-                        host_node_id=host_node_id,
-                        category="Dev & Forge",
-                        runtime="forge_project",
-                        port=port,
-                        launch_url=safe_url,
-                        health_path=health_path,
-                        forge_project_id=safe_proj_id,
-                        source_path=_sanitize_source_path(manifest_path),
+                try:
+                    discovered.append(
+                        DiscoveredService(
+                            suggested_id=suggested,
+                            label=safe_label,
+                            host_node_id=host_node_id,
+                            category="Dev & Forge",
+                            runtime="forge_project",
+                            port=port,
+                            launch_url=safe_url,
+                            health_path=health_path,
+                            forge_project_id=safe_proj_id,
+                            source_path=_sanitize_source_path(manifest_path),
+                        )
                     )
-                )
+                except ValueError as error:
+                    if warnings is not None:
+                        warnings.append(
+                            f"skipped invalid service entry in {_sanitize_source_path(manifest_path)}: "
+                            f"{type(error).__name__}"
+                        )
     return discovered
 
 

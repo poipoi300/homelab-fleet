@@ -232,20 +232,18 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
     @override
     async def start(self) -> None:
         stored_profiles = await self.runtime.db.kv_all("profiles")
-        if stored_profiles:
-            self._profiles = {key: NodeProfile.model_validate(val) for key, val in stored_profiles.items()}
-        else:
-            self._profiles = default_profiles()
-            for key, profile in self._profiles.items():
-                await self.runtime.db.kv_put("profiles", key, profile.model_dump(mode="json"))
+        if not stored_profiles:
+            for key, profile in default_profiles().items():
+                await self.runtime.db.kv_insert_only("profiles", key, profile.model_dump(mode="json"))
+            stored_profiles = await self.runtime.db.kv_all("profiles")
+        self._profiles = {key: NodeProfile.model_validate(val) for key, val in stored_profiles.items()}
 
         stored_mixins = await self.runtime.db.kv_all("mixins")
-        if stored_mixins:
-            self._mixins = {key: HardwareMixin.model_validate(val) for key, val in stored_mixins.items()}
-        else:
-            self._mixins = default_mixins()
-            for key, mixin in self._mixins.items():
-                await self.runtime.db.kv_put("mixins", key, mixin.model_dump(mode="json"))
+        if not stored_mixins:
+            for key, mixin in default_mixins().items():
+                await self.runtime.db.kv_insert_only("mixins", key, mixin.model_dump(mode="json"))
+            stored_mixins = await self.runtime.db.kv_all("mixins")
+        self._mixins = {key: HardwareMixin.model_validate(val) for key, val in stored_mixins.items()}
         self._publish()
 
     @action(title="Resolve profile with provenance", query=True, min_tier="read_only")

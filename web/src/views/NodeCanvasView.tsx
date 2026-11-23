@@ -87,6 +87,31 @@ export function NodeCanvasView({
   const [edgeAuthJustification, setEdgeAuthJustification] = useState("");
   const [edgeIsolation, setEdgeIsolation] = useState<"native" | "docker" | "vm" | "lxc">("native");
   const [edgeAllowedIps, setEdgeAllowedIps] = useState("10.8.0.10/32");
+  const [edgeTrunkVlans, setEdgeTrunkVlans] = useState("");
+  const [edgePoe, setEdgePoe] = useState(false);
+  const [edgeSpeedMbps, setEdgeSpeedMbps] = useState("1000");
+  const [edgeBmcChannel, setEdgeBmcChannel] = useState("lanplus");
+  const [edgeKeepaliveS, setEdgeKeepaliveS] = useState("25");
+  const [edgeHardDep, setEdgeHardDep] = useState(true);
+  const [zoomMode, setZoomMode] = useState<"fit" | "75" | "100">("100");
+  const [viewportWidth, setViewportWidth] = useState<number>(800);
+  const canvasViewportRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = canvasViewportRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      if (el.clientWidth > 0) setViewportWidth(el.clientWidth);
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== "undefined") {
+      const obs = new ResizeObserver(syncWidth);
+      obs.observe(el);
+      return () => obs.disconnect();
+    }
+    window.addEventListener("resize", syncWidth);
+    return () => window.removeEventListener("resize", syncWidth);
+  }, []);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -201,16 +226,23 @@ export function NodeCanvasView({
       .split(",")
       .map((item) => item.trim())
       .filter(Boolean);
+    const trunkVlans = edgeTrunkVlans
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => /^\d+$/.test(item))
+      .map((item) => Number.parseInt(item, 10));
+    const parsedSpeed = Number.parseInt(edgeSpeedMbps, 10);
+    const parsedKeepalive = Number.parseInt(edgeKeepaliveS, 10);
     const dataMap: Record<EdgeKind, TopologyEdge["data"]> = {
       ethernet: {
         kind: "ethernet",
         switch_port: Number.parseInt(edgeSwitchPort, 10) || 1,
         vlan_id: Number.parseInt(edgeVlanId, 10) || 1,
-        trunk_vlans: [],
-        poe: false,
-        speed_mbps: 1000,
+        trunk_vlans: trunkVlans,
+        poe: edgePoe,
+        speed_mbps: Number.isNaN(parsedSpeed) ? 1000 : parsedSpeed,
       },
-      manages_bmc: { kind: "manages_bmc", channel: "lanplus" },
+      manages_bmc: { kind: "manages_bmc", channel: edgeBmcChannel.trim() || "lanplus" },
       dns_record: {
         kind: "dns_record",
         fqdn: host,
@@ -234,10 +266,10 @@ export function NodeCanvasView({
       wireguard_peer: {
         kind: "wireguard_peer",
         allowed_ips: allowedIps.length > 0 ? allowedIps : ["10.8.0.10/32"],
-        keepalive_s: 25,
+        keepalive_s: Number.isNaN(parsedKeepalive) ? 25 : parsedKeepalive,
       },
       hosts_workload: { kind: "hosts_workload", isolation: edgeIsolation },
-      depends_on: { kind: "depends_on", hard: true },
+      depends_on: { kind: "depends_on", hard: edgeHardDep },
     };
 
     return {
@@ -261,7 +293,36 @@ export function NodeCanvasView({
     return { width: maxX + 280, height: maxY + 240 };
   }, [activeNodes]);
 
+  const canvasScale =
+    zoomMode === "100"
+      ? 1
+      : zoomMode === "75"
+        ? 0.75
+        : Math.min(1, Math.max(0.15, (viewportWidth - 40) / canvasBounds.width));
+
   const edgeGeometries = useMemo(() => {
+    const socketOffsetFor = (
+      node: FleetNode,
+      socketId: string,
+      direction: "in" | "out",
+    ): number => {
+      const drv = driverMap.get(node.config.kind);
+      const socks = (drv?.sockets ?? []).filter((sock) => sock.direction === direction);
+      const sockIndex = socks.findIndex((sock) => sock.id === socketId);
+      if (sockIndex < 0) return 38;
+      return 62 + sockIndex * 18;
+    };
+    const labelForEdge = (edge: TopologyEdge): string => {
+      const data = edge.data;
+      if (data.kind === "ethernet") return `P${data.switch_port} · V${data.vlan_id}`;
+      if (data.kind === "http_upstream") return data.hostname;
+      if (data.kind === "dns_record") return `${data.record_type} ${data.fqdn}`;
+      if (data.kind === "auth_policy") return `auth:${data.policy}`;
+      if (data.kind === "hosts_workload") return `hosts:${data.isolation}`;
+      if (data.kind === "manages_bmc") return `bmc:${data.channel}`;
+      if (data.kind === "wireguard_peer") return data.allowed_ips[0] ?? "wireguard";
+      return data.hard ? "depends:hard" : "depends:soft";
+    };
     const pairBuckets = new Map<string, TopologyEdge[]>();
     for (const edge of visibleEdges) {
       const pairKey =
@@ -282,9 +343,11 @@ export function NodeCanvasView({
           : `${edge.target_node}::${edge.source_node}`;
       const siblings = pairBuckets.get(pairKey) ?? [edge];
       const idx = siblings.indexOf(edge);
-      const offset = (idx - (siblings.length - 1) / 2) * 20;
+      const offset = (idx - (siblings.length - 1) / 2) * 14;
       const srcPos = src.canvas_pos ?? { x: 0, y: 0 };
       const dstPos = dst.canvas_pos ?? { x: 0, y: 0 };
+      const srcSockY = socketOffsetFor(src, edge.source_socket, "out");
+      const dstSockY = socketOffsetFor(dst, edge.target_socket, "in");
       const cardWidth = 208;
       let path: string;
       let labelX: number;
@@ -292,35 +355,37 @@ export function NodeCanvasView({
 
       if (dstPos.x >= srcPos.x + cardWidth + 12) {
         const x1 = srcPos.x + cardWidth;
-        const y1 = srcPos.y + 38 + offset;
+        const y1 = srcPos.y + srcSockY + offset;
         const x2 = dstPos.x;
-        const y2 = dstPos.y + 38 + offset;
+        const y2 = dstPos.y + dstSockY + offset;
         const mx = (x1 + x2) / 2;
         path = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
         labelX = mx;
-        labelY = (y1 + y2) / 2 - 5;
+        labelY = (y1 + y2) / 2;
       } else if (srcPos.x >= dstPos.x + cardWidth + 12) {
         const x1 = srcPos.x;
-        const y1 = srcPos.y + 38 + offset;
+        const y1 = srcPos.y + srcSockY + offset;
         const x2 = dstPos.x + cardWidth;
-        const y2 = dstPos.y + 38 + offset;
+        const y2 = dstPos.y + dstSockY + offset;
         const mx = (x1 + x2) / 2;
         path = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
         labelX = mx;
-        labelY = (y1 + y2) / 2 - 5;
+        labelY = (y1 + y2) / 2;
       } else {
         const x1 = srcPos.x + cardWidth;
-        const y1 = srcPos.y + 38;
+        const y1 = srcPos.y + srcSockY;
         const x2 = dstPos.x + cardWidth;
-        const y2 = dstPos.y + 38;
+        const y2 = dstPos.y + dstSockY;
         const bowX = Math.max(x1, x2) + 52 + idx * 24;
         path = `M ${x1} ${y1} C ${bowX} ${y1}, ${bowX} ${y2}, ${x2} ${y2}`;
         labelX = bowX + 6;
         labelY = (y1 + y2) / 2;
       }
-      return [{ edge, path, labelX, labelY }];
+      const label = labelForEdge(edge);
+      const pillWidth = Math.max(48, label.length * 6.8 + 12);
+      return [{ edge, path, labelX, labelY, label, pillWidth }];
     });
-  }, [visibleEdges, nodeMap]);
+  }, [visibleEdges, nodeMap, driverMap]);
 
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-4">
@@ -371,89 +436,138 @@ export function NodeCanvasView({
               </button>
             ))}
           </fieldset>
+          <fieldset className="m-0 flex gap-1.5 border-0 p-0" aria-label="Canvas zoom">
+            {(
+              [
+                { id: "fit", label: "Fit" },
+                { id: "75", label: "75%" },
+                { id: "100", label: "100%" },
+              ] as const
+            ).map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                aria-pressed={zoomMode === preset.id}
+                onClick={() => setZoomMode(preset.id)}
+                className={
+                  zoomMode === preset.id
+                    ? "rounded-md border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-info-text)]"
+                    : "rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-muted)] hover:text-[var(--fleet-text)]"
+                }
+              >
+                {preset.label}
+              </button>
+            ))}
+          </fieldset>
         </div>
       </div>
 
       <div className="grid gap-4 lg:grid-cols-[1fr_22rem]">
-        <div className="relative h-[min(72vh,44rem)] min-h-[30rem] overflow-auto rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-4">
+        <div
+          ref={canvasViewportRef}
+          className="relative h-[min(72vh,44rem)] min-h-[30rem] overflow-auto rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-4"
+        >
           <div
-            className="relative"
-            style={{ width: canvasBounds.width, height: canvasBounds.height }}
+            style={{
+              width: Math.ceil(canvasBounds.width * canvasScale),
+              height: Math.ceil(canvasBounds.height * canvasScale),
+            }}
           >
-            <svg
-              aria-label="Topology edges"
-              width={canvasBounds.width}
-              height={canvasBounds.height}
-              className="pointer-events-none absolute inset-0"
+            <div
+              className="relative"
+              style={{
+                width: canvasBounds.width,
+                height: canvasBounds.height,
+                transform: canvasScale === 1 ? undefined : `scale(${canvasScale})`,
+                transformOrigin: "top left",
+              }}
             >
-              {edgeGeometries.map(({ edge, path, labelX, labelY }) => (
-                <g key={edge.id}>
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke="var(--fleet-edge-stroke)"
-                    strokeOpacity={0.65}
-                    strokeWidth={1.75}
-                  />
-                  <text
-                    x={labelX}
-                    y={labelY}
-                    textAnchor="middle"
-                    fill="var(--fleet-edge-label)"
-                    fontSize={12}
+              <svg
+                aria-label="Topology edges"
+                width={canvasBounds.width}
+                height={canvasBounds.height}
+                className="pointer-events-none absolute inset-0"
+              >
+                {edgeGeometries.map(({ edge, path, labelX, labelY, label, pillWidth }) => (
+                  <g key={edge.id}>
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke="var(--fleet-edge-stroke)"
+                      strokeOpacity={0.65}
+                      strokeWidth={1.75}
+                    />
+                    <rect
+                      x={labelX - pillWidth / 2}
+                      y={labelY - 10}
+                      width={pillWidth}
+                      height={20}
+                      rx={4}
+                      fill="var(--fleet-surface)"
+                      fillOpacity={0.92}
+                      stroke="var(--fleet-border)"
+                      strokeWidth={0.75}
+                    />
+                    <text
+                      x={labelX}
+                      y={labelY + 4}
+                      textAnchor="middle"
+                      fill="var(--fleet-edge-label)"
+                      fontSize={12}
+                    >
+                      {label}
+                    </text>
+                  </g>
+                ))}
+              </svg>
+              {activeNodes.map((node) => {
+                const active = node.id === selected?.id;
+                const drv = driverMap.get(node.config.kind);
+                const inSockets = (drv?.sockets ?? []).filter((sock) => sock.direction === "in");
+                const outSockets = (drv?.sockets ?? []).filter((sock) => sock.direction === "out");
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    onClick={() => selectNode(node)}
+                    style={{ left: node.canvas_pos?.x ?? 0, top: node.canvas_pos?.y ?? 0 }}
+                    className={
+                      active
+                        ? "absolute w-52 rounded-lg border border-sky-600 bg-[var(--fleet-surface)] p-2.5 text-left shadow-lg dark:border-sky-500"
+                        : "absolute w-52 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2.5 text-left hover:border-slate-400 dark:hover:border-zinc-600"
+                    }
                   >
-                    {edge.data.kind}
-                  </text>
-                </g>
-              ))}
-            </svg>
-            {activeNodes.map((node) => {
-              const active = node.id === selected?.id;
-              const drv = driverMap.get(node.config.kind);
-              const inSockets = (drv?.sockets ?? []).filter((sock) => sock.direction === "in");
-              const outSockets = (drv?.sockets ?? []).filter((sock) => sock.direction === "out");
-              return (
-                <button
-                  key={node.id}
-                  type="button"
-                  onClick={() => selectNode(node)}
-                  style={{ left: node.canvas_pos?.x ?? 0, top: node.canvas_pos?.y ?? 0 }}
-                  className={
-                    active
-                      ? "absolute w-52 rounded-lg border border-sky-600 bg-[var(--fleet-surface)] p-2.5 text-left shadow-lg dark:border-sky-500"
-                      : "absolute w-52 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2.5 text-left hover:border-slate-400 dark:hover:border-zinc-600"
-                  }
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="truncate text-xs font-semibold text-[var(--fleet-text)]">
-                      {node.label}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-between text-xs text-[var(--fleet-muted)]">
-                    <span className="font-mono">{node.config.kind}</span>
-                    <span>{node.lifecycle}</span>
-                  </div>
-                  {inSockets.length > 0 || outSockets.length > 0 ? (
-                    <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-xs">
-                      <div className="flex flex-col gap-0.5 text-[var(--fleet-good-text)]">
-                        {inSockets.map((sock) => (
-                          <span key={sock.id} data-socket={`in:${sock.id}`}>
-                            ● {sock.id}
-                          </span>
-                        ))}
-                      </div>
-                      <div className="flex flex-col items-end gap-0.5 text-[var(--fleet-info-text)]">
-                        {outSockets.map((sock) => (
-                          <span key={sock.id} data-socket={`out:${sock.id}`}>
-                            {sock.id} ●
-                          </span>
-                        ))}
-                      </div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-xs font-semibold text-[var(--fleet-text)]">
+                        {node.label}
+                      </span>
                     </div>
-                  ) : null}
-                </button>
-              );
-            })}
+                    <div className="mt-1 flex items-center justify-between text-xs text-[var(--fleet-muted)]">
+                      <span className="font-mono">{node.config.kind}</span>
+                      <span>{node.lifecycle}</span>
+                    </div>
+                    {inSockets.length > 0 || outSockets.length > 0 ? (
+                      <div className="mt-2 flex items-start justify-between gap-2 border-t border-[var(--fleet-border)] pt-1.5 text-xs">
+                        <div className="flex flex-col gap-0.5 text-[var(--fleet-good-text)]">
+                          {inSockets.map((sock) => (
+                            <span key={sock.id} data-socket={`in:${sock.id}`}>
+                              ● {sock.id}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="flex flex-col items-end gap-0.5 text-[var(--fleet-info-text)]">
+                          {outSockets.map((sock) => (
+                            <span key={sock.id} data-socket={`out:${sock.id}`}>
+                              {sock.id} ●
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -818,6 +932,79 @@ export function NodeCanvasView({
                   onChange={(event) => setEdgeAllowedIps(event.target.value)}
                   className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
                 />
+              ) : null}
+              {edgeKind === "ethernet" ||
+              edgeKind === "manages_bmc" ||
+              edgeKind === "wireguard_peer" ||
+              edgeKind === "depends_on" ? (
+                <details className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-muted)]">
+                  <summary className="cursor-pointer font-medium text-[var(--fleet-text)]">
+                    Advanced edge options
+                  </summary>
+                  <div className="mt-2 flex flex-col gap-1.5">
+                    {edgeKind === "ethernet" ? (
+                      <>
+                        <input
+                          type="text"
+                          aria-label="Ethernet trunk VLANs"
+                          placeholder="Trunk VLANs (e.g. 10, 20)"
+                          value={edgeTrunkVlans}
+                          onChange={(event) => setEdgeTrunkVlans(event.target.value)}
+                          className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)] placeholder:text-[var(--fleet-muted)]"
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <input
+                            type="number"
+                            aria-label="Ethernet speed Mbps"
+                            min={10}
+                            max={100000}
+                            value={edgeSpeedMbps}
+                            onChange={(event) => setEdgeSpeedMbps(event.target.value)}
+                            className="figures w-28 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                          />
+                          <label className="inline-flex items-center gap-1 text-[var(--fleet-text)]">
+                            <input
+                              type="checkbox"
+                              checked={edgePoe}
+                              onChange={(event) => setEdgePoe(event.target.checked)}
+                            />
+                            <span>PoE</span>
+                          </label>
+                        </div>
+                      </>
+                    ) : null}
+                    {edgeKind === "manages_bmc" ? (
+                      <input
+                        type="text"
+                        aria-label="BMC channel"
+                        value={edgeBmcChannel}
+                        onChange={(event) => setEdgeBmcChannel(event.target.value)}
+                        className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 font-mono text-xs text-[var(--fleet-text)]"
+                      />
+                    ) : null}
+                    {edgeKind === "wireguard_peer" ? (
+                      <input
+                        type="number"
+                        aria-label="WireGuard keepalive seconds"
+                        min={0}
+                        max={300}
+                        value={edgeKeepaliveS}
+                        onChange={(event) => setEdgeKeepaliveS(event.target.value)}
+                        className="figures rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs text-[var(--fleet-text)]"
+                      />
+                    ) : null}
+                    {edgeKind === "depends_on" ? (
+                      <label className="inline-flex items-center gap-1 text-[var(--fleet-text)]">
+                        <input
+                          type="checkbox"
+                          checked={edgeHardDep}
+                          onChange={(event) => setEdgeHardDep(event.target.checked)}
+                        />
+                        <span>Hard dependency</span>
+                      </label>
+                    ) : null}
+                  </div>
+                </details>
               ) : null}
               <button
                 type="submit"

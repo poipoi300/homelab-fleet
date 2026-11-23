@@ -2,6 +2,10 @@ import type { CSSProperties } from "react";
 import type { FleetRackSnapshot } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 
+function compactPortTarget(nodeId: string): string {
+  return nodeId.replace(/^truenas-/, "");
+}
+
 export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
@@ -151,11 +155,11 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
                       <div
                         className={
                           port.target_node_id
-                            ? "truncate text-xs text-[var(--fleet-info-text)]"
+                            ? "truncate font-mono text-xs text-[var(--fleet-info-text)]"
                             : "truncate text-xs text-[var(--fleet-muted)]"
                         }
                       >
-                        {port.target_node_id ?? "free"}
+                        {port.target_node_id ? compactPortTarget(port.target_node_id) : "free"}
                       </div>
                     </li>
                   );
@@ -168,9 +172,9 @@ export function RackMapView({ snapshot }: { snapshot: FleetRackSnapshot }) {
 
       {snapshot.off_rack_nodes.length > 0 ? (
         <div className="rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4">
-          <h3 className="text-xs font-semibold tracking-wider text-[var(--fleet-muted)] uppercase">
+          <h2 className="text-xs font-semibold tracking-wider text-[var(--fleet-muted)] uppercase">
             Off-Rack Nodes
-          </h3>
+          </h2>
           <div className="mt-2 flex flex-wrap gap-2">
             {snapshot.off_rack_nodes.map((nodeId) => (
               <code

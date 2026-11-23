@@ -103,6 +103,10 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r")"
         ),
     ),
+    (
+        "cli-secret-flag",
+        re.compile(r"(?i)(?:^|\s)--(?:password|passwd|passphrase|secret|token|api[_-]?key)(?:\s+|=)[^\s\"'`]+"),
+    ),
     ("url-auth-param", re.compile(r"(?i)[?&#](?:auth|key|sig)=[^\s&#\"']+")),
     (
         "url-encoded-secret",
@@ -124,15 +128,17 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?im)(?:^|[\s{,&?;#/])\\?[\"']?("
             r"[a-z0-9_.-]*?(?:password|passwort|passwd|passphrase|passcode|pincode|contrasena|senha|parola|"
-            r"wachtwoord|haslo|hasło|losenord|lösenord|salasana|private[_-]?key|"
-            r"priv[_-]?key|preshared[_-]?key|psk|api[_-]?key|auth[_-]?key|wifi[_-]?key|totp(?:[_-]?seed)?|"
-            r"mfa[_-]?seed|recovery[_-]?(?:codes?|key)|luks[_-]?key|unlock[_-]?key|mot[_-]?de[_-]?passe|kennwort|"
-            r"signing[_-]?key|encryption[_-]?key|hmac[_-]?key|cookie|snmp[_-]?community|"
-            r"tokens?|secret|credentials?|bearer|master[_-]?key|webpassword)"
+            r"parola[ _-]?d'?ordine|wachtwoord|haslo|hasło|losenord|lösenord|salasana|private[ _-]?key|"
+            r"priv[ _-]?key|pre[ _-]?shared[ _-]?key|psk|api[ _-]?key|auth[ _-]?key|secret[ _-]?key|"
+            r"access[ _-]?key|wifi[ _-]?key|totp(?:[ _-]?seed)?|mfa[ _-]?seed|"
+            r"recovery[ _-]?(?:codes?|key)|luks[ _-]?key|unlock[ _-]?key|mot[ _-]?de[ _-]?passe|kennwort|"
+            r"signing[ _-]?key|encryption[ _-]?key|hmac[ _-]?key|cookie|authelia[ _-]?session|"
+            r"session[ _-]?(?:id|token|cookie)|snmp[ _-]?community|"
+            r"tokens?|secret|credentials?|bearer|master[ _-]?key|webpassword)"
             r"|(?:[a-z0-9_.-]*[_.-])?(?:pass|pwd|pw|pin|mdp|community)"
             r"|(?:пароль|пapoль|パスワード|密码)"
             r")\\?[\"']?"
-            r"\s*[:=]\s*\\?[\"']?([^\s\"',}&;#\\]+)",
+            r"\s*[:=]\s*\\?[\"']?([|>][+-]?[ \t]*\r?\n[ \t]+[^\r\n]+|[^\s\"',}&;#\\]+)",
         ),
     ),
     (
@@ -555,11 +561,12 @@ def _scrub_single_form(text: str) -> str:
 
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCT_DIGITS = frozenset("01234567")
 _HTML_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#x[0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
 
 
 def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """Decode repr escapes, HTML entities, and Unicode/invisible chars while mapping each char to its original span."""
+    """Decode repr/octal/percent escapes, HTML entities, and Unicode chars while preserving original spans."""
     chars: list[str] = []
     spans: list[tuple[int, int]] = []
     n = len(text)
@@ -585,6 +592,16 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
                 cp = int(text[i + 2 : i + 10], 16)
                 decoded = chr(cp) if cp < 0x110000 else None
                 orig_end = i + 10
+            elif i + 4 <= n and all(c in _OCT_DIGITS for c in text[i + 1 : i + 4]):
+                cp = int(text[i + 1 : i + 4], 8)
+                if 0x20 <= cp <= 0x7E:
+                    decoded = chr(cp)
+                    orig_end = i + 4
+        elif ch == "%" and i + 3 <= n and all(c in _HEX_DIGITS for c in text[i + 1 : i + 3]):
+            cp = int(text[i + 1 : i + 3], 16)
+            if 0x20 <= cp <= 0x7E:
+                decoded = chr(cp)
+                orig_end = i + 3
         elif ch == "&":
             entity_match = _HTML_ENTITY_RE.match(text, i)
             if entity_match is not None:
@@ -593,6 +610,13 @@ def _build_shadow_view(text: str) -> tuple[str, list[tuple[int, int]]]:
                 if unescaped != raw_entity:
                     decoded = unescaped
                     orig_end = entity_match.end()
+                    if decoded == "&":
+                        nested = _HTML_ENTITY_RE.match("&" + text[orig_end:])
+                        if nested is not None:
+                            nested_val = html.unescape(nested.group(0))
+                            if nested_val != nested.group(0):
+                                decoded = nested_val
+                                orig_end = orig_end + nested.end() - 1
         if decoded is None:
             decoded = ch
         folded = " " if len(decoded) == 1 and ord(decoded) < 0x20 else _fold_unicode(decoded)

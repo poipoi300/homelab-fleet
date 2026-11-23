@@ -122,7 +122,8 @@ class Database:
 
     @classmethod
     async def open(cls, path: Path) -> Database:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.chmod(0o700)
         connection = await aiosqlite.connect(path, isolation_level=None)
         connection.row_factory = sqlite3.Row
         read_connection: aiosqlite.Connection | None = None
@@ -136,6 +137,9 @@ class Database:
             await read_connection.execute("PRAGMA busy_timeout=5000")
             database = cls(connection, read_connection, path)
             await database._migrate()
+            for db_file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+                if db_file.exists():
+                    db_file.chmod(0o600)
         except BaseException:
             if read_connection is not None:
                 await read_connection.close()

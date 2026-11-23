@@ -681,13 +681,13 @@ def build_usb_bundle(
             '  touch "/var/lib/systemd/linger/${SSH_USER}"\n'
             "fi\n"
             f"{tls_pin_check}"
-            "ENROLL_PAYLOAD=$(python3 -c "
+            "python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
             'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"], '
-            '"wireguard_public_key": sys.argv[3]}))\' "$ENROLLMENT_FILE" "$NODE_ID" "$WG_PUBKEY")\n'
-            'curl -fsSL ${CURL_TLS_ARGS[@]+"${CURL_TLS_ARGS[@]}"} -X POST "${HUB_URL}/api/enroll" \\\n'
+            '"wireguard_public_key": sys.argv[3]}))\' "$ENROLLMENT_FILE" "$NODE_ID" "$WG_PUBKEY" '
+            '| curl -fsSL ${CURL_TLS_ARGS[@]+"${CURL_TLS_ARGS[@]}"} -X POST "${HUB_URL}/api/enroll" \\\n'
             '  -H "content-type: application/json" \\\n'
-            '  -d "$ENROLL_PAYLOAD"\n'
+            "  --data-binary @-\n"
             'shred -u "$ENROLLMENT_FILE" 2>/dev/null || rm -f "$ENROLLMENT_FILE"\n'
         )
 
@@ -841,9 +841,10 @@ def build_usb_bundle(
             'print("\\n".join(s.get("ssh_authorized_keys", [])))\' "$SEED_FILE")\n'
             'ADMIN_UID=""\n'
             'if [[ -n "$SSH_KEYS" ]]; then\n'
-            '  ADMIN_UID=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\' '
-            "| python3 -c 'import json,sys; rows=json.load(sys.stdin); "
-            'print(rows[0]["id"] if rows else "")\')\n'
+            '  USER_QUERY_JSON=$(midclt call user.query \'[["username","in",["truenas_admin","admin"]]]\')\n'
+            "  ADMIN_UID=$(python3 -c 'import json,sys; rows=json.loads(sys.argv[1]); "
+            'by_name={r.get("username"): r["id"] for r in rows if isinstance(r, dict) and "id" in r}; '
+            'print(by_name.get("truenas_admin", by_name.get("admin", "")))\' "$USER_QUERY_JSON")\n'
             '  if [[ -z "$ADMIN_UID" ]]; then\n'
             '    echo "Failed to resolve TrueNAS admin user for SSH key installation" >&2\n'
             "    exit 1\n"
@@ -859,13 +860,13 @@ def build_usb_bundle(
             '  midclt call user.update "$ADMIN_UID" "$SSH_PAYLOAD" >/dev/null\n'
             "fi\n"
             f"{tls_pin_check}"
-            "ENROLL_PAYLOAD=$(python3 -c "
+            "python3 -c "
             "'import json,sys; d=json.load(open(sys.argv[1])); "
             'print(json.dumps({"node_id": sys.argv[2], "one_time_token": d["one_time_token"]}))\' '
-            '"$ENROLLMENT_FILE" "$NODE_ID")\n'
-            'curl -fsSL ${CURL_TLS_ARGS[@]+"${CURL_TLS_ARGS[@]}"} -X POST "${HUB_URL}/api/enroll" \\\n'
+            '"$ENROLLMENT_FILE" "$NODE_ID" '
+            '| curl -fsSL ${CURL_TLS_ARGS[@]+"${CURL_TLS_ARGS[@]}"} -X POST "${HUB_URL}/api/enroll" \\\n'
             '  -H "content-type: application/json" \\\n'
-            '  -d "$ENROLL_PAYLOAD"\n'
+            "  --data-binary @-\n"
             'rm -f "$ENROLLMENT_FILE"\n'
             'echo "Enrolled TrueNAS SCALE blade ${BLADE_HOSTNAME} (${MGMT_IP})."\n'
         )

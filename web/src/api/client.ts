@@ -25,6 +25,8 @@ export type NodeProfile = components["schemas"]["NodeProfile"];
 export type HardwareMixin = components["schemas"]["HardwareMixin"];
 export type ResolvedProfile = components["schemas"]["ResolvedProfile"];
 export type ProvisioningBundle = components["schemas"]["ProvisioningBundle"];
+export type AuditEntry = components["schemas"]["AuditEntry"];
+export type AuditState = components["schemas"]["AuditState"];
 
 export type StreamMessage = HelloMessage | StateMessage | EventMessage;
 export type FleetStates = Record<string, { rev: number; state: Record<string, unknown> }>;

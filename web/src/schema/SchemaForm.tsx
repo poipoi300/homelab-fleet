@@ -96,9 +96,11 @@ function ArrayFieldControl({
 }) {
   const serialized = Array.isArray(value) ? value.map(String).join(", ") : "";
   const [draft, setDraft] = useState(serialized);
+  const [invalidNote, setInvalidNote] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(serialized);
+    setInvalidNote(null);
   }, [serialized]);
 
   const commit = (text: string) => {
@@ -108,39 +110,58 @@ function ArrayFieldControl({
       .map((part) => part.trim())
       .filter(Boolean);
     if (itemType === "integer") {
+      const invalid = rawParts.filter((part) => !/^-?\d+$/.test(part));
       const nums = rawParts
         .filter((part) => /^-?\d+$/.test(part))
         .map((part) => Number.parseInt(part, 10));
+      setInvalidNote(
+        invalid.length > 0 ? `Ignored non-integer values: ${invalid.join(", ")}` : null,
+      );
       setDraft(nums.join(", "));
       onChange(nums);
       return;
     }
     if (itemType === "number") {
+      const invalid = rawParts.filter((part) => Number.isNaN(Number(part)));
       const nums = rawParts.map(Number).filter((num) => !Number.isNaN(num));
+      setInvalidNote(
+        invalid.length > 0 ? `Ignored non-numeric values: ${invalid.join(", ")}` : null,
+      );
       setDraft(nums.join(", "));
       onChange(nums);
       return;
     }
+    setInvalidNote(null);
     setDraft(rawParts.join(", "));
     onChange(rawParts);
   };
 
   return (
-    <input
-      id={id}
-      type="text"
-      value={draft}
-      placeholder={field.ui.placeholder ?? "comma-separated values"}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={(event) => commit(event.target.value)}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          commit(draft);
-        }
-      }}
-      className={INPUT_CLASS}
-    />
+    <div className="flex flex-col gap-1">
+      <input
+        id={id}
+        type="text"
+        value={draft}
+        placeholder={field.ui.placeholder ?? "comma-separated values"}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          if (invalidNote) setInvalidNote(null);
+        }}
+        onBlur={(event) => commit(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            commit(draft);
+          }
+        }}
+        className={INPUT_CLASS}
+      />
+      {invalidNote ? (
+        <span role="status" className="text-xs text-[var(--fleet-warn-text)]">
+          {invalidNote}
+        </span>
+      ) : null}
+    </div>
   );
 }
 

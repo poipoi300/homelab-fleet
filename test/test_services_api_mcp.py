@@ -3866,3 +3866,135 @@ def test_origin_guard_requires_direct_origin_host_match_and_bool_schema_version_
         TopologyService._validate_stored_graph({"schema_version": True, "revision": 1, "racks": [], "nodes": []})
     with pytest.raises(RuntimeError, match="unsupported draft topology schema_version"):
         TopologyService._validate_stored_draft({"graph": {"schema_version": True}})
+
+
+def test_inventory_scan_handles_split_component_secret_paths_and_symlink_manifests(tmp_path: Path) -> None:
+    """Split-component secret paths and symlinked manifests never abort inventory discovery or leak secrets."""
+    scan_root = tmp_path / "split-root"
+    valid_dir = scan_root / "good"
+    split_secret_dir = scan_root / "pass=" / "Hunter2-S3cret"
+    symlink_dir = scan_root / "linked"
+    external_manifest = tmp_path / "outside.toml"
+    for folder in (valid_dir, split_secret_dir, symlink_dir):
+        folder.mkdir(parents=True)
+
+    valid_toml = (
+        'schema = 1\n[project]\nid = "goodapp"\nname = "Good"\n'
+        '[[services]]\nid = "web"\nlabel = "Web"\nport = { policy = "pinned", port = 9944 }\n'
+    )
+    (valid_dir / "forge.project.toml").write_text(valid_toml, encoding="utf-8")
+    (split_secret_dir / "forge.project.toml").write_text(
+        'schema = 1\n[project]\nid = "splitapp"\nname = "Split"\n'
+        '[[services]]\nid = "api"\nlabel = "API"\nport = { policy = "pinned", port = 9945 }\n',
+        encoding="utf-8",
+    )
+    external_manifest.write_text(valid_toml, encoding="utf-8")
+    (symlink_dir / "forge.project.toml").symlink_to(external_manifest)
+
+    app = build_app(paths=DataPaths(tmp_path / "inv-split"), static_dir=Path("/nonexistent"))
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        assert (
+            client.put(
+                "/api/services/inventory/config",
+                json={"local_host_node_id": "workstation-1", "forge_scan_roots": [str(scan_root)]},
+            ).status_code
+            == 200
+        )
+        scan_resp = client.post("/api/services/inventory/actions/scan", json={})
+        assert scan_resp.status_code == 200
+        assert "Hunter2-S3cret" not in scan_resp.text
+        body = scan_resp.json()
+        ids = {svc["suggested_id"] for svc in body["discovered_services"]}
+        assert "goodapp-web" in ids
+        assert any("symlinked manifest" in w for w in body["scan_warnings"])
+
+
+def test_cli_apply_accepts_env_and_stdin_tokens_and_db_uses_owner_only_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SQLite data dirs/files use 0700/0600 permissions, and CLI apply reads approval tokens via env or stdin."""
+    import io
+    import stat
+
+    from homelab_fleet.cli import main
+
+    data_dir = tmp_path / "secure-cli"
+
+    async def _prep_draft(draft_id: str, new_port: int) -> tuple[str, str]:
+        rt = build_runtime(DataPaths(data_dir))
+        await rt.start()
+        try:
+            topo = rt.services["topology"]
+            assert isinstance(topo, TopologyService)
+            brain = topo.committed.node_map()["brain-1"]
+            assert isinstance(brain.config, LinuxHostConfig)
+            await topo.create_draft(CreateDraftInput(draft_id=draft_id, title="SSH port edit", source="cli"))
+            updated = await topo.upsert_node(
+                UpsertNodeInput(
+                    draft_id=draft_id,
+                    node=brain.model_copy(update={"config": brain.config.model_copy(update={"ssh_port": new_port})}),
+                )
+            )
+            return updated.draft_id, updated.topology_hash
+        finally:
+            await rt.stop()
+
+    # 1. Mint and apply via HOMELAB_FLEET_APPROVAL_TOKEN env var
+    d1, h1 = asyncio.run(_prep_draft("env-apply", 2222))
+    assert (stat.S_IMODE(data_dir.stat().st_mode) & 0o077) == 0
+    assert (stat.S_IMODE((data_dir / "fleet.sqlite").stat().st_mode) & 0o077) == 0
+
+    assert main(["--data-dir", str(data_dir), "approve", "--draft-id", d1, "--topology-hash", h1]) == 0
+    tok1 = json.loads(capsys.readouterr().out)["approval_token"]
+    monkeypatch.setenv("HOMELAB_FLEET_APPROVAL_TOKEN", tok1)
+    assert main(["--data-dir", str(data_dir), "apply", "--draft-id", d1, "--topology-hash", h1]) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["new_revision"] == 2
+    monkeypatch.delenv("HOMELAB_FLEET_APPROVAL_TOKEN", raising=False)
+
+    # 2. Mint and apply via --approval-token - (stdin)
+    d2, h2 = asyncio.run(_prep_draft("stdin-apply", 2223))
+    assert main(["--data-dir", str(data_dir), "approve", "--draft-id", d2, "--topology-hash", h2]) == 0
+    tok2 = json.loads(capsys.readouterr().out)["approval_token"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(tok2 + "\n"))
+    assert (
+        main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "apply",
+                "--draft-id",
+                d2,
+                "--topology-hash",
+                h2,
+                "--approval-token",
+                "-",
+            ]
+        )
+        == 0
+    )
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["new_revision"] == 3
+
+
+async def test_mcp_rejects_spaced_multiword_secret_in_edge_justification(tmp_path: Path) -> None:
+    """MCP edge upsert rejects multi-word spaced secrets like 'api key: <val>' before persisting to SQLite."""
+    rt = build_runtime(DataPaths(tmp_path / "mcp-multiword"))
+    await rt.start()
+    try:
+        topo = rt.services["topology"]
+        assert isinstance(topo, TopologyService)
+        mcp = FleetMcpServer(rt, tier="plan_only", actor="agent-sec")
+        await mcp.call_tool("topology__create_draft", {"draft_id": "edge-secret", "title": "Edge edit"})
+        bypass_edge = next(e for e in topo.committed.edges if e.id == "auth-vault-bypass")
+        tainted_edge = bypass_edge.model_dump(mode="json")
+        assert isinstance(tainted_edge["data"], dict)
+        tainted_edge["data"]["justification"] = "Bitwarden native clients; api key: Hunter2S3cretXyz"
+        with pytest.raises(ActionError) as err:
+            await mcp.call_tool("topology__upsert_edge", {"draft_id": "edge-secret", "edge": tainted_edge})
+        assert err.value.status == 422
+        assert "Hunter2S3cretXyz" not in err.value.message
+        raw_sqlite = (tmp_path / "mcp-multiword" / "fleet.sqlite").read_bytes()
+        assert b"Hunter2S3cretXyz" not in raw_sqlite
+    finally:
+        await rt.stop()

@@ -3208,3 +3208,133 @@ def test_topology_graph_rejects_boolean_schema_version_and_planner_emits_key_lev
     assert [(c.field, c.before, c.after) for c in sw_steps[0].changes] == [
         ("config.vlans", [1, 10, 20], [1, 10, 20, 30])
     ]
+
+
+def test_secret_scanner_blocks_multiword_keys_percent_octal_double_entities_cli_flags_and_yaml_blocks() -> None:
+    """Multi-word spaced keys, %XX/octal/nested HTML encodings, CLI --password flags, and YAML blocks are caught."""
+    from homelab_fleet.domain.secrets import find_secret_violation, scrub_secrets_in_text
+
+    samples = (
+        ("api key: Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("API Key = Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("auth key: Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("pre-shared key: Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("secret key: Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("access key: Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("parola d'ordine: Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("authelia_session=Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("%70assword=Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("pwd%3DHunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("password\\075Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("password&amp;#61;Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("tool --password Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+        ("password: |\n  Hunter2S3cretXyz", "Hunter2S3cretXyz"),
+    )
+    for sample, secret_value in samples:
+        assert find_secret_violation(sample) is not None, f"ingress missed {sample!r}"
+        scrubbed = scrub_secrets_in_text(sample)
+        assert secret_value not in scrubbed and "[REDACTED]" in scrubbed, f"egress leaked {sample!r} -> {scrubbed!r}"
+
+
+def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin(tmp_path: Path) -> None:
+    """register-blade.sh prefers truenas_admin over admin, fails cleanly on midclt error, and uses curl stdin."""
+    import subprocess
+
+    base = default_topology()
+    blade = base.node_map()["truenas-r1-c2"]
+    resolved_blade = resolve_profile(
+        "blade-truenas-scale",
+        default_profiles(),
+        default_mixins(),
+        params=blade.params,
+        defaults=node_kind_defaults("truenas_blade"),
+        expected_kind="truenas_blade",
+    )
+    bundle = build_usb_bundle(
+        blade,
+        resolved_blade,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-admin-pref",
+            node_id=blade.id,
+            hub_url="http://127.0.0.1:18789",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="enr_tok_" + "D" * 32,
+        ),
+    )
+    reg_sh = bundle.files["bootstrap/register-blade.sh"]
+    assert "--data-binary @-" in reg_sh
+    assert '-d "$ENROLL_PAYLOAD"' not in reg_sh
+
+    # Also verify Ubuntu install.sh pipes enrollment payload via stdin
+    hub = base.node_map()["brain-1"]
+    resolved_hub = resolve_profile(
+        "ubuntu-server-base",
+        default_profiles(),
+        default_mixins(),
+        overrides=hub.overrides,
+        defaults=node_kind_defaults("linux_host"),
+        expected_kind="linux_host",
+    )
+    hub_bundle = build_usb_bundle(
+        hub,
+        resolved_hub,
+        BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA),
+        EnrollmentTicket(
+            token_id="enr-hub-stdin",
+            node_id=hub.id,
+            hub_url="http://127.0.0.1:18789",
+            hub_cert_sha256=DUMMY_SHA,
+            expires_at=9999999999.0,
+            one_time_token="enr_tok_" + "E" * 32,
+        ),
+    )
+    assert "--data-binary @-" in hub_bundle.files["bootstrap/install.sh"]
+    assert '-d "$ENROLL_PAYLOAD"' not in hub_bundle.files["bootstrap/install.sh"]
+
+    # Live stub test 1: legacy admin listed before truenas_admin -> must update UID 300, not UID 1
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "bootstrap").mkdir(parents=True)
+    for rel, content in bundle.files.items():
+        (bundle_dir / rel).write_text(content, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uid_log = tmp_path / "updated-uid.txt"
+    curl_stdin_log = tmp_path / "curl-stdin.txt"
+    midclt_stub = bin_dir / "midclt"
+    midclt_stub.write_text(
+        f"#!/usr/bin/env bash\n"
+        f'if [[ "$2" == "user.query" ]]; then '
+        f'echo \'[{{"username":"admin","id":1}},{{"username":"truenas_admin","id":300}}]\'; exit 0; fi\n'
+        f'if [[ "$2" == "user.update" ]]; then echo "$3" > "{uid_log}"; exit 0; fi\n'
+        f"exit 0\n",
+        encoding="utf-8",
+    )
+    midclt_stub.chmod(0o755)
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(f'#!/usr/bin/env bash\ncat > "{curl_stdin_log}"\nexit 0\n', encoding="utf-8")
+    curl_stub.chmod(0o755)
+    res_ok = subprocess.run(
+        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert uid_log.read_text(encoding="utf-8").strip() == "300"
+    assert ("enr_tok_" + "D" * 32) in curl_stdin_log.read_text(encoding="utf-8")
+
+    # Live stub test 2: failing midclt user.query exits non-zero WITHOUT Python traceback
+    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
+    midclt_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    res_fail = subprocess.run(
+        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fail.returncode != 0
+    assert "Traceback" not in res_fail.stderr
