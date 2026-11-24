@@ -812,6 +812,8 @@ async def test_ipv6_forge_discovery_and_runtime_ops_regressions(
             await dash1.toggle_service(ToggleServiceInput(node_id="planned-app", enabled=False))
         assert planned_toggle_err.value.status == 409
         assert topo1.committed.revision == rev_before
+        # Restore local_host_node_id after earlier missing-host scan test so local workstation-1 quick-toggle succeeds
+        await inv.update_config(InventoryConfig(local_host_node_id="workstation-1"))
         # Live toggle commits directly without leaving any temporary toggle-* drafts; stale commit_direct 409s
         await dash1.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
         assert not any(d.draft_id.startswith("toggle-") for d in topo1.state.drafts)

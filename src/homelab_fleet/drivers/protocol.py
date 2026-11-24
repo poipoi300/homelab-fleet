@@ -162,6 +162,19 @@ def _default_http_client(timeout_s: float, verify_tls: bool) -> httpx.AsyncClien
     return httpx.AsyncClient(timeout=timeout_s, verify=verify_tls, follow_redirects=False)
 
 
+def host_identity_matches(host_node: FleetNode | None, observed_hostname: str | None) -> bool:
+    """Verify the running machine's observed hostname matches the target topology host node (fails closed)."""
+    if host_node is None or not observed_hostname or not observed_hostname.strip():
+        return False
+    obs = observed_hostname.strip().rstrip(".").lower()
+    obs_short = obs.split(".", 1)[0]
+    expected_raw = getattr(host_node.config, "hostname", None)
+    if isinstance(expected_raw, str) and expected_raw.strip():
+        exp = expected_raw.strip().rstrip(".").lower()
+        return obs == exp or obs_short == exp.split(".", 1)[0]
+    return obs_short == host_node.id.lower()
+
+
 @dataclass
 class DriverContext:
     """Runtime dependencies injected into live drivers (supports full mock/loopback testing)."""
@@ -173,6 +186,8 @@ class DriverContext:
     timeout_s: float = 10.0
     verify_tls: bool = True
     enrolled_wg_pubkeys: Mapping[str, str] = field(default_factory=dict)
+    local_host_node_id: str | None = None
+    observed_hostname: str | None = None
 
     def http_client(self, *, verify_tls: bool | None = None) -> httpx.AsyncClient:
         return self.http_client_factory(self.timeout_s, self.verify_tls if verify_tls is None else verify_tls)

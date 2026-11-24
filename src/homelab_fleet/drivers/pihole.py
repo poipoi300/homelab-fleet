@@ -57,6 +57,66 @@ def desired_dns_records(node: FleetNode, graph: TopologyGraph) -> tuple[list[str
     return hosts, cnames
 
 
+def _normalize_fqdn(raw: str) -> str:
+    return raw.strip().rstrip(".").lower()
+
+
+def _host_entry_fqdns(entry: str) -> list[str]:
+    parts = entry.split()
+    return [_normalize_fqdn(name) for name in parts[1:]] if len(parts) >= 2 else []
+
+
+def _host_entry_is_owned(entry: str, owned_host_fqdns: set[str]) -> bool:
+    fqdns = _host_entry_fqdns(entry)
+    return bool(fqdns) and all(name in owned_host_fqdns for name in fqdns)
+
+
+def _cname_entry_fqdn(entry: str) -> str | None:
+    head, sep, _ = entry.partition(",")
+    return _normalize_fqdn(head) if sep and head.strip() else None
+
+
+def owned_dns_fqdns(node_id: str, *graphs: TopologyGraph) -> tuple[set[str], set[str]]:
+    """Return `(owned_host_fqdns, owned_cname_fqdns)` modeled as `dns_record` edges from `node_id` across `graphs`."""
+    host_fqdns: set[str] = set()
+    cname_fqdns: set[str] = set()
+    for graph in graphs:
+        for edge in graph.edges:
+            if edge.source_node != node_id or not isinstance(edge.data, DnsRecordEdgeData):
+                continue
+            fqdn = _normalize_fqdn(edge.data.fqdn)
+            if edge.data.record_type in {"A", "AAAA"}:
+                host_fqdns.add(fqdn)
+            elif edge.data.record_type == "CNAME":
+                cname_fqdns.add(fqdn)
+    return host_fqdns, cname_fqdns
+
+
+def _step_change_dns_fqdns(step: PlanStep) -> tuple[set[str], set[str]]:
+    """Extract `dns_record` FQDNs touched by `step.changes` so rollbacks clean up newly added records safely."""
+    host_fqdns: set[str] = set()
+    cname_fqdns: set[str] = set()
+    for change in step.changes:
+        if not change.field.startswith("edge:"):
+            continue
+        for side in (change.before, change.after):
+            if not isinstance(side, dict):
+                continue
+            data = side.get("data")
+            if not isinstance(data, dict) or data.get("kind") != "dns_record":
+                continue
+            fqdn = data.get("fqdn")
+            rec_type = data.get("record_type")
+            if not isinstance(fqdn, str) or not fqdn.strip():
+                continue
+            norm = _normalize_fqdn(fqdn)
+            if rec_type in {"A", "AAAA"}:
+                host_fqdns.add(norm)
+            elif rec_type == "CNAME":
+                cname_fqdns.add(norm)
+    return host_fqdns, cname_fqdns
+
+
 def _extract_dns_list(payload: object, key: str) -> list[str]:
     if not isinstance(payload, dict):
         return []
@@ -271,6 +331,9 @@ class PiholeDriver:
         desired_hosts: list[str],
         desired_cnames: list[str],
         ctx: DriverContext,
+        *,
+        owned_host_fqdns: set[str],
+        owned_cname_fqdns: set[str],
     ) -> list[str]:
         base = _pihole_base_url(node, cfg)
         changes: list[str] = []
@@ -290,6 +353,8 @@ class PiholeDriver:
                             raise DriverError(f"Pi-hole PUT host failed (HTTP {resp.status_code})")
                         changes.append(f"+A {entry}")
                     for entry in sorted(cur_hosts - set(desired_hosts)):
+                        if not _host_entry_is_owned(entry, owned_host_fqdns):
+                            continue
                         resp = await client.delete(
                             f"{base}/api/config/dns/hosts/{quote(entry, safe='')}", headers=headers
                         )
@@ -304,6 +369,9 @@ class PiholeDriver:
                             raise DriverError(f"Pi-hole PUT CNAME failed (HTTP {resp.status_code})")
                         changes.append(f"+CNAME {entry}")
                     for entry in sorted(cur_cnames - set(desired_cnames)):
+                        fqdn = _cname_entry_fqdn(entry)
+                        if fqdn is None or fqdn not in owned_cname_fqdns:
+                            continue
                         resp = await client.delete(
                             f"{base}/api/config/dns/cnameRecords/{quote(entry, safe='')}", headers=headers
                         )
@@ -319,7 +387,7 @@ class PiholeDriver:
     async def apply_step(
         self,
         step: PlanStep,
-        _before_graph: TopologyGraph,
+        before_graph: TopologyGraph,
         after_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome:
@@ -333,8 +401,17 @@ class PiholeDriver:
                 detail="Pi-hole node removed or non-Pi-hole target",
             )
         hosts, cnames = desired_dns_records(node, after_graph)
+        owned_hosts, owned_cnames = owned_dns_fqdns(node.id, before_graph, after_graph)
         try:
-            changes = await self._reconcile_records(node, node.config, hosts, cnames, ctx)
+            changes = await self._reconcile_records(
+                node,
+                node.config,
+                hosts,
+                cnames,
+                ctx,
+                owned_host_fqdns=owned_hosts,
+                owned_cname_fqdns=owned_cnames,
+            )
         except httpx.HTTPError as error:
             raise DriverError(f"Pi-hole apply failed: {type(error).__name__}", retryable=True) from error
         duration_ms = int((time.perf_counter() - started) * 1000)
@@ -363,11 +440,31 @@ class PiholeDriver:
                 status="skipped",
                 detail="Pi-hole node absent in before_graph",
             )
+        owned_hosts, owned_cnames = owned_dns_fqdns(node.id, before_graph)
+        step_hosts, step_cnames = _step_change_dns_fqdns(step)
+        owned_hosts |= step_hosts
+        owned_cnames |= step_cnames
         raw_hosts = snapshot.payload.get("hosts", [])
         raw_cnames = snapshot.payload.get("cnameRecords", [])
-        hosts = [str(item) for item in raw_hosts] if isinstance(raw_hosts, list) else []
-        cnames = [str(item) for item in raw_cnames] if isinstance(raw_cnames, list) else []
-        changes = await self._reconcile_records(node, node.config, hosts, cnames, ctx)
+        hosts = [
+            str(item)
+            for item in (raw_hosts if isinstance(raw_hosts, list) else [])
+            if _host_entry_is_owned(str(item), owned_hosts)
+        ]
+        cnames = [
+            str(item)
+            for item in (raw_cnames if isinstance(raw_cnames, list) else [])
+            if _cname_entry_fqdn(str(item)) in owned_cnames
+        ]
+        changes = await self._reconcile_records(
+            node,
+            node.config,
+            hosts,
+            cnames,
+            ctx,
+            owned_host_fqdns=owned_hosts,
+            owned_cname_fqdns=owned_cnames,
+        )
         duration_ms = int((time.perf_counter() - started) * 1000)
         return StepOutcome(
             step_id=step.step_id,

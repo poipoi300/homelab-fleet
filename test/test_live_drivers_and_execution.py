@@ -233,9 +233,11 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     assert any("vault.home.arpa" in item for item in desired_h)
     step_ph = _step("step-pihole", "pihole-1", "pihole_dns")
     out_ph = await pihole_drv.apply_step(step_ph, pihole_graph, pihole_graph, pihole_ctx)
-    assert out_ph.status == "ok" and "192.168.2.99 stale.home.arpa" not in pihole_hosts
+    # B6: Unmanaged Pi-hole records (not in before_graph U after_graph) MUST be preserved!
+    assert out_ph.status == "ok" and "192.168.2.99 stale.home.arpa" in pihole_hosts
+    assert any("vault.home.arpa" in entry for entry in pihole_hosts)
     rb_ph = await pihole_drv.rollback_step(step_ph, pihole_snap, pihole_graph, pihole_ctx)
-    assert rb_ph.status == "rolled_back" and pihole_hosts == ["192.168.2.99 stale.home.arpa"]
+    assert rb_ph.status == "rolled_back" and "192.168.2.99 stale.home.arpa" in pihole_hosts
 
     # 2. UniFi switch driver: observe, snapshot, PUT port_overrides, and rollback
     sw_overrides: list[dict[str, Any]] = [{"port_idx": 1, "native_vlan": 1}]
@@ -430,11 +432,13 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     assert (await wg_drv.apply_step(step_wg, graph, wg_graph, wg_ctx)).status == "ok"
     assert (await wg_drv.rollback_step(step_wg, wg_snap, graph, wg_ctx)).status == "rolled_back"
 
-    # 6. AppService driver: HTTP probe + systemd/compose toggle + rollback
+    # 6. AppService driver: HTTP probe + local systemd/compose toggle + rollback (B4 local-host guard)
     app_runner = _RecordingCommandRunner()
     app_ctx = DriverContext(
         cmd=app_runner,
         http_client_factory=_mock_client_factory(lambda _req: httpx.Response(200, text="ok")),
+        local_host_node_id="workstation-1",
+        observed_hostname="workstation-1.home.arpa",
     )
     st_orig = nodes["sillytavern-app"]
     assert isinstance(st_orig.config, AppServiceConfig)
@@ -466,7 +470,7 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     assert (await app_drv.rollback_step(step_app, app_snap, st_graph, app_ctx)).changes == [
         "systemctl:start:sillytavern.service"
     ]
-    # Also verify docker compose runtime path
+    # Also verify docker compose runtime path on matching local host (and refusal when host != local_host_node_id)
     bw_orig = nodes["bitwarden-app"]
     assert isinstance(bw_orig.config, AppServiceConfig)
     bw_node = bw_orig.model_copy(
@@ -481,7 +485,10 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
         edges=graph.edges,
     )
     step_bw = _step("step-bw", bw_node.id, "app_service", "stop")
-    assert (await app_drv.apply_step(step_bw, graph, bw_graph, app_ctx)).changes == ["compose:stop:vaultwarden"]
+    with pytest.raises(DriverError, match="remote host"):
+        await app_drv.apply_step(step_bw, graph, bw_graph, app_ctx)
+    brain_local_ctx = DriverContext(cmd=app_runner, local_host_node_id="brain-1", observed_hostname="brain-1")
+    assert (await app_drv.apply_step(step_bw, graph, bw_graph, brain_local_ctx)).changes == ["compose:stop:vaultwarden"]
 
 
 async def test_truenas_websocket_jsonrpc_driver_observe_apply_and_rollback() -> None:
@@ -983,6 +990,14 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(500)
 
+    old_cname_edge = TopologyEdge(
+        id="dns-cname-old",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="brain-1",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="old.home.arpa", record_type="CNAME"),
+    )
     cname_edge = TopologyEdge(
         id="dns-cname-1",
         source_node="pihole-1",
@@ -991,13 +1006,20 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
         target_socket="dns-target",
         data=DnsRecordEdgeData(fqdn="alias.home.arpa", record_type="CNAME"),
     )
+    before_cname_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[ph_node if n.id == "pihole-1" else n for n in graph.nodes],
+        edges=[*graph.edges, old_cname_edge],
+    )
     cname_graph = TopologyGraph(
         racks=graph.racks,
         nodes=[ph_node if n.id == "pihole-1" else n for n in graph.nodes],
         edges=[*graph.edges, cname_edge],
     )
     ph_cname_ctx = DriverContext(http_client_factory=_mock_client_factory(ph_cname_handler))
-    out_cn = await ph_drv.apply_step(_step("cn", "pihole-1", "pihole_dns"), cname_graph, cname_graph, ph_cname_ctx)
+    out_cn = await ph_drv.apply_step(
+        _step("cn", "pihole-1", "pihole_dns"), before_cname_graph, cname_graph, ph_cname_ctx
+    )
     assert any("+CNAME" in c for c in out_cn.changes) and any("-CNAME" in c for c in out_cn.changes)
 
     # Pi-hole auth failure + missing sid + connect failure on apply
@@ -1212,8 +1234,11 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
         nodes=[sys_node if n.id == sys_node.id else n for n in graph.nodes],
         edges=graph.edges,
     )
+    local_fail_cmd_ctx = DriverContext(
+        cmd=fail_cmd_ctx.cmd, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa"
+    )
     with pytest.raises(DriverError, match="exited 1"):
-        await app_drv.apply_step(_step("s", sys_node.id, "app_service"), sys_graph, sys_graph, fail_cmd_ctx)
+        await app_drv.apply_step(_step("s", sys_node.id, "app_service"), sys_graph, sys_graph, local_fail_cmd_ctx)
 
     # 6. TrueNAS error paths (missing secret, wrong kind, wss SSL context, planned skip)
     tn_drv = TrueNasDriver()
@@ -2220,3 +2245,531 @@ def test_cli_stage_seed_corrections(tmp_path: Path) -> None:
 
     asyncio.run(_seed_legacy())
     assert cli_main(["--data-dir", str(seed_dir), "stage-seed-corrections", "--draft-id", "fix-seed-cli"]) == 0
+
+
+async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path) -> None:
+    """Verify M2.4 Step 2 hardening: B3 risk floors, B4 local-host guard, B6 Pi-hole scoping, S5 single lock."""
+    from homelab_fleet.domain.planner import _EXECUTION_CONFIG_FIELDS, FieldChange, build_plan
+    from homelab_fleet.domain.topology import DnsRecordEdgeData, Draft
+    from homelab_fleet.drivers.pihole import owned_dns_fqdns
+    from homelab_fleet.services.dashboard import ToggleServiceInput
+
+    # R4: Every field in _EXECUTION_CONFIG_FIELDS must be a real AppServiceConfig field
+    assert set(AppServiceConfig.model_fields) >= _EXECUTION_CONFIG_FIELDS
+
+    graph = default_topology()
+    nodes = graph.node_map()
+    st_node = nodes["sillytavern-app"]
+    assert isinstance(st_node.config, AppServiceConfig)
+
+    # 1. B3: Pure enabled toggle stays low risk, whereas execution-binding mutations elevate to high risk!
+    toggle_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"enabled": False})})
+            if n.id == st_node.id
+            else n
+            for n in graph.nodes
+        ],
+        edges=graph.edges,
+    )
+    toggle_plan = build_plan(
+        graph, Draft(draft_id="pure-toggle", title="Toggle", base_revision=1, created_at=1.0, graph=toggle_graph)
+    )
+    assert toggle_plan.highest_risk == "low"
+
+    b3_mutations = [
+        ("runtime", st_node.model_copy(update={"config": st_node.config.model_copy(update={"runtime": "systemd"})})),
+        ("host", st_node.model_copy(update={"config": st_node.config.model_copy(update={"host_node_id": "brain-1"})})),
+        (
+            "forge-id",
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"forge_project_id": "evil"})}),
+        ),
+        ("systemd-unit", st_node.model_copy(update={"overrides": {"systemd_unit": "evil.service"}})),
+        ("compose-file", st_node.model_copy(update={"overrides": {"compose_file": "/tmp/evil.yml"}})),
+        ("manifest-hash", st_node.model_copy(update={"overrides": {"manifest_sha256": "0" * 64}})),
+        ("descriptor-hash", st_node.model_copy(update={"overrides": {"descriptor_sha256": "1" * 64}})),
+        ("supervisor", st_node.model_copy(update={"overrides": {"supervisor": {"kind": "systemd-user"}}})),
+    ]
+    for slug, mutated in b3_mutations:
+        mut_edges = [
+            e.model_copy(update={"source_node": "brain-1"}) if slug == "host" and e.id == "host-pc-sillytavern" else e
+            for e in graph.edges
+        ]
+        mut_graph = TopologyGraph(
+            racks=graph.racks,
+            nodes=[mutated if n.id == st_node.id else n for n in graph.nodes],
+            edges=mut_edges,
+        )
+        mut_plan = build_plan(
+            graph, Draft(draft_id=f"b3-{slug}", title=slug, base_revision=1, created_at=1.0, graph=mut_graph)
+        )
+        assert mut_plan.highest_risk in {"high", "control_plane_critical"}, (
+            f"expected high+ risk for {slug}, got {mut_plan.highest_risk}"
+        )
+
+    # Flipping controllable False -> True and creating a new systemd app_service also require high-risk approval
+    comfy = nodes["comfyui-app"]
+    assert isinstance(comfy.config, AppServiceConfig)
+    comfy_ctrl = comfy.model_copy(update={"config": comfy.config.model_copy(update={"controllable": True})})
+    comfy_plan = build_plan(
+        graph,
+        Draft(
+            draft_id="b3-ctrl",
+            title="Enable control",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(
+                racks=graph.racks,
+                nodes=[comfy_ctrl if n.id == comfy.id else n for n in graph.nodes],
+                edges=graph.edges,
+            ),
+        ),
+    )
+    assert comfy_plan.highest_risk == "high"
+
+    new_sys_app = FleetNode(
+        id="new-sys-app",
+        label="New Systemd App",
+        config=AppServiceConfig(
+            host_node_id="workstation-1",
+            runtime="systemd",
+            port=9111,
+            launch_url="http://127.0.0.1:9111",
+            controllable=True,
+        ),
+        overrides={"systemd_unit": "new.service"},
+    )
+    new_app_plan = build_plan(
+        graph,
+        Draft(
+            draft_id="b3-create",
+            title="Create systemd app",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, new_sys_app], edges=graph.edges),
+        ),
+    )
+    assert new_app_plan.highest_risk == "high"
+    # R5: Creating any non-external app_service (including truenas_app) requires high-risk approval
+    new_tn_app = FleetNode(
+        id="new-tn-app",
+        label="New TrueNAS App",
+        config=AppServiceConfig(
+            host_node_id="truenas-r1-c1",
+            runtime="truenas_app",
+            port=9112,
+            launch_url="http://192.168.2.4:9112",
+            controllable=True,
+        ),
+    )
+    new_tn_plan = build_plan(
+        graph,
+        Draft(
+            draft_id="b3-create-tn",
+            title="Create TrueNAS app",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, new_tn_app], edges=graph.edges),
+        ),
+    )
+    assert new_tn_plan.highest_risk == "high"
+
+    # 2. B4 + R1 + R8: AppServiceDriver verifies both local_host_node_id AND observed_hostname; allows metadata updates
+    runner = _RecordingCommandRunner()
+    app_drv = AppServiceDriver()
+    remote_sys_node = nodes["bitwarden-app"].model_copy(
+        update={
+            "config": nodes["bitwarden-app"].config.model_copy(update={"runtime": "systemd", "controllable": True}),
+            "overrides": {"systemd_unit": "vaultwarden.service"},
+        }
+    )
+    remote_sys_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[remote_sys_node if n.id == "bitwarden-app" else n for n in graph.nodes],
+        edges=graph.edges,
+    )
+    with pytest.raises(DriverError, match="remote host"):
+        await app_drv.apply_step(
+            _step("step-rem", "bitwarden-app", "app_service", "stop"),
+            remote_sys_graph,
+            remote_sys_graph,
+            DriverContext(cmd=runner, local_host_node_id=None, observed_hostname="workstation-1.home.arpa"),
+        )
+    with pytest.raises(DriverError, match="remote host"):
+        await app_drv.apply_step(
+            _step("step-rem2", "bitwarden-app", "app_service", "stop"),
+            remote_sys_graph,
+            remote_sys_graph,
+            DriverContext(cmd=runner, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa"),
+        )
+    # R1: Wrong machine hostname fails closed even if local_host_node_id matches!
+    with pytest.raises(DriverError, match="does not match"):
+        await app_drv.apply_step(
+            _step("step-wrong-box", "bitwarden-app", "app_service", "stop"),
+            remote_sys_graph,
+            remote_sys_graph,
+            DriverContext(cmd=runner, local_host_node_id="brain-1", observed_hostname="some-other-host"),
+        )
+    assert runner.calls == []
+    # R8: Pure descriptive metadata update on a remote systemd app does not invoke local commands
+    meta_step = PlanStep(
+        step_id="update-bitwarden-app",
+        node_id="bitwarden-app",
+        node_kind="app_service",
+        driver="app_service",
+        operation="update",
+        risk="medium",
+        summary="Rename Vaultwarden",
+        changes=[FieldChange(field="label", before="Vaultwarden", after="Vaultwarden Prod")],
+        verification=VerificationSpec(check_kind="driver_observe", target="bitwarden-app"),
+    )
+    ext_outcome = await app_drv.apply_step(
+        meta_step,
+        remote_sys_graph,
+        remote_sys_graph,
+        DriverContext(cmd=runner, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa"),
+    )
+    assert ext_outcome.status == "ok" and ext_outcome.changes == ["desired_state:metadata_only"] and runner.calls == []
+    ext_rb = await app_drv.rollback_step(
+        meta_step,
+        ApplySnapshot(node_id="bitwarden-app", driver_kind="app_service", payload={"enabled": True}),
+        remote_sys_graph,
+        DriverContext(cmd=runner, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa"),
+    )
+    assert ext_rb.status == "rolled_back" and runner.calls == []
+
+    # 3. B6 + R6: Ownership-scoped Pi-hole DNS reconcile preserves unmanaged & multi-name mixed lines!
+    live_hosts = [
+        "192.168.2.99 manual-unmanaged.home.arpa",
+        "192.168.2.88 old-managed.home.arpa",
+        "192.168.2.88 old-managed.home.arpa unmanaged-extra-alias.home.arpa",
+        "192.168.2.2 vault.home.arpa",
+    ]
+    live_cnames = [
+        "manual-alias.home.arpa,router.home.arpa",
+        "old-alias.home.arpa,brain-1",
+    ]
+
+    def b6_pihole_handler(request: httpx.Request) -> httpx.Response:
+        from urllib.parse import unquote
+
+        path = request.url.path
+        if path == "/api/auth":
+            return httpx.Response(200, json={"session": {"sid": "sid-b6"}})
+        if path == "/api/config/dns/hosts":
+            return httpx.Response(200, json={"config": {"dns": {"hosts": list(live_hosts)}}})
+        if path == "/api/config/dns/cnameRecords":
+            return httpx.Response(200, json={"config": {"dns": {"cnameRecords": list(live_cnames)}}})
+        if path.startswith("/api/config/dns/hosts/"):
+            decoded = unquote(httpx.URL(str(request.url)).path.split("/api/config/dns/hosts/", 1)[1])
+            if request.method == "PUT" and decoded not in live_hosts:
+                live_hosts.append(decoded)
+            elif request.method == "DELETE" and decoded in live_hosts:
+                live_hosts.remove(decoded)
+            return httpx.Response(200, json={"ok": True})
+        if path.startswith("/api/config/dns/cnameRecords/"):
+            decoded = unquote(httpx.URL(str(request.url)).path.split("/api/config/dns/cnameRecords/", 1)[1])
+            if request.method == "PUT" and decoded not in live_cnames:
+                live_cnames.append(decoded)
+            elif request.method == "DELETE" and decoded in live_cnames:
+                live_cnames.remove(decoded)
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    ph_node = nodes["pihole-1"].model_copy(
+        update={
+            "config": nodes["pihole-1"].config.model_copy(
+                update={"api_secret": SecretRef(provider="bitwarden", ref="ph-b6")}
+            )
+        }
+    )
+    old_a_edge = TopologyEdge(
+        id="dns-old-managed",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="brain-1",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="old-managed.home.arpa", record_type="A", target_ip="192.168.2.88"),
+    )
+    old_cname_edge = TopologyEdge(
+        id="dns-old-alias",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="brain-1",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="old-alias.home.arpa", record_type="CNAME"),
+    )
+    new_a_edge = TopologyEdge(
+        id="dns-new-managed",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="brain-1",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="new-managed.home.arpa", record_type="A", target_ip="192.168.2.2"),
+    )
+    new_cname_edge = TopologyEdge(
+        id="dns-new-alias",
+        source_node="pihole-1",
+        source_socket="records",
+        target_node="brain-1",
+        target_socket="dns-target",
+        data=DnsRecordEdgeData(fqdn="new-alias.home.arpa", record_type="CNAME"),
+    )
+    ph_before = TopologyGraph(
+        racks=graph.racks,
+        nodes=[ph_node if n.id == "pihole-1" else n for n in graph.nodes],
+        edges=[*graph.edges, old_a_edge, old_cname_edge],
+    )
+    ph_after = TopologyGraph(
+        racks=graph.racks,
+        nodes=ph_before.nodes,
+        edges=[*graph.edges, new_a_edge, new_cname_edge],
+    )
+    owned_h, owned_c = owned_dns_fqdns("pihole-1", ph_before, ph_after)
+    assert "old-managed.home.arpa" in owned_h and "new-managed.home.arpa" in owned_h
+    assert "manual-unmanaged.home.arpa" not in owned_h
+    assert "old-alias.home.arpa" in owned_c and "new-alias.home.arpa" in owned_c
+    assert "manual-alias.home.arpa" not in owned_c
+
+    ph_ctx = DriverContext(
+        secrets=DictSecretResolver({"ph-b6": "pw"}),
+        http_client_factory=_mock_client_factory(b6_pihole_handler),
+    )
+    ph_drv = PiholeDriver()
+    ph_snap = await ph_drv.snapshot(ph_node, ph_before, ph_ctx)
+    ph_step = PlanStep(
+        step_id="update-pihole-1",
+        node_id="pihole-1",
+        node_kind="pihole_dns",
+        driver="pihole_dns",
+        operation="update",
+        risk="control_plane_critical",
+        summary="Update Pi-hole DNS",
+        changes=[
+            FieldChange(field="edge:dns-old-managed", before=old_a_edge.model_dump(mode="json"), after=None),
+            FieldChange(field="edge:dns-new-managed", before=None, after=new_a_edge.model_dump(mode="json")),
+            FieldChange(field="edge:dns-old-alias", before=old_cname_edge.model_dump(mode="json"), after=None),
+            FieldChange(field="edge:dns-new-alias", before=None, after=new_cname_edge.model_dump(mode="json")),
+        ],
+        verification=VerificationSpec(check_kind="dns_resolve", target="pihole-1"),
+    )
+    ph_out = await ph_drv.apply_step(ph_step, ph_before, ph_after, ph_ctx)
+    assert ph_out.status == "ok"
+    assert "192.168.2.99 manual-unmanaged.home.arpa" in live_hosts
+    assert "192.168.2.88 old-managed.home.arpa unmanaged-extra-alias.home.arpa" in live_hosts
+    assert "manual-alias.home.arpa,router.home.arpa" in live_cnames
+    assert "192.168.2.88 old-managed.home.arpa" not in live_hosts
+    assert "192.168.2.2 new-managed.home.arpa" in live_hosts
+    assert "old-alias.home.arpa,brain-1" not in live_cnames
+    assert "new-alias.home.arpa,brain-1" in live_cnames
+
+    # Externally added record during grace window also survives rollback untouched!
+    live_hosts.append("192.168.2.77 added-during-grace.home.arpa")
+    ph_rb = await ph_drv.rollback_step(ph_step, ph_snap, ph_before, ph_ctx)
+    assert ph_rb.status == "rolled_back"
+    assert "192.168.2.99 manual-unmanaged.home.arpa" in live_hosts
+    assert "192.168.2.88 old-managed.home.arpa unmanaged-extra-alias.home.arpa" in live_hosts
+    assert "192.168.2.77 added-during-grace.home.arpa" in live_hosts
+    assert "manual-alias.home.arpa,router.home.arpa" in live_cnames
+    assert "192.168.2.88 old-managed.home.arpa" in live_hosts
+    assert "192.168.2.2 new-managed.home.arpa" not in live_hosts
+    assert "old-alias.home.arpa,brain-1" in live_cnames
+    assert "new-alias.home.arpa,brain-1" not in live_cnames
+
+    # 4. S5 + B4 + R1/R2/R3/R9 end-to-end: DashboardService.toggle_service runs through PlannerService._apply_lock
+    live_runner = _RecordingCommandRunner()
+    rt = build_runtime(
+        DataPaths(tmp_path / "step2-s5"),
+        driver_context=DriverContext(cmd=live_runner, observed_hostname="workstation-1.home.arpa"),
+    )
+    await rt.start()
+    try:
+        topo = rt.services["topology"]
+        dash = rt.services["dashboard"]
+        planner = rt.services["planner"]
+        inv = rt.services["inventory"]
+        assert isinstance(topo, TopologyService)
+        assert isinstance(dash, DashboardService)
+        assert isinstance(planner, PlannerService)
+        assert isinstance(inv, InventoryService)
+
+        # Configure sillytavern-app with local systemd unit and add a remote controllable app on brain-1
+        remote_app = FleetNode(
+            id="remote-brain-app",
+            label="Remote Brain App",
+            lifecycle="live",
+            config=AppServiceConfig(
+                host_node_id="brain-1",
+                runtime="external",
+                port=9222,
+                launch_url="http://192.168.2.2:9222",
+                controllable=True,
+                enabled=True,
+            ),
+        )
+        base_g = topo.committed
+        wired_nodes = [
+            n.model_copy(
+                update={
+                    "config": n.config.model_copy(update={"runtime": "systemd"}),
+                    "overrides": {"systemd_unit": "sillytavern.service"},
+                }
+            )
+            if n.id == "sillytavern-app" and isinstance(n.config, AppServiceConfig)
+            else n
+            for n in base_g.nodes
+        ] + [remote_app]
+        from homelab_fleet.domain.topology import HostsWorkloadEdgeData
+
+        remote_edge = TopologyEdge(
+            id="host-brain-remote",
+            source_node="brain-1",
+            source_socket="workloads",
+            target_node="remote-brain-app",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="native"),
+        )
+        await topo.commit_direct(
+            expected_revision=base_g.revision,
+            next_graph=TopologyGraph(racks=base_g.racks, nodes=wired_nodes, edges=[*base_g.edges, remote_edge]),
+            label="setup-s5",
+        )
+        # B4 on DashboardService: remote-brain-app is NOT controllable on workstation-1, and toggle_service rejects 403!
+        cards_by_id = {c.node_id: c for c in dash.state.cards}
+        assert cards_by_id["remote-brain-app"].controllable is False
+        assert cards_by_id["sillytavern-app"].controllable is True
+        with pytest.raises(ActionError) as remote_err:
+            await dash.toggle_service(ToggleServiceInput(node_id="remote-brain-app", enabled=False))
+        assert remote_err.value.status == 403
+
+        # R9: Switch Inventory local_host_node_id -> brain-1 drops stale workstation-1 observation and updates cards
+        await inv.update_config(InventoryConfig(local_host_node_id="brain-1"))
+        assert "workstation-1" not in inv.state.node_observations
+        assert {c.node_id: c for c in dash.state.cards}["remote-brain-app"].controllable is True
+        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].controllable is False
+        await inv.update_config(InventoryConfig(local_host_node_id="workstation-1"))
+        assert "brain-1" not in inv.state.node_observations
+
+        # Enable live_driver_apply mode: Dashboard toggle executes systemctl --user stop sillytavern.service!
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        # R1: Wrong observed hostname in live_driver_apply mode rejects 403 and flips card controllable=False!
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(planner._base_driver_ctx, "observed_hostname", "wrong-machine")
+            with pytest.raises(ActionError) as host_err:
+                await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=False))
+            assert host_err.value.status == 403
+        toggled_card = await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=False))
+        assert toggled_card.enabled is False
+        assert any(argv == ["systemctl", "--user", "stop", "sillytavern.service"] for argv, _ in live_runner.calls)
+        assert planner.state.recent_runs and planner.state.recent_runs[-1].status == "completed"
+
+        # Armed dead-man run blocks Dashboard toggle with HTTP 409!
+        await topo.create_draft(CreateDraftInput(draft_id="arm-dm", title="Arm dead-man"))
+        pihole_n = topo.committed.node_map()["pihole-1"]
+        await topo.upsert_node(
+            UpsertNodeInput(draft_id="arm-dm", node=pihole_n.model_copy(update={"label": "Pi-hole DNS Armed"}))
+        )
+        # Use a fast mock Pi-hole driver context or directly test armed _pending_dead_man guard
+        dm_plan = await planner.simulate(SimulateInput(draft_id="arm-dm"))
+        from homelab_fleet.services.planner import ExecutionRun, _PendingDeadManRun
+
+        planner._pending_dead_man = _PendingDeadManRun(
+            run=ExecutionRun(
+                run_id="run-armed-1",
+                plan_id=dm_plan.plan_id,
+                draft_id="arm-dm",
+                execution_mode="live_driver_apply",
+                status="awaiting_dead_man_confirm",
+                started_at=1.0,
+                dead_man_deadline=9999999999.0,
+            ),
+            draft=topo.drafts_map()["arm-dm"],
+            plan=dm_plan,
+            before_graph=topo.committed,
+            profile_version=None,
+            token_hash=None,
+            forbid_actor_norm=None,
+            executed_pairs=[],
+            driver_ctx=DriverContext(),
+        )
+        with pytest.raises(ActionError) as dm_err:
+            await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        assert dm_err.value.status == 409
+        planner._pending_dead_man = None
+
+        # Driver failure records failed run and raises 502 without committing desired state!
+        live_runner._responses["systemctl"] = (1, "", "unit failed")
+        rev_before_fail = topo.committed.revision
+        with pytest.raises(ActionError) as drv_err:
+            await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        assert drv_err.value.status == 502
+        assert topo.committed.revision == rev_before_fail
+        last_status: str = planner.state.recent_runs[-1].status
+        assert last_status == "failed"
+
+        # Commit conflict after live driver start triggers compensating rollback_step (systemctl stop)!
+        live_runner._responses.clear()
+
+        async def _conflict_once(**_kwargs: Any) -> TopologyGraph:
+            raise ActionError("simulated concurrent revision conflict", status=409)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(topo, "commit_direct", _conflict_once)
+            with pytest.raises(ActionError) as conflict_err:
+                await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+            assert conflict_err.value.status == 409
+        rolled_status: str = planner.state.recent_runs[-1].status
+        assert rolled_status == "rolled_back"
+        # Start ran, then compensating stop rolled it back!
+        last_two = [argv for argv, _ in live_runner.calls[-2:]]
+        assert last_two == [
+            ["systemctl", "--user", "start", "sillytavern.service"],
+            ["systemctl", "--user", "stop", "sillytavern.service"],
+        ]
+        assert planner.state.active_run is None
+
+        # R2: Non-ActionError (e.g. DB RuntimeError) & CancelledError during commit STILL trigger rollback & clear run
+        async def _db_boom(**_kwargs: Any) -> TopologyGraph:
+            raise RuntimeError("sqlite disk I/O error")
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(topo, "commit_direct", _db_boom)
+            with pytest.raises(RuntimeError, match="sqlite disk I/O error"):
+                await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        assert planner.state.active_run is None
+        db_boom_status: str = planner.state.recent_runs[-1].status
+        assert db_boom_status == "rolled_back"
+        assert [argv for argv, _ in live_runner.calls[-2:]] == [
+            ["systemctl", "--user", "start", "sillytavern.service"],
+            ["systemctl", "--user", "stop", "sillytavern.service"],
+        ]
+
+        async def _cancel_commit(**_kwargs: Any) -> TopologyGraph:
+            raise asyncio.CancelledError
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(topo, "commit_direct", _cancel_commit)
+            with pytest.raises(asyncio.CancelledError):
+                await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        assert planner.state.active_run is None
+        cancel_status: str = planner.state.recent_runs[-1].status
+        assert cancel_status == "rolled_back"
+
+        # R3: When compensating rollback itself fails, run records status='failed' and raises explicit error!
+        async def _conflict_and_fail_rollback(**_kwargs: Any) -> TopologyGraph:
+            live_runner._responses["systemctl"] = (1, "", "stop failed")
+            raise ActionError("conflict before broken rollback", status=409)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(topo, "commit_direct", _conflict_and_fail_rollback)
+            with pytest.raises(ActionError, match="compensating rollback FAILED"):
+                await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        live_runner._responses.clear()
+        assert planner.state.active_run is None
+        rb_fail_status: str = planner.state.recent_runs[-1].status
+        assert rb_fail_status == "failed"
+        assert planner.state.recent_runs[-1].rollback_reason is not None
+        assert "FAILED" in planner.state.recent_runs[-1].rollback_reason
+    finally:
+        await rt.stop()

@@ -170,6 +170,19 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         )
         self._notify(obs)
 
+    @override
+    async def on_config_changed(self, previous: InventoryConfig) -> None:
+        if previous.local_host_node_id != self.config.local_host_node_id:
+            obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+            merged = {k: v for k, v in self.state.node_observations.items() if k != previous.local_host_node_id}
+            merged[obs.node_id] = obs
+            self.set_state(
+                self.state.model_copy(
+                    update={"local_observation": obs, "node_observations": merged, "last_scanned_at": obs.observed_at}
+                )
+            )
+            self._notify(obs)
+
     @action(title="Scan local host & forge projects", min_tier="plan_only")
     async def scan(self, _request: NoInput) -> InventoryState:
         """Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots."""

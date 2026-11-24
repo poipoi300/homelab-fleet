@@ -19333,7 +19333,7 @@
       {
         "confirm": true,
         "danger": false,
-        "description": "Start or stop a controllable non-critical app service via full `build_plan` preflight.",
+        "description": "Start or stop a controllable local app service through PlannerService's single execution lock.",
         "id": "toggle-service",
         "input_schema": {
           "additionalProperties": false,

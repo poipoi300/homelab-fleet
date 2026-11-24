@@ -144,7 +144,7 @@ export interface paths {
         put?: never;
         /**
          * Toggle app service
-         * @description Start or stop a controllable non-critical app service via full `build_plan` preflight.
+         * @description Start or stop a controllable local app service through PlannerService's single execution lock.
          */
         post: operations["dashboard_toggle_service"];
         delete?: never;

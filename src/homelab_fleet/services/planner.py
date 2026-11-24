@@ -18,9 +18,16 @@ from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
 from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, build_plan
 from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier, scrub_secrets_in_text
-from homelab_fleet.domain.topology import Draft, TopologyGraph, validate_slug
+from homelab_fleet.domain.topology import AppServiceConfig, Draft, TopologyGraph, bounded_slug, validate_slug
 from homelab_fleet.domain.ui import ui
-from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, LiveDriverRegistry, StepOutcome
+from homelab_fleet.drivers.protocol import (
+    ApplySnapshot,
+    DriverContext,
+    LiveDriverRegistry,
+    StepOutcome,
+    host_identity_matches,
+)
+from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
 
@@ -244,12 +251,14 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         topology: TopologyService,
         profiles: ProfilesService | None = None,
         *,
+        inventory: InventoryService | None = None,
         driver_registry: LiveDriverRegistry | None = None,
         driver_context: DriverContext | None = None,
     ) -> None:
         super().__init__(runtime)
         self._topology = topology
         self._profiles = profiles
+        self._inventory = inventory
         self._drivers = driver_registry
         self._base_driver_ctx = driver_context or DriverContext()
         self._applied_count = 0
@@ -257,6 +266,20 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self._recent_runs: list[ExecutionRun] = []
         self._pending_dead_man: _PendingDeadManRun | None = None
         self._apply_lock = asyncio.Lock()
+
+    def _local_host_node_id(self) -> str | None:
+        if self._inventory is not None:
+            return self._inventory.config.local_host_node_id
+        return self._base_driver_ctx.local_host_node_id
+
+    def _observed_local_hostname(self) -> str | None:
+        if self._base_driver_ctx.observed_hostname is not None:
+            return self._base_driver_ctx.observed_hostname
+        if self._inventory is not None and self._inventory.state.local_observation is not None:
+            raw = self._inventory.state.local_observation.metrics.get("hostname")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return None
 
     def _publish_state(self, *, last_plan: ExecutionPlan | None) -> None:
         self.set_state(
@@ -345,7 +368,248 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             timeout_s=self._base_driver_ctx.timeout_s,
             verify_tls=self._base_driver_ctx.verify_tls,
             enrolled_wg_pubkeys=pubkeys,
+            local_host_node_id=self._local_host_node_id(),
+            observed_hostname=self._observed_local_hostname(),
         )
+
+    @staticmethod
+    def _rollback_succeeded(outcomes: list[StepOutcome]) -> bool:
+        return all(item.status in {"rolled_back", "skipped"} for item in outcomes)
+
+    async def _rollback_shielded(
+        self,
+        executed_pairs: list[tuple[PlanStep, ApplySnapshot]],
+        before_graph: TopologyGraph,
+        driver_ctx: DriverContext,
+    ) -> list[StepOutcome]:
+        """Run driver rollbacks to completion even if the caller is cancelled while holding `_apply_lock`."""
+        task = asyncio.create_task(self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx))
+        while True:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    return task.result()
+
+    async def execute_app_toggle(self, *, node_id: str, enabled: bool) -> tuple[TopologyGraph, bool]:
+        """Execute a preflight-gated local app_service start/stop under `_apply_lock`.
+
+        Returns `(committed_graph, changed)`. Enforces pending dead-man refusal, local-host
+        guardrail + verified hostname match in live mode, full `build_plan` verification,
+        live driver apply when configured, and shielded compensating rollback on commit failure.
+        """
+        async with self._apply_lock:
+            if self._pending_dead_man is not None:
+                raise ActionError(
+                    f"live execution run {self._pending_dead_man.run.run_id!r} is awaiting dead-man confirmation; "
+                    "confirm or roll back before toggling services",
+                    status=409,
+                )
+            (
+                committed_raw,
+                drafts_raw,
+                profiles_raw,
+                mixins_raw,
+                snap_prof_ver,
+            ) = await self.runtime.db.read_planning_snapshot()
+            graph = (
+                TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
+            )
+            self._topology.apply_snapshot(graph, {k: Draft.model_validate(v) for k, v in drafts_raw.items()})
+            profiles_map = None
+            mixins_map = None
+            expected_prof_ver: int | None = None
+            if self._profiles is not None:
+                profiles_map, mixins_map = self._profiles.apply_snapshot(profiles_raw, mixins_raw)
+                expected_prof_ver = snap_prof_ver
+
+            node = graph.node_map().get(node_id)
+            if node is None:
+                raise ActionError(f"unknown service node {scrub_identifier(node_id)}", status=404)
+            if not isinstance(node.config, AppServiceConfig):
+                raise ActionError(f"node {node_id!r} is not a toggleable app_service", status=400)
+            if not node.config.controllable:
+                raise ActionError(f"service {node_id!r} is marked non-controllable", status=403)
+            if node.lifecycle != "live":
+                raise ActionError(
+                    f"cannot quick-toggle {node.lifecycle} service {node_id!r}; only live services can be toggled",
+                    status=409,
+                )
+            local_host_id = self._local_host_node_id()
+            if local_host_id is None or node.config.host_node_id != local_host_id:
+                raise ActionError(
+                    f"service {node_id!r} runs on remote host {node.config.host_node_id!r}; "
+                    f"only local host {local_host_id!r} services can be toggled",
+                    status=403,
+                )
+            if self.config.execution_mode == "live_driver_apply":
+                observed_host = self._observed_local_hostname()
+                if not host_identity_matches(graph.node_map().get(local_host_id), observed_host):
+                    raise ActionError(
+                        f"cannot live-toggle {node_id!r}: observed machine hostname {observed_host!r} "
+                        f"does not match configured local host {local_host_id!r}",
+                        status=403,
+                    )
+            if node.config.enabled == enabled:
+                return graph, False
+
+            updated_node = node.model_copy(update={"config": node.config.model_copy(update={"enabled": enabled})})
+            next_nodes = [updated_node if item.id == node.id else item for item in graph.nodes]
+            next_graph = TopologyGraph(
+                schema_version=graph.schema_version,
+                revision=graph.revision,
+                racks=graph.racks,
+                nodes=next_nodes,
+                edges=graph.edges,
+            )
+            toggle_label = bounded_slug("toggle-", node.id, f"-{int(time.time() * 1000)}")
+            draft = Draft(
+                draft_id=toggle_label,
+                title=f"{'Enable' if enabled else 'Disable'} {node.label}",
+                base_revision=graph.revision,
+                source="ui",
+                created_at=time.time(),
+                graph=next_graph,
+            )
+            plan = build_plan(graph, draft, profiles=profiles_map, mixins=mixins_map)
+            if plan.blocked:
+                errors = [diag.code for diag in plan.diagnostics if diag.severity == "error"]
+                raise ActionError(f"cannot toggle {node.id!r}: blocked by {', '.join(errors)}", status=409)
+            if plan.highest_risk != "low":
+                raise ActionError(
+                    f"cannot quick-toggle {node.id!r}: plan risk is {plan.highest_risk!r} (use Plan & Apply)",
+                    status=403,
+                )
+
+            if self.config.execution_mode == "desired_state_commit_only":
+                committed = await self._topology.commit_direct(
+                    expected_revision=graph.revision,
+                    expected_profile_version=expected_prof_ver,
+                    next_graph=next_graph,
+                    label=toggle_label,
+                )
+                return committed, True
+
+            if self._drivers is None:
+                raise ActionError("live driver registry is not configured", status=503)
+            driver = self._drivers.get("app_service")
+            if driver is None or not driver.supports_apply:
+                raise ActionError("app_service live driver is not configured", status=503)
+
+            all_steps = plan.all_steps()
+            if len(all_steps) != 1:
+                raise ActionError("quick-toggle requires a single-step app_service plan", status=409)
+            step = all_steps[0]
+            run_id = f"run-{secrets.token_hex(6)}"
+            now = time.time()
+            driver_ctx = await self._build_driver_context()
+            self._active_run = ExecutionRun(
+                run_id=run_id,
+                plan_id=plan.plan_id,
+                draft_id=toggle_label,
+                execution_mode="live_driver_apply",
+                status="running",
+                started_at=now,
+                step_results=[],
+            )
+            self._publish_state(last_plan=self.state.last_plan)
+
+            step_results: list[StepOutcome] = []
+            executed_pairs: list[tuple[PlanStep, ApplySnapshot]] = []
+            completed_ok = False
+            try:
+                try:
+                    snap = await driver.snapshot(node, graph, driver_ctx)
+                    outcome = await driver.apply_step(step, graph, next_graph, driver_ctx)
+                    step_results.append(outcome)
+                    if outcome.status == "ok":
+                        executed_pairs.append((step, snap))
+                except BaseException as error:
+                    err_msg = scrub_secrets_in_text(str(error) or type(error).__name__)
+                    step_results.append(
+                        StepOutcome(step_id=step.step_id, node_id=node.id, status="failed", detail=err_msg)
+                    )
+                    failed_run = ExecutionRun(
+                        run_id=run_id,
+                        plan_id=plan.plan_id,
+                        draft_id=toggle_label,
+                        execution_mode="live_driver_apply",
+                        status="failed",
+                        started_at=now,
+                        finished_at=time.time(),
+                        step_results=step_results,
+                        rollback_reason=f"toggle step {step.step_id} failed: {err_msg}",
+                    )
+                    self._active_run = None
+                    self._recent_runs.append(failed_run)
+                    self._publish_state(last_plan=self.state.last_plan)
+                    if isinstance(error, Exception):
+                        raise ActionError(f"live toggle failed for {node.id!r}: {err_msg}", status=502) from error
+                    raise
+
+                try:
+                    committed = await self._topology.commit_direct(
+                        expected_revision=graph.revision,
+                        expected_profile_version=expected_prof_ver,
+                        next_graph=next_graph,
+                        label=toggle_label,
+                    )
+                except BaseException as error:
+                    reason_detail = scrub_secrets_in_text(
+                        error.message if isinstance(error, ActionError) else (str(error) or type(error).__name__)
+                    )
+                    rb_outcomes = await self._rollback_shielded(executed_pairs, graph, driver_ctx)
+                    rb_ok = self._rollback_succeeded(rb_outcomes)
+                    run_status: RunStatus = "rolled_back" if rb_ok else "failed"
+                    rb_reason = (
+                        f"commit failed: {reason_detail}"
+                        if rb_ok
+                        else f"commit failed ({reason_detail}) and compensating rollback FAILED"
+                    )
+                    rolled_run = ExecutionRun(
+                        run_id=run_id,
+                        plan_id=plan.plan_id,
+                        draft_id=toggle_label,
+                        execution_mode="live_driver_apply",
+                        status=run_status,
+                        started_at=now,
+                        finished_at=time.time(),
+                        step_results=[*step_results, *rb_outcomes],
+                        rollback_reason=rb_reason,
+                    )
+                    self._active_run = None
+                    self._recent_runs.append(rolled_run)
+                    self._publish_state(last_plan=self.state.last_plan)
+                    if rb_ok:
+                        self.publish(PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason="commit failed"))
+                    elif isinstance(error, ActionError):
+                        raise ActionError(
+                            f"{error.message}; compensating rollback FAILED for {node.id!r}",
+                            status=error.status,
+                        ) from error
+                    raise
+
+                done_run = ExecutionRun(
+                    run_id=run_id,
+                    plan_id=plan.plan_id,
+                    draft_id=toggle_label,
+                    execution_mode="live_driver_apply",
+                    status="completed",
+                    started_at=now,
+                    finished_at=time.time(),
+                    step_results=step_results,
+                )
+                completed_ok = True
+                self._applied_count += 1
+                self._active_run = None
+                self._recent_runs.append(done_run)
+                self._publish_state(last_plan=None)
+                self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=len(step_results)))
+                return committed, True
+            finally:
+                if not completed_ok and self._active_run is not None:
+                    self._active_run = None
+                    self._publish_state(last_plan=self.state.last_plan)
 
     async def _rollback_executed_steps(
         self,
@@ -744,23 +1008,36 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     expected_topology_hash=plan.topology_hash,
                     expected_profile_version=profile_version,
                 )
-            except ActionError as error:
-                rb_outcomes = await self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx)
+            except BaseException as error:
+                reason_detail = scrub_secrets_in_text(
+                    error.message if isinstance(error, ActionError) else (str(error) or type(error).__name__)
+                )
+                rb_outcomes = await self._rollback_shielded(executed_pairs, before_graph, driver_ctx)
+                rb_ok = self._rollback_succeeded(rb_outcomes)
+                run_status: RunStatus = "rolled_back" if rb_ok else "failed"
+                rb_reason = (
+                    f"commit conflict: {reason_detail}"
+                    if rb_ok
+                    else f"commit failed ({reason_detail}) and compensating rollback FAILED"
+                )
                 failed_run = ExecutionRun(
                     run_id=run_id,
                     plan_id=plan.plan_id,
                     draft_id=draft.draft_id,
                     execution_mode="live_driver_apply",
-                    status="rolled_back",
+                    status=run_status,
                     started_at=now,
                     finished_at=time.time(),
                     step_results=[*step_results, *rb_outcomes],
-                    rollback_reason=f"commit conflict: {scrub_secrets_in_text(error.message)}",
+                    rollback_reason=rb_reason,
                 )
                 self._active_run = None
                 self._recent_runs.append(failed_run)
                 self._publish_state(last_plan=self.state.last_plan)
-                self.publish(PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason="commit conflict"))
+                if rb_ok:
+                    self.publish(PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason="commit conflict"))
+                elif isinstance(error, ActionError):
+                    raise ActionError(f"{error.message}; compensating rollback FAILED", status=error.status) from error
                 raise
             done_run = ExecutionRun(
                 run_id=run_id,

@@ -37,8 +37,15 @@ def build_runtime(
     rack = RackService(runtime, topology)
     inventory = InventoryService(runtime, topology, driver_registry=registry, driver_context=ctx)
     profiles = ProfilesService(runtime, topology)
-    dashboard = DashboardService(runtime, topology, inventory, profiles)
-    planner = PlannerService(runtime, topology, profiles, driver_registry=registry, driver_context=ctx)
+    planner = PlannerService(
+        runtime,
+        topology,
+        profiles,
+        inventory=inventory,
+        driver_registry=registry,
+        driver_context=ctx,
+    )
+    dashboard = DashboardService(runtime, topology, inventory, profiles, planner=planner)
     drivers = DriversService(runtime)
     audit = AuditService(runtime)
     runtime.register([topology, rack, dashboard, profiles, planner, inventory, drivers, audit])

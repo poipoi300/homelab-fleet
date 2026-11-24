@@ -918,6 +918,53 @@ def _classify_single(node: FleetNode, operation: StepOperation, cut_vertices: se
     return "medium"
 
 
+_EXECUTION_CONFIG_FIELDS: frozenset[str] = frozenset(
+    {
+        "runtime",
+        "host_node_id",
+        "forge_project_id",
+    }
+)
+_EXECUTION_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "systemd_unit",
+        "compose_file",
+        "compose_service",
+        "supervisor",
+    }
+)
+
+
+def _is_execution_override_key(key: str) -> bool:
+    return key in _EXECUTION_OVERRIDE_KEYS or key.startswith(("manifest_", "descriptor_"))
+
+
+def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None) -> bool:
+    """Return True when a node create/update binds or changes an app_service execution target."""
+    if after is None or not isinstance(after.config, AppServiceConfig):
+        return False
+    if before is None:
+        return (
+            after.config.runtime != "external"
+            or after.config.forge_project_id is not None
+            or any(_is_execution_override_key(k) for k in after.overrides)
+        )
+    if not isinstance(before.config, AppServiceConfig):
+        return True
+    if not before.config.controllable and after.config.controllable:
+        return True
+    if (
+        before.config.runtime != after.config.runtime
+        or before.config.host_node_id != after.config.host_node_id
+        or before.config.forge_project_id != after.config.forge_project_id
+    ):
+        return True
+    return any(
+        _is_execution_override_key(key) and before.overrides.get(key) != after.overrides.get(key)
+        for key in (set(before.overrides) | set(after.overrides))
+    )
+
+
 def _classify_risk(
     before: FleetNode | None,
     after: FleetNode | None,
@@ -956,6 +1003,8 @@ def _classify_risk(
             or after.config.balance_weight != "manual_only"
         )
     ):
+        levels.append("high")
+    if _mutates_execution_binding(before, after):
         levels.append("high")
     return max(levels, key=lambda level: _RISK_RANK[level])
 

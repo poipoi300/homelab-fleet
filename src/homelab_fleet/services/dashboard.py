@@ -2,31 +2,28 @@
 
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
-from homelab_fleet.domain.planner import build_plan
-from homelab_fleet.domain.secrets import scrub_identifier
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
     CaddyProxyConfig,
-    Draft,
     PiholeDnsConfig,
     TopologyGraph,
     TrueNasBladeConfig,
     UniFiSwitchConfig,
-    bounded_slug,
     parse_http_url,
     validate_slug,
 )
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
+from homelab_fleet.drivers.protocol import host_identity_matches
 from homelab_fleet.services.inventory import InventoryService
+from homelab_fleet.services.planner import PlannerService
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
 
@@ -135,11 +132,13 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         topology: TopologyService,
         inventory: InventoryService | None = None,
         profiles: ProfilesService | None = None,
+        planner: PlannerService | None = None,
     ) -> None:
         super().__init__(runtime)
         self._topology = topology
         self._inventory = inventory
         self._profiles = profiles
+        self._planner = planner
         self._observations: dict[str, NodeObservation] = {}
         topology.listen(self._rebuild)
         if inventory is not None:
@@ -147,6 +146,13 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     def _local_host_id(self) -> str | None:
         return self._inventory.config.local_host_node_id if self._inventory is not None else None
+
+    def _observed_hostname(self) -> str | None:
+        if self._inventory is not None and self._inventory.state.local_observation is not None:
+            raw = self._inventory.state.local_observation.metrics.get("hostname")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return None
 
     def _on_observation(self, obs: NodeObservation) -> None:
         self._observations[obs.node_id] = obs
@@ -222,6 +228,14 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             cfg = node.config
             if isinstance(cfg, AppServiceConfig):
                 host = nodes.get(cfg.host_node_id)
+                local_host_id = self._local_host_id()
+                is_local_host = local_host_id is not None and cfg.host_node_id == local_host_id
+                if (
+                    is_local_host
+                    and self._planner is not None
+                    and self._planner.config.execution_mode == "live_driver_apply"
+                ):
+                    is_local_host = host_identity_matches(host, self._observed_hostname())
                 status, source, drift = self._app_status(
                     node.id, cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled
                 )
@@ -236,7 +250,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         status=status,
                         status_source=source,
                         drift=drift,
-                        controllable=cfg.controllable,
+                        controllable=bool(cfg.controllable and node.lifecycle == "live" and is_local_host),
                         enabled=cfg.enabled,
                         runtime=cfg.runtime,
                         tags=list(node.tags),
@@ -374,82 +388,14 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     @action(title="Toggle app service", confirm=True, min_tier="apply_safe")
     async def toggle_service(self, request: ToggleServiceInput) -> ServiceCard:
-        """Start or stop a controllable non-critical app service via full `build_plan` preflight."""
-        (
-            committed_raw,
-            drafts_raw,
-            profiles_raw,
-            mixins_raw,
-            snap_prof_ver,
-        ) = await self.runtime.db.read_planning_snapshot()
-        graph = TopologyGraph.model_validate(committed_raw) if committed_raw is not None else self._topology.committed
-        self._topology.apply_snapshot(graph, {k: Draft.model_validate(v) for k, v in drafts_raw.items()})
-        profiles_map = None
-        mixins_map = None
-        expected_prof_ver: int | None = None
-        if self._profiles is not None:
-            profiles_map, mixins_map = self._profiles.apply_snapshot(profiles_raw, mixins_raw)
-            expected_prof_ver = snap_prof_ver
-        node = graph.node_map().get(request.node_id)
-        if node is None:
-            raise ActionError(f"unknown service node {scrub_identifier(request.node_id)}", status=404)
-        if not isinstance(node.config, AppServiceConfig):
-            raise ActionError(f"node {request.node_id!r} is not a toggleable app_service", status=400)
-        if not node.config.controllable:
-            raise ActionError(f"service {request.node_id!r} is marked non-controllable", status=403)
-        if node.lifecycle != "live":
-            raise ActionError(
-                f"cannot quick-toggle {node.lifecycle} service {request.node_id!r}; only live services can be toggled",
-                status=409,
-            )
-        if node.config.enabled == request.enabled:
-            self._rebuild(graph)
-            for card in self.state.cards:
-                if card.node_id == node.id:
-                    return card
-            raise ActionError(f"card for {node.id!r} unavailable", status=404)
-
-        updated_node = node.model_copy(update={"config": node.config.model_copy(update={"enabled": request.enabled})})
-        next_nodes = [updated_node if item.id == node.id else item for item in graph.nodes]
-        next_graph = TopologyGraph(
-            schema_version=graph.schema_version,
-            revision=graph.revision,
-            racks=graph.racks,
-            nodes=next_nodes,
-            edges=graph.edges,
-        )
-        toggle_label = bounded_slug("toggle-", node.id, f"-{int(time.time() * 1000)}")
-        draft = Draft(
-            draft_id=toggle_label,
-            title=f"{'Enable' if request.enabled else 'Disable'} {node.label}",
-            base_revision=graph.revision,
-            source="ui",
-            created_at=time.time(),
-            graph=next_graph,
-        )
-        plan = build_plan(
-            graph,
-            draft,
-            profiles=profiles_map,
-            mixins=mixins_map,
-        )
-        if plan.blocked:
-            errors = [diag.code for diag in plan.diagnostics if diag.severity == "error"]
-            raise ActionError(f"cannot toggle {node.id!r}: blocked by {', '.join(errors)}", status=409)
-        if plan.highest_risk != "low":
-            raise ActionError(
-                f"cannot quick-toggle {node.id!r}: plan risk is {plan.highest_risk!r} (use Plan & Apply)",
-                status=403,
-            )
-
-        await self._topology.commit_direct(
-            expected_revision=graph.revision,
-            expected_profile_version=expected_prof_ver,
-            next_graph=next_graph,
-            label=toggle_label,
-        )
-        self.publish(ServiceToggled(node_id=node.id, enabled=request.enabled))
+        """Start or stop a controllable local app service through PlannerService's single execution lock."""
+        if self._planner is None:
+            raise ActionError("planner service unavailable for app toggle execution", status=503)
+        committed, changed = await self._planner.execute_app_toggle(node_id=request.node_id, enabled=request.enabled)
+        self._rebuild(committed)
+        if changed:
+            self.publish(ServiceToggled(node_id=request.node_id, enabled=request.enabled))
         for card in self.state.cards:
-            if card.node_id == node.id:
+            if card.node_id == request.node_id:
                 return card
-        raise ActionError(f"card for {node.id!r} unavailable after toggle", status=500)
+        raise ActionError(f"card for {request.node_id!r} unavailable after toggle", status=500)

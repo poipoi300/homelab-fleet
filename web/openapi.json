@@ -5556,7 +5556,7 @@
     },
     "/api/services/dashboard/actions/toggle-service": {
       "post": {
-        "description": "Start or stop a controllable non-critical app service via full `build_plan` preflight.",
+        "description": "Start or stop a controllable local app service through PlannerService's single execution lock.",
         "operationId": "dashboard_toggle_service",
         "requestBody": {
           "content": {

@@ -24,7 +24,13 @@ from homelab_fleet.domain.topology import (
     WireGuardVpnConfig,
 )
 from homelab_fleet.drivers.base import NodeObservation
-from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError, StepOutcome
+from homelab_fleet.drivers.protocol import (
+    ApplySnapshot,
+    DriverContext,
+    DriverError,
+    StepOutcome,
+    host_identity_matches,
+)
 
 
 def _caddy_admin_url(node: FleetNode, graph: TopologyGraph) -> str:
@@ -629,24 +635,61 @@ class AppServiceDriver:
             payload={"enabled": node.config.enabled, "runtime": node.config.runtime},
         )
 
-    async def _toggle_runtime(self, node: FleetNode, enabled: bool, ctx: DriverContext) -> str:
+    @staticmethod
+    def _is_descriptive_only_update(step: PlanStep) -> bool:
+        if step.operation != "update" or not step.changes:
+            return False
+        exec_fields = {
+            "config.enabled",
+            "config.runtime",
+            "config.host_node_id",
+            "config.forge_project_id",
+            "overrides",
+        }
+        return all(change.field not in exec_fields for change in step.changes)
+
+    async def _toggle_runtime(
+        self,
+        node: FleetNode,
+        graph: TopologyGraph,
+        enabled: bool,
+        ctx: DriverContext,
+        *,
+        require_local: bool = False,
+    ) -> str:
         assert isinstance(node.config, AppServiceConfig)
         unit = node.overrides.get("systemd_unit")
         compose_file = node.overrides.get("compose_file")
         compose_service = node.overrides.get("compose_service")
-        if node.config.runtime == "systemd" and isinstance(unit, str) and unit:
+        will_exec_systemd = node.config.runtime == "systemd" and isinstance(unit, str) and bool(unit)
+        will_exec_compose = (
+            node.config.runtime == "docker"
+            and isinstance(compose_file, str)
+            and bool(compose_file)
+            and isinstance(compose_service, str)
+            and bool(compose_service)
+        )
+        if require_local or will_exec_systemd or will_exec_compose:
+            if ctx.local_host_node_id is None or node.config.host_node_id != ctx.local_host_node_id:
+                raise DriverError(
+                    f"refusing to execute local runtime control for {node.id!r} on remote host "
+                    f"{node.config.host_node_id!r} (local host is {ctx.local_host_node_id!r})"
+                )
+            host_node = graph.node_map().get(node.config.host_node_id)
+            if not host_identity_matches(host_node, ctx.observed_hostname):
+                raise DriverError(
+                    f"refusing to execute local runtime control for {node.id!r}: "
+                    f"observed host {ctx.observed_hostname!r} does not match {node.config.host_node_id!r}"
+                )
+        if will_exec_systemd:
+            assert isinstance(unit, str)
             verb = "start" if enabled else "stop"
             rc, _out, _err = await ctx.cmd.run(["systemctl", "--user", verb, unit], timeout_s=ctx.timeout_s)
             if rc != 0:
                 raise DriverError(f"systemctl --user {verb} {unit} exited {rc}")
             return f"systemctl:{verb}:{unit}"
-        if (
-            node.config.runtime == "docker"
-            and isinstance(compose_file, str)
-            and compose_file
-            and isinstance(compose_service, str)
-            and compose_service
-        ):
+        if will_exec_compose:
+            assert isinstance(compose_file, str) and isinstance(compose_service, str)
             argv = (
                 ["docker", "compose", "-f", compose_file, "up", "-d", compose_service]
                 if enabled
@@ -674,7 +717,22 @@ class AppServiceDriver:
                 status="skipped",
                 detail="App service absent in after_graph",
             )
-        change = await self._toggle_runtime(node, node.config.enabled, ctx)
+        if self._is_descriptive_only_update(step):
+            return StepOutcome(
+                step_id=step.step_id,
+                node_id=node.id,
+                status="ok",
+                detail="Applied descriptive app service metadata (no runtime command)",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                changes=["desired_state:metadata_only"],
+            )
+        change = await self._toggle_runtime(
+            node,
+            after_graph,
+            node.config.enabled,
+            ctx,
+            require_local=step.operation in {"start", "stop"},
+        )
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
@@ -700,8 +758,23 @@ class AppServiceDriver:
                 status="skipped",
                 detail="App service absent in before_graph",
             )
+        if self._is_descriptive_only_update(step):
+            return StepOutcome(
+                step_id=step.step_id,
+                node_id=node.id,
+                status="rolled_back",
+                detail="Restored descriptive app service metadata (no runtime command)",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                changes=["desired_state:metadata_only"],
+            )
         prior_enabled = bool(snapshot.payload.get("enabled", True))
-        change = await self._toggle_runtime(node, prior_enabled, ctx)
+        change = await self._toggle_runtime(
+            node,
+            before_graph,
+            prior_enabled,
+            ctx,
+            require_local=step.operation in {"start", "stop"},
+        )
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
