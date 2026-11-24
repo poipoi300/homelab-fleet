@@ -659,6 +659,20 @@ def _preflight(
                         edge_ids=[edge.id],
                     )
                 )
+            elif edge.data.auth_required and _normalize_bind_host(target.config.bind_host) in {"0.0.0.0", "::", "*"}:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="WILDCARD_APP_BIND",
+                        severity="warning",
+                        message=(
+                            f"Authelia-protected route {edge.data.hostname!r} targets {target.id!r} bound to "
+                            f"wildcard {target.config.bind_host!r}; bind to the host management IP or loopback "
+                            "to reduce direct LAN bypass."
+                        ),
+                        node_ids=[edge.source_node, target.id],
+                        edge_ids=[edge.id],
+                    )
+                )
         expected_ports = _upstream_ports_of(target)
         if expected_ports is not None and edge.data.upstream_port not in expected_ports:
             diagnostics.append(
@@ -827,6 +841,28 @@ def _preflight(
             )
         )
 
+    # 7. Surface service contract pin changes explicitly for operator approval review (R6)
+    current_nodes = current.node_map()
+    for node in graph.nodes:
+        if not isinstance(node.config, AppServiceConfig):
+            continue
+        prev = current_nodes.get(node.id)
+        prev_cid = prev.config.service_contract_id if prev and isinstance(prev.config, AppServiceConfig) else None
+        prev_sha = prev.config.descriptor_sha256 if prev and isinstance(prev.config, AppServiceConfig) else None
+        if node.config.service_contract_id != prev_cid or node.config.descriptor_sha256 != prev_sha:
+            sha_label = node.config.descriptor_sha256[:12] if node.config.descriptor_sha256 else "unpinned"
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="SERVICE_CONTRACT_PIN_CHANGED",
+                    severity="info",
+                    message=(
+                        f"Node {node.id!r} updates service contract pin to "
+                        f"{node.config.service_contract_id!r} ({sha_label}, policy={node.config.lifecycle_policy})."
+                    ),
+                    node_ids=[node.id],
+                )
+            )
+
     return diagnostics
 
 
@@ -923,6 +959,9 @@ _EXECUTION_CONFIG_FIELDS: frozenset[str] = frozenset(
         "runtime",
         "host_node_id",
         "forge_project_id",
+        "service_contract_id",
+        "descriptor_sha256",
+        "lifecycle_policy",
     }
 )
 _EXECUTION_OVERRIDE_KEYS: frozenset[str] = frozenset(
@@ -947,6 +986,8 @@ def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None
         return (
             after.config.runtime != "external"
             or after.config.forge_project_id is not None
+            or after.config.service_contract_id is not None
+            or after.config.descriptor_sha256 is not None
             or any(_is_execution_override_key(k) for k in after.overrides)
         )
     if not isinstance(before.config, AppServiceConfig):
@@ -957,6 +998,18 @@ def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None
         before.config.runtime != after.config.runtime
         or before.config.host_node_id != after.config.host_node_id
         or before.config.forge_project_id != after.config.forge_project_id
+        or before.config.service_contract_id != after.config.service_contract_id
+        or before.config.descriptor_sha256 != after.config.descriptor_sha256
+        or before.config.lifecycle_policy != after.config.lifecycle_policy
+    ):
+        return True
+    # Exposure widening (loopback -> non-loopback or specific IP -> wildcard bind_host) requires high-risk approval.
+    loopback_binds = {"127.0.0.1", "::1"}
+    wildcard_binds = {"0.0.0.0", "::", "*"}
+    before_bind = _normalize_bind_host(before.config.bind_host)
+    after_bind = _normalize_bind_host(after.config.bind_host)
+    if (before_bind in loopback_binds and after_bind not in loopback_binds) or (
+        before_bind not in wildcard_binds and after_bind in wildcard_binds
     ):
         return True
     return any(

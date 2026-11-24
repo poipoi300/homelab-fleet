@@ -385,12 +385,14 @@ def default_topology() -> TopologyGraph:
             config=AppServiceConfig(
                 host_node_id="workstation-1",
                 category="AI & Creative",
-                runtime="external",
+                runtime="systemd",
                 bind_host="127.0.0.1",
                 port=8000,
                 launch_url="http://127.0.0.1:8000",
                 health_path="/",
                 controllable=True,
+                lifecycle_policy="on_demand",
+                service_contract_id="sillytavern",
             ),
             canvas_pos=CanvasPosition(x=1540, y=260),
             tags=["ai", "workstation"],
@@ -772,15 +774,18 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             and isinstance(updated.config, AppServiceConfig)
             and isinstance(target.config, AppServiceConfig)
         ):
+            st_updates: dict[str, object] = {}
             if updated.config.launch_url == "http://192.168.2.50:8000" and updated.config.bind_host == "0.0.0.0":
-                updated = updated.model_copy(
-                    update={
-                        "config": updated.config.model_copy(
-                            update={"bind_host": target.config.bind_host, "launch_url": target.config.launch_url}
-                        )
-                    }
-                )
+                st_updates["bind_host"] = target.config.bind_host
+                st_updates["launch_url"] = target.config.launch_url
                 changes.append("sillytavern-app -> loopback 127.0.0.1:8000")
+            if updated.config.service_contract_id is None and updated.config.runtime == "external":
+                st_updates["runtime"] = target.config.runtime
+                st_updates["lifecycle_policy"] = target.config.lifecycle_policy
+                st_updates["service_contract_id"] = target.config.service_contract_id
+                changes.append("sillytavern-app -> on-demand contract 'sillytavern'")
+            if st_updates:
+                updated = updated.model_copy(update={"config": updated.config.model_copy(update=st_updates)})
         elif (
             node.id == "comfyui-app"
             and isinstance(updated.config, AppServiceConfig)

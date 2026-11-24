@@ -512,12 +512,42 @@ class AppServiceConfig(BaseModel):
     health_path: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Health"))
     controllable: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
     enabled: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
+    lifecycle_policy: Literal["desired_state", "on_demand"] = Field(
+        default="desired_state",
+        json_schema_extra=ui(
+            widget="select",
+            group="Runtime",
+            enum_labels={
+                "desired_state": "Desired state (committed revision)",
+                "on_demand": "On-demand (imperative Start/Stop without bumping revision)",
+            },
+        ),
+    )
     forge_project_id: str | None = Field(
         default=None,
         json_schema_extra=ui(
             format="code",
             group="Forge",
             visible_if={"field": "runtime", "equals": "forge_project"},
+        ),
+    )
+    service_contract_id: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="code",
+            group="Contract",
+            advanced=True,
+            help="Offline `fleet.service.json` capability contract ID resolved inside forge_scan_roots.",
+        ),
+    )
+    descriptor_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        json_schema_extra=ui(
+            format="code",
+            group="Contract",
+            advanced=True,
+            help="Pinned SHA-256 hash of the reviewed `fleet.service.json` (covered by topology_hash).",
         ),
     )
 
@@ -541,6 +571,11 @@ class AppServiceConfig(BaseModel):
         cleaned = validate_no_control_chars(value, "app_service")
         assert_no_inline_secrets(cleaned, "app_service")
         return cleaned
+
+    @field_validator("service_contract_id")
+    @classmethod
+    def _check_contract_id(cls, value: str | None) -> str | None:
+        return None if value is None else validate_slug(value, "service_contract_id")
 
 
 class T3EnvironmentConfig(BaseModel):

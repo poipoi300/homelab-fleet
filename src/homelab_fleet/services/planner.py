@@ -7,7 +7,9 @@ import contextlib
 import hashlib
 import secrets
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -16,10 +18,11 @@ from homelab_fleet.core.db import ApprovalConsumedError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
-from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, build_plan
+from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, VerificationSpec, build_plan
 from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier, scrub_secrets_in_text
-from homelab_fleet.domain.topology import AppServiceConfig, Draft, TopologyGraph, bounded_slug, validate_slug
+from homelab_fleet.domain.topology import AppServiceConfig, Draft, FleetNode, TopologyGraph, bounded_slug, validate_slug
 from homelab_fleet.domain.ui import ui
+from homelab_fleet.drivers.brain import AppServiceDriver
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
@@ -352,6 +355,59 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         )
         return committed, draft, plan, profile_version
 
+    def _contract_scan_roots(self) -> tuple[Path, ...]:
+        if self._base_driver_ctx.contract_scan_roots:
+            return tuple(self._base_driver_ctx.contract_scan_roots)
+        if self._inventory is not None:
+            return tuple(Path(raw).expanduser() for raw in self._inventory.config.forge_scan_roots)
+        return ()
+
+    def user_bus_available(self) -> bool:
+        """Return True when the local systemd user session bus is available (respecting explicit test override)."""
+        if self._base_driver_ctx.user_bus_available is not None:
+            return self._base_driver_ctx.user_bus_available
+        from homelab_fleet.drivers.service_contract import systemd_user_bus_available
+
+        return systemd_user_bus_available()
+
+    @staticmethod
+    def _has_runtime_binding(node: FleetNode) -> bool:
+        if not isinstance(node.config, AppServiceConfig):
+            return False
+        if node.config.service_contract_id is not None:
+            return True
+        if node.config.runtime == "systemd" and isinstance(node.overrides.get("systemd_unit"), str):
+            return bool(str(node.overrides.get("systemd_unit")).strip())
+        if node.config.runtime == "docker":
+            cf = node.overrides.get("compose_file")
+            cs = node.overrides.get("compose_service")
+            return isinstance(cf, str) and bool(cf.strip()) and isinstance(cs, str) and bool(cs.strip())
+        return False
+
+    @staticmethod
+    def _executed_runtime_command(outcomes: Sequence[StepOutcome]) -> bool:
+        return any(
+            change and not change.startswith("desired_state:") for outcome in outcomes for change in outcome.changes
+        )
+
+    def _contract_startup_timeout(self, node: FleetNode) -> int:
+        if not isinstance(node.config, AppServiceConfig):
+            return 180
+        cid = node.config.service_contract_id
+        sha = node.config.descriptor_sha256
+        if cid is None or sha is None:
+            return 180
+        from homelab_fleet.drivers.protocol import DriverError
+        from homelab_fleet.drivers.service_contract import resolve_verified_contract
+
+        try:
+            doc = resolve_verified_contract(self._contract_scan_roots(), contract_id=cid, expected_sha256=sha)
+            if doc.capabilities.lifecycle is not None:
+                return doc.capabilities.lifecycle.startup_timeout_s
+        except DriverError:
+            return 180
+        return 180
+
     async def _build_driver_context(self) -> DriverContext:
         enrolled_rows = await self.runtime.db.kv_all("enrolled_nodes")
         pubkeys: dict[str, str] = {}
@@ -370,6 +426,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             enrolled_wg_pubkeys=pubkeys,
             local_host_node_id=self._local_host_node_id(),
             observed_hostname=self._observed_local_hostname(),
+            contract_scan_roots=self._contract_scan_roots(),
+            user_bus_available=self._base_driver_ctx.user_bus_available,
         )
 
     @staticmethod
@@ -391,12 +449,18 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 if task.done():
                     return task.result()
 
-    async def execute_app_toggle(self, *, node_id: str, enabled: bool) -> tuple[TopologyGraph, bool]:
+    async def execute_app_toggle(
+        self,
+        *,
+        node_id: str,
+        enabled: bool,
+    ) -> tuple[TopologyGraph, bool, Literal["starting", "stopping"] | None, int]:
         """Execute a preflight-gated local app_service start/stop under `_apply_lock`.
 
-        Returns `(committed_graph, changed)`. Enforces pending dead-man refusal, local-host
-        guardrail + verified hostname match in live mode, full `build_plan` verification,
-        live driver apply when configured, and shielded compensating rollback on commit failure.
+        Returns `(committed_graph, changed, transitional_status, transition_timeout_s)`.
+        For `on_demand` services in `live_driver_apply` mode (S4/S6), runs the local supervisor
+        non-blocking without bumping `committed.revision` and returns `starting`/`stopping`
+        only when a real supervisor command ran.
         """
         async with self._apply_lock:
             if self._pending_dead_man is not None:
@@ -450,8 +514,97 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                         f"does not match configured local host {local_host_id!r}",
                         status=403,
                     )
+
+            # S4/S6: Imperative on-demand live toggle runs without bumping committed.revision!
+            if self.config.execution_mode == "live_driver_apply" and node.config.lifecycle_policy == "on_demand":
+                if not self._has_runtime_binding(node):
+                    raise ActionError(
+                        f"on-demand service {node.id!r} has no verified fleet.service.json contract "
+                        "or local supervisor binding; refusing no-op toggle",
+                        status=409,
+                    )
+                if self._drivers is None:
+                    raise ActionError("live driver registry is not configured", status=503)
+                driver = self._drivers.get("app_service")
+                if driver is None or not driver.supports_apply:
+                    raise ActionError("app_service live driver is not configured", status=503)
+                updated_node = node.model_copy(update={"config": node.config.model_copy(update={"enabled": enabled})})
+                target_graph = TopologyGraph(
+                    schema_version=graph.schema_version,
+                    revision=graph.revision,
+                    racks=graph.racks,
+                    nodes=[updated_node if item.id == node.id else item for item in graph.nodes],
+                    edges=graph.edges,
+                )
+                toggle_label = bounded_slug("ondemand-", node.id, f"-{int(time.time() * 1000)}")
+                step = PlanStep(
+                    step_id=f"{'start' if enabled else 'stop'}-{node.id}",
+                    node_id=node.id,
+                    node_kind="app_service",
+                    driver="app_service",
+                    operation="start" if enabled else "stop",
+                    risk="low",
+                    summary=f"{'Start' if enabled else 'Stop'} on-demand app_service {node.label} ({node.id})",
+                    verification=VerificationSpec(check_kind="port_listen", target=node.id, timeout_s=20),
+                )
+                run_id = f"run-{secrets.token_hex(6)}"
+                now = time.time()
+                driver_ctx = await self._build_driver_context()
+                self._active_run = ExecutionRun(
+                    run_id=run_id,
+                    plan_id=f"plan-{toggle_label}",
+                    draft_id=toggle_label,
+                    execution_mode="live_driver_apply",
+                    status="running",
+                    started_at=now,
+                    step_results=[],
+                )
+                self._publish_state(last_plan=self.state.last_plan)
+                try:
+                    outcome = await driver.apply_step(step, graph, target_graph, driver_ctx)
+                except BaseException as error:
+                    err_msg = scrub_secrets_in_text(str(error) or type(error).__name__)
+                    failed_run = ExecutionRun(
+                        run_id=run_id,
+                        plan_id=f"plan-{toggle_label}",
+                        draft_id=toggle_label,
+                        execution_mode="live_driver_apply",
+                        status="failed",
+                        started_at=now,
+                        finished_at=time.time(),
+                        step_results=[
+                            StepOutcome(step_id=step.step_id, node_id=node.id, status="failed", detail=err_msg)
+                        ],
+                        rollback_reason=f"on-demand toggle failed: {err_msg}",
+                    )
+                    self._active_run = None
+                    self._recent_runs.append(failed_run)
+                    self._publish_state(last_plan=self.state.last_plan)
+                    if isinstance(error, Exception):
+                        raise ActionError(f"live toggle failed for {node.id!r}: {err_msg}", status=502) from error
+                    raise
+                done_run = ExecutionRun(
+                    run_id=run_id,
+                    plan_id=f"plan-{toggle_label}",
+                    draft_id=toggle_label,
+                    execution_mode="live_driver_apply",
+                    status="completed",
+                    started_at=now,
+                    finished_at=time.time(),
+                    step_results=[outcome],
+                )
+                self._active_run = None
+                self._recent_runs.append(done_run)
+                self._publish_state(last_plan=self.state.last_plan)
+                did_run = self._executed_runtime_command([outcome])
+                timeout_s = await asyncio.to_thread(self._contract_startup_timeout, node)
+                transition: Literal["starting", "stopping"] | None = (
+                    ("starting" if enabled else "stopping") if did_run else None
+                )
+                return graph, True, transition, timeout_s
+
             if node.config.enabled == enabled:
-                return graph, False
+                return graph, False, None, 180
 
             updated_node = node.model_copy(update={"config": node.config.model_copy(update={"enabled": enabled})})
             next_nodes = [updated_node if item.id == node.id else item for item in graph.nodes]
@@ -488,7 +641,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     next_graph=next_graph,
                     label=toggle_label,
                 )
-                return committed, True
+                return committed, True, None, 180
 
             if self._drivers is None:
                 raise ActionError("live driver registry is not configured", status=503)
@@ -605,11 +758,102 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 self._recent_runs.append(done_run)
                 self._publish_state(last_plan=None)
                 self.publish(PlanApplied(plan_id=plan.plan_id, revision=committed.revision, steps=len(step_results)))
-                return committed, True
+                did_run = self._executed_runtime_command(step_results)
+                timeout_s = await asyncio.to_thread(self._contract_startup_timeout, node)
+                transition_out: Literal["starting", "stopping"] | None = (
+                    ("starting" if enabled else "stopping") if did_run else None
+                )
+                return committed, True, transition_out, timeout_s
             finally:
                 if not completed_ok and self._active_run is not None:
                     self._active_run = None
                     self._publish_state(last_plan=self.state.last_plan)
+
+    async def execute_contract_action(self, *, node_id: str, action_id: str) -> StepOutcome:
+        """Execute an allowlisted `fleet.service.json` action under `_apply_lock` without bumping committed.revision."""
+        async with self._apply_lock:
+            if self._pending_dead_man is not None:
+                raise ActionError(
+                    f"live execution run {self._pending_dead_man.run.run_id!r} is awaiting dead-man confirmation; "
+                    "confirm or roll back before invoking service actions",
+                    status=409,
+                )
+            if self.config.execution_mode != "live_driver_apply":
+                raise ActionError(
+                    "invoking live service contract actions requires planner execution_mode='live_driver_apply'",
+                    status=409,
+                )
+            await self._topology.reload_from_db()
+            graph = self._topology.committed
+            node = graph.node_map().get(node_id)
+            if node is None:
+                raise ActionError(f"unknown service node {scrub_identifier(node_id)}", status=404)
+            if not isinstance(node.config, AppServiceConfig):
+                raise ActionError(f"node {node_id!r} is not an app_service", status=400)
+            if not node.config.controllable or node.lifecycle != "live":
+                raise ActionError(f"service {node_id!r} is not live and controllable", status=403)
+            local_host_id = self._local_host_node_id()
+            if local_host_id is None or node.config.host_node_id != local_host_id:
+                raise ActionError(
+                    f"service {node_id!r} runs on remote host {node.config.host_node_id!r}; "
+                    "contract actions only execute on the local host",
+                    status=403,
+                )
+            observed_host = self._observed_local_hostname()
+            if not host_identity_matches(graph.node_map().get(local_host_id), observed_host):
+                raise ActionError(
+                    f"observed machine hostname {observed_host!r} "
+                    f"does not match configured local host {local_host_id!r}",
+                    status=403,
+                )
+            if self._drivers is None:
+                raise ActionError("live driver registry is not configured", status=503)
+            driver = self._drivers.get("app_service")
+            if not isinstance(driver, AppServiceDriver):
+                raise ActionError("app_service live driver unavailable", status=503)
+            driver_ctx = await self._build_driver_context()
+            run_id = f"run-{secrets.token_hex(6)}"
+            now = time.time()
+            try:
+                outcome = await driver.invoke_contract_action(node, graph, action_id, driver_ctx)
+            except Exception as error:
+                err_msg = scrub_secrets_in_text(str(error) or type(error).__name__)
+                self._recent_runs.append(
+                    ExecutionRun(
+                        run_id=run_id,
+                        plan_id=f"action-{node.id}-{action_id}",
+                        draft_id=f"action-{action_id}",
+                        execution_mode="live_driver_apply",
+                        status="failed",
+                        started_at=now,
+                        finished_at=time.time(),
+                        step_results=[
+                            StepOutcome(
+                                step_id=f"action-{node.id}-{action_id}",
+                                node_id=node.id,
+                                status="failed",
+                                detail=err_msg,
+                            )
+                        ],
+                        rollback_reason=err_msg,
+                    )
+                )
+                self._publish_state(last_plan=self.state.last_plan)
+                raise ActionError(f"contract action {action_id!r} failed: {err_msg}", status=502) from error
+            self._recent_runs.append(
+                ExecutionRun(
+                    run_id=run_id,
+                    plan_id=f"action-{node.id}-{action_id}",
+                    draft_id=f"action-{action_id}",
+                    execution_mode="live_driver_apply",
+                    status="completed",
+                    started_at=now,
+                    finished_at=time.time(),
+                    step_results=[outcome],
+                )
+            )
+            self._publish_state(last_plan=self.state.last_plan)
+            return outcome
 
     async def _rollback_executed_steps(
         self,

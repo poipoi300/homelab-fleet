@@ -17,6 +17,7 @@ import {
   type ApprovalReceipt,
   type AuditState,
   applyStreamMessage,
+  type CapabilitiesState,
   type CloneBladeResult,
   callServiceAction,
   type DashboardState,
@@ -36,6 +37,7 @@ import {
   type ProvisioningBundle,
   type ResolvedProfile,
   type ServiceDescriptor,
+  type StepOutcome,
   type StreamMessage,
   type TopologyEdge,
   type TopologyState,
@@ -64,6 +66,22 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutGrid }[] = [
 
 const PLACEHOLDER_ARCUS_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const THEME_STORAGE_KEY = "homelab-fleet-theme";
+
+function makeDraftId(prefix: string, slug: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  const maxSlugLen = Math.max(1, 63 - prefix.length - rand.length - 2);
+  const cleanSlug =
+    slug
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, maxSlugLen)
+      .replace(/-+$/g, "") || "item";
+  return `${prefix}-${cleanSlug}-${rand}`;
+}
 
 function detectInitialTheme(): "dark" | "light" {
   if (typeof window !== "undefined") {
@@ -436,6 +454,7 @@ export function App({
   };
 
   const dashboardState = (states.dashboard?.state ?? {}) as Partial<DashboardState>;
+  const capabilitiesState = (states.capabilities?.state ?? {}) as Partial<CapabilitiesState>;
   const rackState = (states.rack?.state ?? {
     racks: [],
     off_rack_nodes: [],
@@ -620,6 +639,7 @@ export function App({
             <DashboardView
               cards={dashboardState.cards ?? []}
               categories={dashboardState.categories ?? []}
+              capabilities={capabilitiesState.services ?? []}
               onToggle={(nodeId, enabled) => {
                 setError(null);
                 void callServiceAction("dashboard", "toggle-service", {
@@ -631,6 +651,38 @@ export function App({
                 setError(null);
                 await callServiceAction("inventory", "probe-fleet", {});
               }}
+              onStagePin={async (nodeId, contractId) => {
+                setError(null);
+                const draftId = makeDraftId("pin", contractId);
+                const draft = await callServiceAction<Draft>("capabilities", "stage-pin", {
+                  node_id: nodeId,
+                  contract_id: contractId,
+                  draft_id: draftId,
+                });
+                const seq = nextDraftMutationSeq(draft.draft_id);
+                stageOptimisticDraft(draft, seq);
+                return draft;
+              }}
+              onStageExposure={async (nodeId, payload) => {
+                setError(null);
+                const draftId = makeDraftId("exp", nodeId);
+                const draft = await callServiceAction<Draft>("capabilities", "stage-exposure", {
+                  node_id: nodeId,
+                  draft_id: draftId,
+                  ...payload,
+                });
+                const seq = nextDraftMutationSeq(draft.draft_id);
+                stageOptimisticDraft(draft, seq);
+                return draft;
+              }}
+              onInvokeServiceAction={async (nodeId, actionId) => {
+                setError(null);
+                return await callServiceAction<StepOutcome>("capabilities", "invoke-action", {
+                  node_id: nodeId,
+                  action_id: actionId,
+                });
+              }}
+              onOpenPlan={() => setActiveView("plan")}
             />
           ) : null}
           {activeView === "rack" ? (

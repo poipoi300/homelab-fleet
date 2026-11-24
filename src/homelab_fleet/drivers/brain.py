@@ -31,6 +31,7 @@ from homelab_fleet.drivers.protocol import (
     StepOutcome,
     host_identity_matches,
 )
+from homelab_fleet.drivers.service_contract import resolve_verified_contract, systemd_user_bus_available
 
 
 def _caddy_admin_url(node: FleetNode, graph: TopologyGraph) -> str:
@@ -636,17 +637,54 @@ class AppServiceDriver:
         )
 
     @staticmethod
-    def _is_descriptive_only_update(step: PlanStep) -> bool:
-        if step.operation != "update" or not step.changes:
+    def _requires_runtime_command(
+        step: PlanStep,
+        before_graph: TopologyGraph,
+        after_graph: TopologyGraph,
+    ) -> bool:
+        """Return True ONLY when a step actually transitions running state (never for pins/policy/metadata edits)."""
+        if step.operation in {"start", "stop"}:
+            return True
+        before_node = before_graph.node_map().get(step.node_id)
+        after_node = after_graph.node_map().get(step.node_id)
+        if before_node is not None and after_node is not None:
+            if isinstance(before_node.config, AppServiceConfig) and isinstance(after_node.config, AppServiceConfig):
+                return before_node.config.enabled != after_node.config.enabled
             return False
-        exec_fields = {
-            "config.enabled",
-            "config.runtime",
-            "config.host_node_id",
-            "config.forge_project_id",
-            "overrides",
-        }
-        return all(change.field not in exec_fields for change in step.changes)
+        return (
+            step.operation == "create"
+            and after_node is not None
+            and isinstance(after_node.config, AppServiceConfig)
+            and after_node.config.lifecycle_policy == "desired_state"
+            and after_node.config.enabled
+        )
+
+    @staticmethod
+    def _rollback_requires_runtime_command(step: PlanStep) -> bool:
+        if step.operation in {"start", "stop"}:
+            return True
+        return any(change.field == "config.enabled" for change in step.changes)
+
+    @staticmethod
+    def _check_local_execution(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> None:
+        assert isinstance(node.config, AppServiceConfig)
+        if ctx.local_host_node_id is None or node.config.host_node_id != ctx.local_host_node_id:
+            raise DriverError(
+                f"refusing to execute local runtime control for {node.id!r} on remote host "
+                f"{node.config.host_node_id!r} (local host is {ctx.local_host_node_id!r})"
+            )
+        host_node = graph.node_map().get(node.config.host_node_id)
+        if not host_identity_matches(host_node, ctx.observed_hostname):
+            raise DriverError(
+                f"refusing to execute local runtime control for {node.id!r}: "
+                f"observed host {ctx.observed_hostname!r} does not match {node.config.host_node_id!r}"
+            )
+
+    @staticmethod
+    def _assert_user_bus_available(ctx: DriverContext) -> None:
+        bus_ok = ctx.user_bus_available if ctx.user_bus_available is not None else systemd_user_bus_available()
+        if not bus_ok:
+            raise DriverError("systemd user session bus (XDG_RUNTIME_DIR/bus) is unavailable")
 
     async def _toggle_runtime(
         self,
@@ -658,10 +696,40 @@ class AppServiceDriver:
         require_local: bool = False,
     ) -> str:
         assert isinstance(node.config, AppServiceConfig)
-        unit = node.overrides.get("systemd_unit")
+        contract_id = node.config.service_contract_id
+        if contract_id is not None:
+            self._check_local_execution(node, graph, ctx)
+            expected_sha = node.config.descriptor_sha256
+            if expected_sha is None:
+                raise DriverError(
+                    f"service {node.id!r} references contract {contract_id!r} without a pinned descriptor_sha256; "
+                    "pin and approve the descriptor first"
+                )
+            doc = resolve_verified_contract(
+                ctx.contract_scan_roots,
+                contract_id=contract_id,
+                expected_sha256=expected_sha,
+            )
+            lc = doc.capabilities.lifecycle
+            if lc is None or not lc.enabled:
+                raise DriverError(f"service contract {contract_id!r} has not opted into lifecycle control")
+            self._assert_user_bus_available(ctx)
+            unit = lc.supervisor.unit
+            verb = "start" if enabled else "stop"
+            argv = (
+                ["systemctl", "--user", verb, "--no-block", unit]
+                if node.config.lifecycle_policy == "on_demand"
+                else ["systemctl", "--user", verb, unit]
+            )
+            rc, _out, _err = await ctx.cmd.run(argv, timeout_s=ctx.timeout_s)
+            if rc != 0:
+                raise DriverError(f"systemctl --user {verb} {unit} exited {rc}")
+            return f"contract:{verb}:{unit}"
+
+        override_unit = node.overrides.get("systemd_unit")
         compose_file = node.overrides.get("compose_file")
         compose_service = node.overrides.get("compose_service")
-        will_exec_systemd = node.config.runtime == "systemd" and isinstance(unit, str) and bool(unit)
+        will_exec_systemd = node.config.runtime == "systemd" and isinstance(override_unit, str) and bool(override_unit)
         will_exec_compose = (
             node.config.runtime == "docker"
             and isinstance(compose_file, str)
@@ -670,24 +738,20 @@ class AppServiceDriver:
             and bool(compose_service)
         )
         if require_local or will_exec_systemd or will_exec_compose:
-            if ctx.local_host_node_id is None or node.config.host_node_id != ctx.local_host_node_id:
-                raise DriverError(
-                    f"refusing to execute local runtime control for {node.id!r} on remote host "
-                    f"{node.config.host_node_id!r} (local host is {ctx.local_host_node_id!r})"
-                )
-            host_node = graph.node_map().get(node.config.host_node_id)
-            if not host_identity_matches(host_node, ctx.observed_hostname):
-                raise DriverError(
-                    f"refusing to execute local runtime control for {node.id!r}: "
-                    f"observed host {ctx.observed_hostname!r} does not match {node.config.host_node_id!r}"
-                )
+            self._check_local_execution(node, graph, ctx)
         if will_exec_systemd:
-            assert isinstance(unit, str)
+            assert isinstance(override_unit, str)
+            self._assert_user_bus_available(ctx)
             verb = "start" if enabled else "stop"
-            rc, _out, _err = await ctx.cmd.run(["systemctl", "--user", verb, unit], timeout_s=ctx.timeout_s)
+            argv = (
+                ["systemctl", "--user", verb, "--no-block", override_unit]
+                if node.config.lifecycle_policy == "on_demand"
+                else ["systemctl", "--user", verb, override_unit]
+            )
+            rc, _out, _err = await ctx.cmd.run(argv, timeout_s=ctx.timeout_s)
             if rc != 0:
-                raise DriverError(f"systemctl --user {verb} {unit} exited {rc}")
-            return f"systemctl:{verb}:{unit}"
+                raise DriverError(f"systemctl --user {verb} {override_unit} exited {rc}")
+            return f"systemctl:{verb}:{override_unit}"
         if will_exec_compose:
             assert isinstance(compose_file, str) and isinstance(compose_service, str)
             argv = (
@@ -701,10 +765,52 @@ class AppServiceDriver:
             return f"compose:{'up' if enabled else 'stop'}:{compose_service}"
         return f"desired_state:enabled={enabled}"
 
+    async def invoke_contract_action(
+        self,
+        node: FleetNode,
+        graph: TopologyGraph,
+        action_id: str,
+        ctx: DriverContext,
+    ) -> StepOutcome:
+        """Execute an allowlisted action declared in a verified `fleet.service.json` contract."""
+        started = time.perf_counter()
+        if not isinstance(node.config, AppServiceConfig):
+            raise DriverError(f"node {node.id!r} is not an app_service")
+        self._check_local_execution(node, graph, ctx)
+        contract_id = node.config.service_contract_id
+        expected_sha = node.config.descriptor_sha256
+        if contract_id is None or expected_sha is None:
+            raise DriverError(f"service {node.id!r} does not have a pinned fleet.service.json contract")
+        doc = resolve_verified_contract(
+            ctx.contract_scan_roots,
+            contract_id=contract_id,
+            expected_sha256=expected_sha,
+        )
+        spec = next((item for item in doc.capabilities.actions if item.id == action_id), None)
+        if spec is None:
+            raise DriverError(f"action {action_id!r} is not declared in service contract {contract_id!r}")
+        lc = doc.capabilities.lifecycle
+        if lc is None or not lc.enabled:
+            raise DriverError(f"service contract {contract_id!r} has no enabled lifecycle supervisor for actions")
+        self._assert_user_bus_available(ctx)
+        unit = lc.supervisor.unit
+        verb = "restart" if spec.kind == "systemctl_restart" else "reload"
+        rc, _out, _err = await ctx.cmd.run(["systemctl", "--user", verb, "--no-block", unit], timeout_s=ctx.timeout_s)
+        if rc != 0:
+            raise DriverError(f"systemctl --user {verb} {unit} exited {rc}")
+        return StepOutcome(
+            step_id=f"action-{node.id}-{action_id}",
+            node_id=node.id,
+            status="ok",
+            detail=f"Executed contract action {action_id!r} ({verb} {unit})",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            changes=[f"contract:{verb}:{unit}"],
+        )
+
     async def apply_step(
         self,
         step: PlanStep,
-        _before_graph: TopologyGraph,
+        before_graph: TopologyGraph,
         after_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome:
@@ -717,12 +823,12 @@ class AppServiceDriver:
                 status="skipped",
                 detail="App service absent in after_graph",
             )
-        if self._is_descriptive_only_update(step):
+        if not self._requires_runtime_command(step, before_graph, after_graph):
             return StepOutcome(
                 step_id=step.step_id,
                 node_id=node.id,
                 status="ok",
-                detail="Applied descriptive app service metadata (no runtime command)",
+                detail="Applied app service metadata/policy (no runtime command)",
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 changes=["desired_state:metadata_only"],
             )
@@ -758,12 +864,12 @@ class AppServiceDriver:
                 status="skipped",
                 detail="App service absent in before_graph",
             )
-        if self._is_descriptive_only_update(step):
+        if not self._rollback_requires_runtime_command(step):
             return StepOutcome(
                 step_id=step.step_id,
                 node_id=node.id,
                 status="rolled_back",
-                detail="Restored descriptive app service metadata (no runtime command)",
+                detail="Restored app service metadata/policy (no runtime command)",
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 changes=["desired_state:metadata_only"],
             )

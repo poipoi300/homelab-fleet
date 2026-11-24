@@ -14,6 +14,7 @@ from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry
 from homelab_fleet.drivers.registry import default_live_driver_registry
 from homelab_fleet.services.audit import AuditService
+from homelab_fleet.services.capabilities import CapabilitiesService
 from homelab_fleet.services.dashboard import DashboardService
 from homelab_fleet.services.drivers import DriversService
 from homelab_fleet.services.inventory import InventoryService
@@ -46,9 +47,16 @@ def build_runtime(
         driver_context=ctx,
     )
     dashboard = DashboardService(runtime, topology, inventory, profiles, planner=planner)
+    capabilities = CapabilitiesService(
+        runtime,
+        topology,
+        inventory,
+        planner,
+        user_bus_override=ctx.user_bus_available,
+    )
     drivers = DriversService(runtime)
     audit = AuditService(runtime)
-    runtime.register([topology, rack, dashboard, profiles, planner, inventory, drivers, audit])
+    runtime.register([topology, rack, dashboard, capabilities, profiles, planner, inventory, drivers, audit])
     return runtime
 
 

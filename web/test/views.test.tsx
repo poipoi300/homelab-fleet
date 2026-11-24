@@ -2048,6 +2048,247 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect("api_secret" in (updatedBlade.overrides ?? {})).toBe(false);
   });
 
+  test("DashboardView renders on-demand transitions and interactive Capabilities drawer (pin, SchemaForm exposure, actions)", async () => {
+    const toggled: Array<[string, boolean]> = [];
+    const pinned: Array<[string, string]> = [];
+    const exposed: Array<[string, Record<string, unknown>]> = [];
+    const actionsInvoked: Array<[string, string]> = [];
+    let openedPlan = false;
+    const baseDraft = {
+      draft_id: "exp-st-1",
+      title: "Exposure",
+      base_revision: 1,
+      source: "ui" as const,
+      created_at: 1,
+      topology_hash: "a".repeat(64),
+      graph: { schema_version: 1 as const, revision: 1, racks: [], nodes: [], edges: [] },
+    };
+    render(
+      <DashboardView
+        categories={["AI & Creative"]}
+        cards={[
+          {
+            node_id: "st-ondemand",
+            title: "SillyTavern",
+            category: "AI & Creative",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://127.0.0.1:8000",
+            port: 8000,
+            status: "offline",
+            status_source: "observed",
+            drift: false,
+            controllable: true,
+            enabled: true,
+            lifecycle_policy: "on_demand",
+            has_capabilities: true,
+            runtime: "systemd",
+            tags: [],
+          },
+          {
+            node_id: "st-starting",
+            title: "Booting App",
+            category: "AI & Creative",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://127.0.0.1:8002",
+            port: 8002,
+            status: "starting",
+            status_source: "observed",
+            drift: false,
+            controllable: true,
+            enabled: true,
+            lifecycle_policy: "on_demand",
+            has_capabilities: false,
+            runtime: "systemd",
+            tags: [],
+          },
+          {
+            node_id: "st-unpinned",
+            title: "Unpinned App",
+            category: "AI & Creative",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://127.0.0.1:8003",
+            port: 8003,
+            status: "stopping",
+            status_source: "observed",
+            drift: false,
+            controllable: true,
+            enabled: false,
+            lifecycle_policy: "on_demand",
+            has_capabilities: true,
+            runtime: "systemd",
+            tags: [],
+          },
+        ]}
+        capabilities={[
+          {
+            node_id: "st-ondemand",
+            contract_id: "sillytavern",
+            name: "SillyTavern",
+            verification: "verified",
+            pinned_sha256: "a".repeat(64),
+            observed_sha256: "a".repeat(64),
+            source_path: "/home/operator/src/SillyTavern-local/fleet.service.json",
+            current_exposure_mode: "loopback",
+            exposure_form_schema: {
+              type: "object",
+              properties: {
+                mode: {
+                  type: "string",
+                  title: "Exposure Mode",
+                  enum: ["loopback", "lan", "reverse_proxy"],
+                  default: "loopback",
+                  "x-ui": {
+                    widget: "select",
+                    enum_labels: {
+                      loopback: "Loopback only",
+                      lan: "LAN accessible",
+                      reverse_proxy: "Reverse proxy",
+                    },
+                  },
+                },
+              },
+              required: ["mode"],
+            },
+            descriptor: {
+              schema_version: 1,
+              id: "sillytavern",
+              name: "SillyTavern",
+              summary: "Local LLM UI",
+              category: "AI & Creative",
+              port: 8000,
+              protocol: "tcp",
+              bind_host: "127.0.0.1",
+              open_path: "/",
+              health_path: "/",
+              capabilities: {
+                lifecycle: {
+                  enabled: true,
+                  policy: "on_demand",
+                  supervisor: { kind: "systemd-user", unit: "sillytavern.service" },
+                  startup_timeout_s: 180,
+                },
+                exposure: {
+                  enabled: true,
+                  supported_modes: ["loopback", "lan", "reverse_proxy"],
+                  default_mode: "loopback",
+                  lan_bind_host: "0.0.0.0",
+                  reverse_proxy_hostname: "tavern.home.arpa",
+                  auth_required: false,
+                },
+                actions: [
+                  {
+                    id: "restart",
+                    title: "Restart SillyTavern",
+                    description: "Restart service",
+                    kind: "systemctl_restart",
+                    confirm: true,
+                  },
+                ],
+              },
+            },
+          },
+          {
+            node_id: "st-unpinned",
+            contract_id: "unpinned-svc",
+            name: "Unpinned App",
+            verification: "unpinned",
+            pinned_sha256: null,
+            observed_sha256: "b".repeat(64),
+            source_path: "/tmp/unpinned/fleet.service.json",
+            current_exposure_mode: "loopback",
+            exposure_form_schema: null,
+            descriptor: null,
+          },
+        ]}
+        onToggle={(id, next) => toggled.push([id, next])}
+        onStagePin={async (id, cid) => {
+          pinned.push([id, cid]);
+          return baseDraft;
+        }}
+        onStageExposure={async (id, payload) => {
+          exposed.push([id, payload]);
+          return baseDraft;
+        }}
+        onInvokeServiceAction={async (id, act) => {
+          actionsInvoked.push([id, act]);
+          return {
+            step_id: "act-1",
+            node_id: id,
+            status: "ok",
+            detail: "Restarted sillytavern.service",
+            duration_ms: 10,
+            changes: ["contract:restart:sillytavern.service"],
+          };
+        }}
+        onOpenPlan={() => {
+          openedPlan = true;
+        }}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Starting..." }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Stopping..." }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(toggled).toEqual([["st-ondemand", true]]);
+
+    // Open verified SillyTavern Capabilities drawer, submit exposure form, invoke restart action, and jump to Plan
+    const [firstCapBtn, secondCapBtn] = screen.getAllByRole("button", { name: "Capabilities" });
+    if (!firstCapBtn || !secondCapBtn) throw new Error("Expected two Capabilities buttons");
+    fireEvent.click(firstCapBtn);
+    expect(screen.getByText("sillytavern.service")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Exposure Mode"), { target: { value: "lan" } });
+    fireEvent.click(screen.getByRole("button", { name: "Stage exposure draft" }));
+    await waitFor(() => expect(exposed.length).toBe(1));
+    expect(exposed[0]?.[1]).toMatchObject({ mode: "lan" });
+    fireEvent.click(screen.getByRole("button", { name: "Review in Plan & Apply" }));
+    expect(openedPlan).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Restart SillyTavern" }));
+    await waitFor(() => expect(actionsInvoked).toEqual([["st-ondemand", "restart"]]));
+
+    // Open unpinned service drawer and stage contract pin
+    fireEvent.click(secondCapBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Stage contract pin" }));
+    await waitFor(() => expect(pinned).toEqual([["st-unpinned", "unpinned-svc"]]));
+
+    // R5: Degraded or unknown on-demand service offers BOTH Start and Stop buttons!
+    cleanup();
+    const dualToggled: Array<[string, boolean]> = [];
+    render(
+      <DashboardView
+        categories={["AI & Creative"]}
+        cards={[
+          {
+            node_id: "st-degraded",
+            title: "Degraded On-Demand",
+            category: "AI & Creative",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://127.0.0.1:8000",
+            port: 8000,
+            status: "degraded",
+            status_source: "observed",
+            drift: false,
+            controllable: true,
+            enabled: true,
+            lifecycle_policy: "on_demand",
+            has_capabilities: false,
+            runtime: "systemd",
+            tags: [],
+          },
+        ]}
+        onToggle={(id, next) => dualToggled.push([id, next])}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(dualToggled).toEqual([
+      ["st-degraded", true],
+      ["st-degraded", false],
+    ]);
+  });
+
   test("DashboardView renders offline and drift badges and derives Start/Stop from enabled state", () => {
     const toggled: Array<[string, boolean]> = [];
     render(
@@ -2066,6 +2307,8 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             drift: false,
             controllable: true,
             enabled: true,
+            lifecycle_policy: "desired_state",
+            has_capabilities: false,
             runtime: "systemd",
             tags: [],
           },
@@ -2081,6 +2324,8 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             drift: true,
             controllable: true,
             enabled: false,
+            lifecycle_policy: "desired_state",
+            has_capabilities: false,
             runtime: "systemd",
             tags: [],
           },
@@ -2097,5 +2342,210 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       ["st-down", false],
       ["st-drift", true],
     ]);
+  });
+
+  test("App wires capabilities stage-pin, stage-exposure, and invoke-action to backend actions", async () => {
+    const called: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockDraft = {
+      draft_id: "draft-cap-1",
+      title: "Capability Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 1,
+      topology_hash: "c".repeat(64),
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: [], edges: [] },
+    };
+    let failAction = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      called.push({ url, body });
+      if (url.includes("/capabilities/actions/stage-pin")) {
+        return new Response(JSON.stringify(mockDraft), { status: 200 });
+      }
+      if (url.includes("/capabilities/actions/stage-exposure")) {
+        return new Response(JSON.stringify(mockDraft), { status: 200 });
+      }
+      if (url.includes("/capabilities/actions/invoke-action")) {
+        if (failAction) {
+          return new Response(JSON.stringify({ detail: "action refused" }), { status: 409 });
+        }
+        return new Response(
+          JSON.stringify({
+            step_id: "act-1",
+            node_id: "sillytavern-app",
+            status: "ok",
+            detail: "Restarted sillytavern.service",
+            duration_ms: 8,
+            changes: ["contract:restart:sillytavern.service"],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const capStates = {
+      ...SAMPLE_STATES,
+      dashboard: {
+        rev: 1,
+        state: {
+          categories: ["AI & Creative"],
+          cards: [
+            {
+              node_id: "sillytavern-app",
+              title: "SillyTavern",
+              category: "AI & Creative",
+              host_label: "workstation-1.home.arpa",
+              launch_url: "http://127.0.0.1:8000",
+              port: 8000,
+              status: "offline",
+              status_source: "observed",
+              drift: false,
+              controllable: true,
+              enabled: true,
+              lifecycle_policy: "on_demand",
+              has_capabilities: true,
+              runtime: "systemd",
+              tags: [],
+            },
+            {
+              node_id: "unpinned-app",
+              title: "Unpinned App",
+              category: "AI & Creative",
+              host_label: "workstation-1.home.arpa",
+              launch_url: "http://127.0.0.1:8004",
+              port: 8004,
+              status: "offline",
+              status_source: "observed",
+              drift: false,
+              controllable: false,
+              enabled: false,
+              lifecycle_policy: "on_demand",
+              has_capabilities: true,
+              runtime: "systemd",
+              tags: [],
+            },
+          ],
+        },
+      },
+      capabilities: {
+        rev: 1,
+        state: {
+          scan_roots: ["/tmp"],
+          warnings: [],
+          services: [
+            {
+              node_id: "sillytavern-app",
+              contract_id: "sillytavern",
+              name: "SillyTavern",
+              verification: "verified",
+              pinned_sha256: "a".repeat(64),
+              observed_sha256: "a".repeat(64),
+              source_path: "/tmp/SillyTavern/fleet.service.json",
+              current_exposure_mode: "loopback",
+              exposure_form_schema: {
+                type: "object",
+                properties: {
+                  mode: {
+                    type: "string",
+                    title: "Exposure Mode",
+                    enum: ["loopback", "lan", "caddy_https"],
+                    default: "loopback",
+                  },
+                  hostname: { type: "string", title: "Reverse-Proxy Hostname" },
+                  auth_required: { type: "boolean", title: "Require Authelia SSO" },
+                },
+              },
+              descriptor: {
+                schema_version: 1,
+                id: "sillytavern",
+                name: "SillyTavern",
+                summary: "Local LLM chat UI",
+                port: 8000,
+                capabilities: {
+                  lifecycle: {
+                    policy: "on_demand",
+                    supervisor: { kind: "systemd_user", unit: "sillytavern.service" },
+                  },
+                  exposure: {
+                    supported_modes: ["loopback", "lan", "caddy_https"],
+                    supports_auth_gate: true,
+                  },
+                  actions: [
+                    {
+                      id: "restart",
+                      title: "Restart SillyTavern",
+                      description: "Restart service",
+                      kind: "systemctl_restart",
+                      confirm: true,
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              node_id: "unpinned-app",
+              contract_id: "unpinned",
+              name: "Unpinned App",
+              verification: "unpinned",
+              pinned_sha256: null,
+              observed_sha256: "b".repeat(64),
+              source_path: "/tmp/unpinned/fleet.service.json",
+              current_exposure_mode: "loopback",
+              exposure_form_schema: null,
+              descriptor: null,
+            },
+          ],
+        },
+      },
+    };
+
+    render(
+      <App
+        initialStates={capStates}
+        initialDescriptors={SAMPLE_DESCRIPTORS}
+        initialConfigs={{}}
+        disableLiveFetch
+      />,
+    );
+    const [verifiedCapBtn, unpinnedCapBtn] = screen.getAllByRole("button", {
+      name: "Capabilities",
+    });
+    if (!verifiedCapBtn || !unpinnedCapBtn) throw new Error("Expected two Capabilities buttons");
+
+    fireEvent.click(verifiedCapBtn);
+    fireEvent.change(screen.getByLabelText("Exposure Mode"), { target: { value: "caddy_https" } });
+    fireEvent.change(screen.getByLabelText("Reverse-Proxy Hostname"), {
+      target: { value: "st.home.arpa" },
+    });
+    fireEvent.click(screen.getByLabelText("Require Authelia SSO"));
+    fireEvent.click(screen.getByRole("button", { name: "Stage exposure draft" }));
+    await waitFor(() =>
+      expect(called.some((c) => c.url.includes("/capabilities/actions/stage-exposure"))).toBe(true),
+    );
+    const expCall = called.find((c) => c.url.includes("/capabilities/actions/stage-exposure"));
+    expect(expCall?.body).toMatchObject({
+      node_id: "sillytavern-app",
+      mode: "caddy_https",
+      hostname: "st.home.arpa",
+      auth_required: false,
+    });
+    expect(String(expCall?.body.draft_id ?? "").length).toBeLessThanOrEqual(63);
+
+    fireEvent.click(screen.getByRole("button", { name: "Restart SillyTavern" }));
+    await waitFor(() =>
+      expect(called.some((c) => c.url.includes("/capabilities/actions/invoke-action"))).toBe(true),
+    );
+
+    failAction = true;
+    fireEvent.click(screen.getByRole("button", { name: "Restart SillyTavern" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("action refused"));
+
+    fireEvent.click(unpinnedCapBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Stage contract pin" }));
+    await waitFor(() =>
+      expect(called.some((c) => c.url.includes("/capabilities/actions/stage-pin"))).toBe(true),
+    );
   });
 });

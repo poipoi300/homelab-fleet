@@ -113,6 +113,121 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/capabilities/actions/invoke-action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invoke service capability action
+         * @description Execute an allowlisted action declared by a verified `fleet.service.json` through PlannerService's lock.
+         */
+        post: operations["capabilities_invoke_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/capabilities/actions/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * List service capabilities
+         * @description Scan configured roots offline for `fleet.service.json` descriptors and return standardized capabilities.
+         */
+        post: operations["capabilities_refresh"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/capabilities/actions/stage-exposure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stage opt-in exposure change
+         * @description Stage a preflight-validated topology draft switching an opted-in service's exposure mode.
+         */
+        post: operations["capabilities_stage_exposure"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/capabilities/actions/stage-pin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stage service contract pin
+         * @description Stage a reviewable high-risk draft pinning a validated offline `fleet.service.json` SHA-256 onto a node.
+         */
+        post: operations["capabilities_stage_pin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/capabilities/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["capabilities_get_config"];
+        /** Endpoint */
+        put: operations["capabilities_put_config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/capabilities/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["capabilities_get_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/dashboard/actions/refresh": {
         parameters: {
             query?: never;
@@ -972,6 +1087,8 @@ export interface components {
              * @default true
              */
             controllable: boolean;
+            /** Descriptor Sha256 */
+            descriptor_sha256?: string | null;
             /**
              * Enabled
              * @default true
@@ -990,6 +1107,12 @@ export interface components {
             kind: "app_service";
             /** Launch Url */
             launch_url: string;
+            /**
+             * Lifecycle Policy
+             * @default desired_state
+             * @enum {string}
+             */
+            lifecycle_policy: "desired_state" | "on_demand";
             /** Port */
             port: number;
             /**
@@ -1004,6 +1127,8 @@ export interface components {
              * @enum {string}
              */
             runtime: "forge_project" | "systemd" | "docker" | "truenas_app" | "external";
+            /** Service Contract Id */
+            service_contract_id?: string | null;
         };
         /** ApplyPlanInput */
         ApplyPlanInput: {
@@ -1271,6 +1396,36 @@ export interface components {
              * @default 0
              */
             y: number;
+        };
+        /** CapabilitiesConfig */
+        CapabilitiesConfig: Record<string, never>;
+        /** CapabilitiesState */
+        CapabilitiesState: {
+            /** Contract Json Schema */
+            contract_json_schema: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Contract Schema Version
+             * @default 1
+             * @constant
+             */
+            contract_schema_version: 1;
+            /** Services */
+            services: components["schemas"]["ManagedServiceCapabilities"][];
+            /**
+             * User Bus Available
+             * @default false
+             */
+            user_bus_available: boolean;
+            /** Warnings */
+            warnings: string[];
+        };
+        /** CapabilitiesStateSnapshot */
+        CapabilitiesStateSnapshot: {
+            /** Rev */
+            rev: number;
+            state: components["schemas"]["CapabilitiesState"];
         };
         /** CloneBladeInput */
         CloneBladeInput: {
@@ -1698,6 +1853,37 @@ export interface components {
             /** Step Results */
             step_results: components["schemas"]["StepOutcome"][];
         };
+        /**
+         * ExposureCapability
+         * @description Opt-in network exposure capability allowing operator UI changes through Plan & Apply.
+         */
+        ExposureCapability: {
+            /**
+             * Auth Required
+             * @default true
+             */
+            auth_required: boolean;
+            /**
+             * Default Mode
+             * @default loopback
+             * @enum {string}
+             */
+            default_mode: "loopback" | "lan" | "reverse_proxy";
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Lan Bind Host
+             * @default 0.0.0.0
+             */
+            lan_bind_host: string;
+            /** Reverse Proxy Hostname */
+            reverse_proxy_hostname: string | null;
+            /** Supported Modes */
+            supported_modes: ("loopback" | "lan" | "reverse_proxy")[];
+        };
         /** FieldChange */
         FieldChange: {
             after: components["schemas"]["JsonValue"];
@@ -1912,6 +2098,13 @@ export interface components {
             rev: number;
             state: components["schemas"]["InventoryState"];
         };
+        /** InvokeServiceActionInput */
+        InvokeServiceActionInput: {
+            /** Action Id */
+            action_id: string;
+            /** Node Id */
+            node_id: string;
+        };
         /** IpmiBmcConfig */
         IpmiBmcConfig: {
             bmc_secret?: components["schemas"]["SecretRef"] | null;
@@ -1943,6 +2136,29 @@ export interface components {
             target_node_id: string;
         };
         JsonValue: unknown;
+        /**
+         * LifecycleCapability
+         * @description Opt-in start/stop lifecycle capability declared statically by a service.
+         */
+        LifecycleCapability: {
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Policy
+             * @default on_demand
+             * @enum {string}
+             */
+            policy: "desired_state" | "on_demand";
+            /**
+             * Startup Timeout S
+             * @default 180
+             */
+            startup_timeout_s: number;
+            supervisor: components["schemas"]["ServiceSupervisor"];
+        };
         /** LinuxHostConfig */
         LinuxHostConfig: {
             /** Arcus Profile */
@@ -1987,6 +2203,36 @@ export interface components {
              * @default 100
              */
             limit: number;
+        };
+        /**
+         * ManagedServiceCapabilities
+         * @description Standardized offline capability record for one managed or discovered service.
+         */
+        ManagedServiceCapabilities: {
+            /** Contract Id */
+            contract_id: string;
+            /** Current Exposure Mode */
+            current_exposure_mode: ("loopback" | "lan" | "reverse_proxy") | null;
+            descriptor: components["schemas"]["ServiceDescriptorDocument"] | null;
+            /** Exposure Form Schema */
+            exposure_form_schema: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /** Name */
+            name: string;
+            /** Node Id */
+            node_id: string | null;
+            /** Observed Sha256 */
+            observed_sha256: string | null;
+            /** Pinned Sha256 */
+            pinned_sha256: string | null;
+            /** Source Path */
+            source_path: string | null;
+            /**
+             * Verification
+             * @enum {string}
+             */
+            verification: "verified" | "unpinned" | "hash_mismatch" | "missing" | "unimported";
         };
         /** ManagesBmcEdgeData */
         ManagesBmcEdgeData: {
@@ -2406,6 +2652,41 @@ export interface components {
             ref: string;
         };
         /**
+         * ServiceActionSpec
+         * @description Allowlisted operational action declared in `fleet.service.json` (never arbitrary shell commands).
+         */
+        ServiceActionSpec: {
+            /**
+             * Confirm
+             * @default true
+             */
+            confirm: boolean;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "systemctl_restart" | "systemctl_reload";
+            /** Title */
+            title: string;
+        };
+        /**
+         * ServiceCapabilities
+         * @description Structured opt-in capabilities exposed by a service's static `fleet.service.json`.
+         */
+        ServiceCapabilities: {
+            /** Actions */
+            actions: components["schemas"]["ServiceActionSpec"][];
+            exposure: components["schemas"]["ExposureCapability"] | null;
+            lifecycle: components["schemas"]["LifecycleCapability"] | null;
+        };
+        /**
          * ServiceCard
          * @description One clickable service card shown on the default Dashboard landing page.
          */
@@ -2427,10 +2708,21 @@ export interface components {
              * @default true
              */
             enabled: boolean;
+            /**
+             * Has Capabilities
+             * @default false
+             */
+            has_capabilities: boolean;
             /** Host Label */
             host_label: string;
             /** Launch Url */
             launch_url: string;
+            /**
+             * Lifecycle Policy
+             * @default desired_state
+             * @enum {string}
+             */
+            lifecycle_policy: "desired_state" | "on_demand";
             /** Node Id */
             node_id: string;
             /** Port */
@@ -2444,7 +2736,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "online" | "offline" | "degraded" | "stopped" | "planned" | "unknown";
+            status: "online" | "offline" | "degraded" | "stopped" | "starting" | "stopping" | "planned" | "unknown";
             /**
              * Status Source
              * @default modeled
@@ -2476,6 +2768,70 @@ export interface components {
             };
             /** Title */
             title: string;
+        };
+        /**
+         * fleet.service.json
+         * @description Offline standardized service capability schema consumed by homelab-fleet.
+         */
+        ServiceDescriptorDocument: {
+            /**
+             * Bind Host
+             * @default 127.0.0.1
+             */
+            bind_host: string;
+            capabilities: components["schemas"]["ServiceCapabilities"];
+            /**
+             * Category
+             * @default Apps
+             */
+            category: string;
+            /**
+             * Health Path
+             * @default /
+             */
+            health_path: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Open Path
+             * @default /
+             */
+            open_path: string;
+            /** Port */
+            port: number;
+            /**
+             * Protocol
+             * @default tcp
+             * @enum {string}
+             */
+            protocol: "tcp" | "udp";
+            /**
+             * Schema Version
+             * @default 1
+             * @constant
+             */
+            schema_version: 1;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+        };
+        /**
+         * ServiceSupervisor
+         * @description Single-owner process supervisor declaration (converges CLI scripts, forge, and homelab-fleet).
+         */
+        ServiceSupervisor: {
+            /**
+             * Kind
+             * @default systemd-user
+             * @constant
+             */
+            kind: "systemd-user";
+            /** Unit */
+            unit: string;
         };
         /** SimulateInput */
         SimulateInput: {
@@ -2511,6 +2867,37 @@ export interface components {
              * @default true
              */
             multi: boolean;
+        };
+        /** StageExposureInput */
+        StageExposureInput: {
+            /** Auth Required */
+            auth_required?: boolean | null;
+            /**
+             * Draft Id
+             * @default update-service-exposure
+             */
+            draft_id: string;
+            /** Hostname */
+            hostname?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "loopback" | "lan" | "reverse_proxy";
+            /** Node Id */
+            node_id: string;
+        };
+        /** StagePinInput */
+        StagePinInput: {
+            /** Contract Id */
+            contract_id: string;
+            /**
+             * Draft Id
+             * @default pin-service-contract
+             */
+            draft_id: string;
+            /** Node Id */
+            node_id: string;
         };
         /** StageSeedCorrectionsInput */
         StageSeedCorrectionsInput: {
@@ -3045,6 +3432,211 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AuditStateSnapshot"];
+                };
+            };
+        };
+    };
+    capabilities_invoke_action: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InvokeServiceActionInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StepOutcome"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capabilities_refresh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilitiesState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capabilities_stage_exposure: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StageExposureInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Draft"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capabilities_stage_pin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StagePinInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Draft"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capabilities_get_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilitiesConfig"];
+                };
+            };
+        };
+    };
+    capabilities_put_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CapabilitiesConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilitiesConfig"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    capabilities_get_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilitiesStateSnapshot"];
                 };
             };
         };

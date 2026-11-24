@@ -110,6 +110,24 @@
               "widget": "toggle"
             }
           },
+          "descriptor_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Descriptor Sha256",
+            "x-ui": {
+              "advanced": true,
+              "format": "code",
+              "group": "Contract",
+              "help": "Pinned SHA-256 hash of the reviewed `fleet.service.json` (covered by topology_hash)."
+            }
+          },
           "enabled": {
             "default": true,
             "title": "Enabled",
@@ -177,6 +195,23 @@
               "group": "Dashboard"
             }
           },
+          "lifecycle_policy": {
+            "default": "desired_state",
+            "enum": [
+              "desired_state",
+              "on_demand"
+            ],
+            "title": "Lifecycle Policy",
+            "type": "string",
+            "x-ui": {
+              "enum_labels": {
+                "desired_state": "Desired state (committed revision)",
+                "on_demand": "On-demand (imperative Start/Stop without bumping revision)"
+              },
+              "group": "Runtime",
+              "widget": "select"
+            }
+          },
           "port": {
             "maximum": 65535.0,
             "minimum": 1.0,
@@ -213,6 +248,23 @@
             "x-ui": {
               "group": "Runtime",
               "widget": "select"
+            }
+          },
+          "service_contract_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Contract Id",
+            "x-ui": {
+              "advanced": true,
+              "format": "code",
+              "group": "Contract",
+              "help": "Offline `fleet.service.json` capability contract ID resolved inside forge_scan_roots."
             }
           }
         },
@@ -933,6 +985,74 @@
           }
         },
         "title": "CanvasPosition",
+        "type": "object"
+      },
+      "CapabilitiesConfig": {
+        "additionalProperties": false,
+        "properties": {},
+        "title": "CapabilitiesConfig",
+        "type": "object"
+      },
+      "CapabilitiesState": {
+        "properties": {
+          "contract_json_schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Contract Json Schema",
+            "type": "object"
+          },
+          "contract_schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Contract Schema Version",
+            "type": "integer"
+          },
+          "services": {
+            "items": {
+              "$ref": "#/components/schemas/ManagedServiceCapabilities"
+            },
+            "title": "Services",
+            "type": "array"
+          },
+          "user_bus_available": {
+            "default": false,
+            "title": "User Bus Available",
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "contract_schema_version",
+          "contract_json_schema",
+          "user_bus_available",
+          "services",
+          "warnings"
+        ],
+        "title": "CapabilitiesState",
+        "type": "object"
+      },
+      "CapabilitiesStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CapabilitiesState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "CapabilitiesStateSnapshot",
         "type": "object"
       },
       "CloneBladeInput": {
@@ -2067,6 +2187,71 @@
         "title": "ExecutionRun",
         "type": "object"
       },
+      "ExposureCapability": {
+        "additionalProperties": false,
+        "description": "Opt-in network exposure capability allowing operator UI changes through Plan & Apply.",
+        "properties": {
+          "auth_required": {
+            "default": true,
+            "title": "Auth Required",
+            "type": "boolean"
+          },
+          "default_mode": {
+            "default": "loopback",
+            "enum": [
+              "loopback",
+              "lan",
+              "reverse_proxy"
+            ],
+            "title": "Default Mode",
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "lan_bind_host": {
+            "default": "0.0.0.0",
+            "minLength": 1,
+            "title": "Lan Bind Host",
+            "type": "string"
+          },
+          "reverse_proxy_hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reverse Proxy Hostname"
+          },
+          "supported_modes": {
+            "items": {
+              "enum": [
+                "loopback",
+                "lan",
+                "reverse_proxy"
+              ],
+              "type": "string"
+            },
+            "title": "Supported Modes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled",
+          "supported_modes",
+          "default_mode",
+          "lan_bind_host",
+          "reverse_proxy_hostname",
+          "auth_required"
+        ],
+        "title": "ExposureCapability",
+        "type": "object"
+      },
       "FieldChange": {
         "additionalProperties": false,
         "properties": {
@@ -2700,6 +2885,33 @@
         "title": "InventoryStateSnapshot",
         "type": "object"
       },
+      "InvokeServiceActionInput": {
+        "additionalProperties": false,
+        "properties": {
+          "action_id": {
+            "maxLength": 63,
+            "title": "Action Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "node_id": {
+            "maxLength": 63,
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "action_id"
+        ],
+        "title": "InvokeServiceActionInput",
+        "type": "object"
+      },
       "IpmiBmcConfig": {
         "additionalProperties": false,
         "properties": {
@@ -2787,6 +2999,44 @@
         "type": "object"
       },
       "JsonValue": {},
+      "LifecycleCapability": {
+        "additionalProperties": false,
+        "description": "Opt-in start/stop lifecycle capability declared statically by a service.",
+        "properties": {
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "policy": {
+            "default": "on_demand",
+            "enum": [
+              "desired_state",
+              "on_demand"
+            ],
+            "title": "Policy",
+            "type": "string"
+          },
+          "startup_timeout_s": {
+            "default": 180,
+            "maximum": 600.0,
+            "minimum": 5.0,
+            "title": "Startup Timeout S",
+            "type": "integer"
+          },
+          "supervisor": {
+            "$ref": "#/components/schemas/ServiceSupervisor"
+          }
+        },
+        "required": [
+          "enabled",
+          "policy",
+          "supervisor",
+          "startup_timeout_s"
+        ],
+        "title": "LifecycleCapability",
+        "type": "object"
+      },
       "LinuxHostConfig": {
         "additionalProperties": false,
         "properties": {
@@ -2909,6 +3159,154 @@
           }
         },
         "title": "ListAuditInput",
+        "type": "object"
+      },
+      "ManagedServiceCapabilities": {
+        "additionalProperties": false,
+        "description": "Standardized offline capability record for one managed or discovered service.",
+        "properties": {
+          "contract_id": {
+            "title": "Contract Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "current_exposure_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "loopback",
+                  "lan",
+                  "reverse_proxy"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Exposure Mode"
+          },
+          "descriptor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServiceDescriptorDocument"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "exposure_form_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exposure Form Schema"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Id",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "observed_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed Sha256",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "pinned_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned Sha256",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "source_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Path",
+            "x-ui": {
+              "format": "path"
+            }
+          },
+          "verification": {
+            "enum": [
+              "verified",
+              "unpinned",
+              "hash_mismatch",
+              "missing",
+              "unimported"
+            ],
+            "title": "Verification",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "hash_mismatch": "bad",
+                "missing": "bad",
+                "unimported": "info",
+                "unpinned": "warn",
+                "verified": "good"
+              }
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "contract_id",
+          "name",
+          "verification",
+          "pinned_sha256",
+          "observed_sha256",
+          "source_path",
+          "current_exposure_mode",
+          "exposure_form_schema",
+          "descriptor"
+        ],
+        "title": "ManagedServiceCapabilities",
         "type": "object"
       },
       "ManagesBmcEdgeData": {
@@ -4087,6 +4485,92 @@
         "title": "SecretRef",
         "type": "object"
       },
+      "ServiceActionSpec": {
+        "additionalProperties": false,
+        "description": "Allowlisted operational action declared in `fleet.service.json` (never arbitrary shell commands).",
+        "properties": {
+          "confirm": {
+            "default": true,
+            "title": "Confirm",
+            "type": "boolean"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 240,
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 63,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "systemctl_restart",
+              "systemctl_reload"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "kind",
+          "confirm"
+        ],
+        "title": "ServiceActionSpec",
+        "type": "object"
+      },
+      "ServiceCapabilities": {
+        "additionalProperties": false,
+        "description": "Structured opt-in capabilities exposed by a service's static `fleet.service.json`.",
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceActionSpec"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "exposure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExposureCapability"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lifecycle": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LifecycleCapability"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "lifecycle",
+          "exposure",
+          "actions"
+        ],
+        "title": "ServiceCapabilities",
+        "type": "object"
+      },
       "ServiceCard": {
         "additionalProperties": false,
         "description": "One clickable service card shown on the default Dashboard landing page.",
@@ -4110,6 +4594,11 @@
             "title": "Enabled",
             "type": "boolean"
           },
+          "has_capabilities": {
+            "default": false,
+            "title": "Has Capabilities",
+            "type": "boolean"
+          },
           "host_label": {
             "title": "Host Label",
             "type": "string"
@@ -4120,6 +4609,15 @@
             "x-ui": {
               "format": "url"
             }
+          },
+          "lifecycle_policy": {
+            "default": "desired_state",
+            "enum": [
+              "desired_state",
+              "on_demand"
+            ],
+            "title": "Lifecycle Policy",
+            "type": "string"
           },
           "node_id": {
             "title": "Node Id",
@@ -4150,6 +4648,8 @@
               "offline",
               "degraded",
               "stopped",
+              "starting",
+              "stopping",
               "planned",
               "unknown"
             ],
@@ -4162,7 +4662,9 @@
                 "offline": "bad",
                 "online": "good",
                 "planned": "info",
+                "starting": "info",
                 "stopped": "neutral",
+                "stopping": "warn",
                 "unknown": "neutral"
               }
             }
@@ -4200,6 +4702,8 @@
           "drift",
           "controllable",
           "enabled",
+          "lifecycle_policy",
+          "has_capabilities",
           "runtime",
           "tags"
         ],
@@ -4259,6 +4763,127 @@
           "events"
         ],
         "title": "ServiceDescriptor",
+        "type": "object"
+      },
+      "ServiceDescriptorDocument": {
+        "additionalProperties": false,
+        "description": "Offline standardized service capability schema consumed by homelab-fleet.",
+        "properties": {
+          "bind_host": {
+            "default": "127.0.0.1",
+            "minLength": 1,
+            "title": "Bind Host",
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/ServiceCapabilities"
+          },
+          "category": {
+            "default": "Apps",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Category",
+            "type": "string"
+          },
+          "health_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "/",
+            "title": "Health Path"
+          },
+          "id": {
+            "maxLength": 63,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "open_path": {
+            "default": "/",
+            "title": "Open Path",
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer"
+          },
+          "protocol": {
+            "default": "tcp",
+            "enum": [
+              "tcp",
+              "udp"
+            ],
+            "title": "Protocol",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "summary": {
+            "default": "",
+            "maxLength": 240,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "id",
+          "name",
+          "summary",
+          "category",
+          "port",
+          "protocol",
+          "bind_host",
+          "open_path",
+          "health_path",
+          "capabilities"
+        ],
+        "title": "fleet.service.json",
+        "type": "object"
+      },
+      "ServiceSupervisor": {
+        "additionalProperties": false,
+        "description": "Single-owner process supervisor declaration (converges CLI scripts, forge, and homelab-fleet).",
+        "properties": {
+          "kind": {
+            "const": "systemd-user",
+            "default": "systemd-user",
+            "title": "Kind",
+            "type": "string"
+          },
+          "unit": {
+            "maxLength": 128,
+            "minLength": 9,
+            "title": "Unit",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "help": "User systemd unit name (e.g. sillytavern.service)."
+            }
+          }
+        },
+        "required": [
+          "kind",
+          "unit"
+        ],
+        "title": "ServiceSupervisor",
         "type": "object"
       },
       "SimulateInput": {
@@ -4337,6 +4962,99 @@
           "multi"
         ],
         "title": "SocketSpec",
+        "type": "object"
+      },
+      "StageExposureInput": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Required"
+          },
+          "draft_id": {
+            "default": "update-service-exposure",
+            "maxLength": 63,
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "maxLength": 253,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hostname"
+          },
+          "mode": {
+            "enum": [
+              "loopback",
+              "lan",
+              "reverse_proxy"
+            ],
+            "title": "Mode",
+            "type": "string",
+            "x-ui": {
+              "widget": "select"
+            }
+          },
+          "node_id": {
+            "maxLength": 63,
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "mode"
+        ],
+        "title": "StageExposureInput",
+        "type": "object"
+      },
+      "StagePinInput": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_id": {
+            "maxLength": 63,
+            "title": "Contract Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "draft_id": {
+            "default": "pin-service-contract",
+            "maxLength": 63,
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "node_id": {
+            "maxLength": 63,
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "bind": "node"
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "contract_id"
+        ],
+        "title": "StagePinInput",
         "type": "object"
       },
       "StageSeedCorrectionsInput": {
@@ -5509,6 +6227,255 @@
         "summary": "Endpoint",
         "tags": [
           "audit"
+        ]
+      }
+    },
+    "/api/services/capabilities/actions/invoke-action": {
+      "post": {
+        "description": "Execute an allowlisted action declared by a verified `fleet.service.json` through PlannerService's lock.",
+        "operationId": "capabilities_invoke_action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InvokeServiceActionInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StepOutcome"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Invoke service capability action",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
+    "/api/services/capabilities/actions/refresh": {
+      "post": {
+        "description": "Scan configured roots offline for `fleet.service.json` descriptors and return standardized capabilities.",
+        "operationId": "capabilities_refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List service capabilities",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
+    "/api/services/capabilities/actions/stage-exposure": {
+      "post": {
+        "description": "Stage a preflight-validated topology draft switching an opted-in service's exposure mode.",
+        "operationId": "capabilities_stage_exposure",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageExposureInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stage opt-in exposure change",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
+    "/api/services/capabilities/actions/stage-pin": {
+      "post": {
+        "description": "Stage a reviewable high-risk draft pinning a validated offline `fleet.service.json` SHA-256 onto a node.",
+        "operationId": "capabilities_stage_pin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StagePinInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stage service contract pin",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
+    "/api/services/capabilities/config": {
+      "get": {
+        "operationId": "capabilities_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "capabilities"
+        ]
+      },
+      "put": {
+        "operationId": "capabilities_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CapabilitiesConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "capabilities"
+        ]
+      }
+    },
+    "/api/services/capabilities/state": {
+      "get": {
+        "operationId": "capabilities_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapabilitiesStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "capabilities"
         ]
       }
     },

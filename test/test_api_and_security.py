@@ -145,7 +145,7 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
         allowed_hosts=("127.0.0.1", "localhost", "192.168.2.2"),
     )
     with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
-        assert client.get("/api/health").json() == {"status": "ok", "services": 8}
+        assert client.get("/api/health").json() == {"status": "ok", "services": 9}
 
         assert "fleet" in client.get("/").text
         assert "console.log" in client.get("/assets/app.js").text
@@ -159,7 +159,17 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
 
         descriptors = client.get("/api/services").json()
         service_ids = {desc["id"] for desc in descriptors}
-        assert {"dashboard", "topology", "rack", "profiles", "planner", "inventory", "drivers", "audit"} == service_ids
+        assert {
+            "dashboard",
+            "capabilities",
+            "topology",
+            "rack",
+            "profiles",
+            "planner",
+            "inventory",
+            "drivers",
+            "audit",
+        } == service_ids
 
         # Config GET/PUT round-trip + audit trail
         cfg = client.get("/api/services/dashboard/config").json()

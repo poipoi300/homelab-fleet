@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -22,6 +23,7 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.protocol import host_identity_matches
+from homelab_fleet.drivers.service_contract import systemd_user_bus_available
 from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.planner import PlannerService
 from homelab_fleet.services.profiles import ProfilesService
@@ -30,7 +32,7 @@ from homelab_fleet.services.topology import TopologyService
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
-CardStatus = Literal["online", "offline", "degraded", "stopped", "planned", "unknown"]
+CardStatus = Literal["online", "offline", "degraded", "stopped", "starting", "stopping", "planned", "unknown"]
 StatusSource = Literal["observed", "modeled"]
 
 
@@ -65,6 +67,8 @@ class ServiceCard(BaseModel):
                 "offline": "bad",
                 "degraded": "warn",
                 "stopped": "neutral",
+                "starting": "info",
+                "stopping": "warn",
                 "planned": "info",
                 "unknown": "neutral",
             },
@@ -74,6 +78,8 @@ class ServiceCard(BaseModel):
     drift: bool = False
     controllable: bool = False
     enabled: bool = True
+    lifecycle_policy: Literal["desired_state", "on_demand"] = "desired_state"
+    has_capabilities: bool = False
     runtime: str = "service"
     tags: list[str] = Field(default_factory=list)
 
@@ -140,6 +146,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         self._profiles = profiles
         self._planner = planner
         self._observations: dict[str, NodeObservation] = {}
+        self._pending_transitions: dict[str, tuple[Literal["starting", "stopping"], float]] = {}
         topology.listen(self._rebuild)
         if inventory is not None:
             inventory.listen(self._on_observation)
@@ -154,15 +161,59 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 return raw.strip()
         return None
 
+    def _user_bus_ok(self) -> bool:
+        if self._planner is not None:
+            return self._planner.user_bus_available()
+        return systemd_user_bus_available()
+
+    def _prune_pending_transitions(self, active_node_ids: set[str]) -> None:
+        now = time.monotonic()
+        stale = [
+            nid
+            for nid, (_pending, deadline) in self._pending_transitions.items()
+            if nid not in active_node_ids or now >= deadline
+        ]
+        for nid in stale:
+            self._pending_transitions.pop(nid, None)
+
+    def _resolve_transition(
+        self, node_id: str, observed_status: CardStatus, observed_source: StatusSource
+    ) -> Literal["starting", "stopping"] | None:
+        entry = self._pending_transitions.get(node_id)
+        if entry is None:
+            return None
+        pending, deadline = entry
+        if time.monotonic() >= deadline:
+            self._pending_transitions.pop(node_id, None)
+            return None
+        if observed_source == "observed":
+            if pending == "starting" and observed_status == "online":
+                self._pending_transitions.pop(node_id, None)
+                return None
+            if pending == "stopping" and observed_status in {"offline", "stopped"}:
+                self._pending_transitions.pop(node_id, None)
+                return None
+        return pending
+
     def _on_observation(self, obs: NodeObservation) -> None:
         self._observations[obs.node_id] = obs
         self._rebuild(self._topology.committed)
 
     def _app_status(
-        self, node_id: str, host_node_id: str, port: int, lifecycle: str, enabled: bool
+        self,
+        node_id: str,
+        host_node_id: str,
+        port: int,
+        lifecycle: str,
+        enabled: bool,
+        *,
+        lifecycle_policy: Literal["desired_state", "on_demand"] = "desired_state",
     ) -> tuple[CardStatus, StatusSource, bool]:
         if lifecycle == "planned":
             return "planned", "modeled", False
+        on_demand = lifecycle_policy == "on_demand"
+        down_status: CardStatus = "stopped" if (on_demand or not enabled) else "offline"
+        online_drift = False if on_demand else (not enabled)
         local_host_id = self._local_host_id()
         host_obs = self._observations.get(host_node_id)
         direct_obs = self._observations.get(node_id)
@@ -173,29 +224,31 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 return "degraded", "observed", False
             if host_obs.listening_ports:
                 if port in host_obs.listening_ports:
-                    return "online", "observed", not enabled
-                return ("stopped", "observed", False) if not enabled else ("offline", "observed", False)
+                    return "online", "observed", online_drift
+                return down_status, "observed", False
             if direct_obs is None:
-                return ("stopped", "modeled", False) if not enabled else ("unknown", "observed", False)
+                return (
+                    ("stopped", "modeled", False) if (not on_demand and not enabled) else ("unknown", "observed", False)
+                )
 
         if direct_obs is not None:
             if direct_obs.status == "online":
-                return "online", "observed", not enabled
+                return "online", "observed", online_drift
             if direct_obs.status == "degraded":
                 return "degraded", "observed", False
             if direct_obs.status == "offline":
-                return ("stopped", "observed", False) if not enabled else ("offline", "observed", False)
+                return down_status, "observed", False
 
         if host_obs is not None:
             if host_obs.status in {"offline", "degraded"}:
                 return "degraded", "observed", False
             if host_obs.listening_ports:
                 if port in host_obs.listening_ports:
-                    return "online", "observed", not enabled
-                return ("stopped", "observed", False) if not enabled else ("offline", "observed", False)
-            return ("stopped", "modeled", False) if not enabled else ("unknown", "observed", False)
+                    return "online", "observed", online_drift
+                return down_status, "observed", False
+            return ("stopped", "modeled", False) if (not on_demand and not enabled) else ("unknown", "observed", False)
 
-        if not enabled:
+        if not on_demand and not enabled:
             return "stopped", "modeled", False
         return "unknown", "modeled", False
 
@@ -219,6 +272,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     def _rebuild(self, graph: TopologyGraph) -> None:
         nodes = graph.node_map()
+        self._prune_pending_transitions(set(nodes))
         cards: list[ServiceCard] = []
         for node in graph.nodes:
             if node.lifecycle == "decommissioned":
@@ -236,9 +290,21 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     and self._planner.config.execution_mode == "live_driver_apply"
                 ):
                     is_local_host = host_identity_matches(host, self._observed_hostname())
+                    if is_local_host and (cfg.runtime == "systemd" or cfg.service_contract_id is not None):
+                        is_local_host = self._user_bus_ok()
                 status, source, drift = self._app_status(
-                    node.id, cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled
+                    node.id,
+                    cfg.host_node_id,
+                    cfg.port,
+                    node.lifecycle,
+                    cfg.enabled,
+                    lifecycle_policy=cfg.lifecycle_policy,
                 )
+                pending = self._resolve_transition(node.id, status, source)
+                if pending is not None:
+                    status = pending
+                    source = "observed"
+                    drift = False
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -252,6 +318,8 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         drift=drift,
                         controllable=bool(cfg.controllable and node.lifecycle == "live" and is_local_host),
                         enabled=cfg.enabled,
+                        lifecycle_policy=cfg.lifecycle_policy,
+                        has_capabilities=cfg.service_contract_id is not None,
                         runtime=cfg.runtime,
                         tags=list(node.tags),
                     )
@@ -391,7 +459,11 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         """Start or stop a controllable local app service through PlannerService's single execution lock."""
         if self._planner is None:
             raise ActionError("planner service unavailable for app toggle execution", status=503)
-        committed, changed = await self._planner.execute_app_toggle(node_id=request.node_id, enabled=request.enabled)
+        committed, changed, transition, timeout_s = await self._planner.execute_app_toggle(
+            node_id=request.node_id, enabled=request.enabled
+        )
+        if transition is not None:
+            self._pending_transitions[request.node_id] = (transition, time.monotonic() + float(timeout_s))
         self._rebuild(committed)
         if changed:
             self.publish(ServiceToggled(node_id=request.node_id, enabled=request.enabled))

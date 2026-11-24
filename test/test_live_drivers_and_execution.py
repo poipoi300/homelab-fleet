@@ -439,12 +439,15 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
         http_client_factory=_mock_client_factory(lambda _req: httpx.Response(200, text="ok")),
         local_host_node_id="workstation-1",
         observed_hostname="workstation-1.home.arpa",
+        user_bus_available=True,
     )
     st_orig = nodes["sillytavern-app"]
     assert isinstance(st_orig.config, AppServiceConfig)
     st_node = st_orig.model_copy(
         update={
-            "config": st_orig.config.model_copy(update={"runtime": "systemd"}),
+            "config": st_orig.config.model_copy(
+                update={"runtime": "systemd", "service_contract_id": None, "lifecycle_policy": "desired_state"}
+            ),
             "overrides": {"systemd_unit": "sillytavern.service"},
         }
     )
@@ -1225,7 +1228,9 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
     ).status == "skipped"
     sys_node = st_node.model_copy(
         update={
-            "config": st_node.config.model_copy(update={"runtime": "systemd"}),
+            "config": st_node.config.model_copy(
+                update={"runtime": "systemd", "service_contract_id": None, "lifecycle_policy": "desired_state"}
+            ),
             "overrides": {"systemd_unit": "bad.service"},
         }
     )
@@ -1235,10 +1240,12 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
         edges=graph.edges,
     )
     local_fail_cmd_ctx = DriverContext(
-        cmd=fail_cmd_ctx.cmd, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa"
+        cmd=fail_cmd_ctx.cmd, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa", user_bus_available=True
     )
     with pytest.raises(DriverError, match="exited 1"):
-        await app_drv.apply_step(_step("s", sys_node.id, "app_service"), sys_graph, sys_graph, local_fail_cmd_ctx)
+        await app_drv.apply_step(
+            _step("s", sys_node.id, "app_service", "start"), sys_graph, sys_graph, local_fail_cmd_ctx
+        )
 
     # 6. TrueNAS error paths (missing secret, wrong kind, wss SSL context, planned skip)
     tn_drv = TrueNasDriver()
@@ -1318,7 +1325,12 @@ async def test_live_apply_commit_conflict_rollback_and_mcp_approval_burn(tmp_pat
             NodeObservation(node_id="sillytavern-app", status="offline", observed_at=1.0, detail="down")
         )
         st_card = next(c for c in dash.state.cards if c.node_id == "sillytavern-app")
-        assert st_card.status == "offline" and st_card.status_source == "observed"
+        assert st_card.status == "stopped" and st_card.status_source == "observed"
+        dash._on_observation(
+            NodeObservation(node_id="forge-dashboard-app", status="offline", observed_at=1.0, detail="down")
+        )
+        fd_card = next(c for c in dash.state.cards if c.node_id == "forge-dashboard-app")
+        assert fd_card.status == "offline" and fd_card.status_source == "observed"
 
         # Seed an enrolled node WG pubkey to verify _build_driver_context loads it
         await rt.db.kv_put(
@@ -1906,12 +1918,12 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         assert by_id["bitwarden-app"].title == "Vaultwarden"
         assert by_id["forge-dashboard-app"].title == "Forge Dashboard"
         assert by_id["comfyui-app"].status == "planned"
-        # Local host observation: port 8000 NOT listening -> offline (not degraded!), even if direct_obs existed
+        # Local host observation: on-demand port 8000 NOT listening -> stopped; desired_state 8760 listening -> online
         dash._on_observation(
             NodeObservation(node_id="workstation-1", status="online", observed_at=2.0, listening_ports=[8760])
         )
         by_id2 = {c.node_id: c for c in dash.state.cards}
-        assert by_id2["sillytavern-app"].status == "offline" and by_id2["sillytavern-app"].drift is False
+        assert by_id2["sillytavern-app"].status == "stopped" and by_id2["sillytavern-app"].drift is False
         assert by_id2["forge-dashboard-app"].status == "online" and by_id2["forge-dashboard-app"].drift is False
         # Disabled service whose port IS listening -> online + drift=True!
         await dash.toggle_service(ToggleServiceInput(node_id="forge-dashboard-app", enabled=False))
@@ -1923,11 +1935,13 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         dash._on_observation(NodeObservation(node_id="sillytavern-app", status="degraded", observed_at=3.0))
         assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
         dash._on_observation(NodeObservation(node_id="sillytavern-app", status="offline", observed_at=3.1))
-        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "offline"
+        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "stopped"
         dash._on_observation(NodeObservation(node_id="workstation-1", status="degraded", observed_at=3.2))
         assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
         dash._on_observation(NodeObservation(node_id="brain-1", status="degraded", observed_at=3.2))
         assert {c.node_id: c for c in dash.state.cards}["bitwarden-app"].status == "degraded"
+        dash._on_observation(NodeObservation(node_id="bitwarden-app", status="offline", observed_at=3.3))
+        assert {c.node_id: c for c in dash.state.cards}["bitwarden-app"].status == "offline"
         dash._on_observation(NodeObservation(node_id="pihole-1", status="offline", observed_at=3.3))
         assert {c.node_id: c for c in dash.state.cards}["pihole-1"].status == "offline"
         dash._on_observation(NodeObservation(node_id="pihole-1", status="degraded", observed_at=3.4))
@@ -2279,11 +2293,25 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
     assert toggle_plan.highest_risk == "low"
 
     b3_mutations = [
-        ("runtime", st_node.model_copy(update={"config": st_node.config.model_copy(update={"runtime": "systemd"})})),
+        ("runtime", st_node.model_copy(update={"config": st_node.config.model_copy(update={"runtime": "docker"})})),
         ("host", st_node.model_copy(update={"config": st_node.config.model_copy(update={"host_node_id": "brain-1"})})),
         (
             "forge-id",
             st_node.model_copy(update={"config": st_node.config.model_copy(update={"forge_project_id": "evil"})}),
+        ),
+        (
+            "contract-id",
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"service_contract_id": "evil"})}),
+        ),
+        (
+            "descriptor-sha",
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"descriptor_sha256": "a" * 64})}),
+        ),
+        (
+            "policy",
+            st_node.model_copy(
+                update={"config": st_node.config.model_copy(update={"lifecycle_policy": "desired_state"})}
+            ),
         ),
         ("systemd-unit", st_node.model_copy(update={"overrides": {"systemd_unit": "evil.service"}})),
         ("compose-file", st_node.model_copy(update={"overrides": {"compose_file": "/tmp/evil.yml"}})),
@@ -2581,7 +2609,7 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
     live_runner = _RecordingCommandRunner()
     rt = build_runtime(
         DataPaths(tmp_path / "step2-s5"),
-        driver_context=DriverContext(cmd=live_runner, observed_hostname="workstation-1.home.arpa"),
+        driver_context=DriverContext(cmd=live_runner, observed_hostname="workstation-1.home.arpa", user_bus_available=True),
     )
     await rt.start()
     try:
@@ -2612,7 +2640,9 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
         wired_nodes = [
             n.model_copy(
                 update={
-                    "config": n.config.model_copy(update={"runtime": "systemd"}),
+                    "config": n.config.model_copy(
+                        update={"runtime": "systemd", "service_contract_id": None, "lifecycle_policy": "desired_state"}
+                    ),
                     "overrides": {"systemd_unit": "sillytavern.service"},
                 }
             )

@@ -9,6 +9,7 @@ import struct
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, Protocol
 
 import httpx
@@ -188,6 +189,8 @@ class DriverContext:
     enrolled_wg_pubkeys: Mapping[str, str] = field(default_factory=dict)
     local_host_node_id: str | None = None
     observed_hostname: str | None = None
+    contract_scan_roots: Sequence[Path] = ()
+    user_bus_available: bool | None = None
 
     def http_client(self, *, verify_tls: bool | None = None) -> httpx.AsyncClient:
         return self.http_client_factory(self.timeout_s, self.verify_tls if verify_tls is None else verify_tls)

@@ -1,34 +1,77 @@
-import { ExternalLink, Power, RefreshCw, Search } from "lucide-react";
+import { ExternalLink, Power, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { useMemo, useState } from "react";
-import { type ServiceCard, safeHttpUrl } from "@/api/client";
+import {
+  type Draft,
+  type ManagedServiceCapabilities,
+  type ServiceCard,
+  type StepOutcome,
+  safeHttpUrl,
+} from "@/api/client";
+import { SchemaForm } from "@/schema/SchemaForm";
 import { StatusBadge } from "@/schema/SchemaView";
-import type { Tone } from "@/schema/schema";
+import type { JsonSchema, Tone } from "@/schema/schema";
 
 const STATUS_TONE = {
   online: "good",
   offline: "bad",
   degraded: "warn",
   stopped: "neutral",
+  starting: "info",
+  stopping: "warn",
   planned: "info",
   unknown: "neutral",
 } satisfies Record<ServiceCard["status"], Tone>;
 
+const VERIFICATION_TONE = {
+  verified: "good",
+  unpinned: "warn",
+  hash_mismatch: "bad",
+  missing: "bad",
+  unimported: "info",
+} satisfies Record<ManagedServiceCapabilities["verification"], Tone>;
+
 export function DashboardView({
   cards,
   categories,
+  capabilities = [],
   onToggle,
   onProbeFleet,
+  onStagePin,
+  onStageExposure,
+  onInvokeServiceAction,
+  onOpenPlan,
 }: {
   cards: ServiceCard[];
   categories: string[];
+  capabilities?: ManagedServiceCapabilities[];
   onToggle: (nodeId: string, enabled: boolean) => void;
   onProbeFleet?: () => Promise<void>;
+  onStagePin?: (nodeId: string, contractId: string) => Promise<Draft>;
+  onStageExposure?: (
+    nodeId: string,
+    payload: { mode: string; hostname?: string; auth_required?: boolean },
+  ) => Promise<Draft>;
+  onInvokeServiceAction?: (nodeId: string, actionId: string) => Promise<StepOutcome>;
+  onOpenPlan?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [probing, setProbing] = useState(false);
   const [probeStatus, setProbeStatus] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [expandedNodeId, setExpandedNodeId] = useState<string | null>(null);
+  const [exposureValues, setExposureValues] = useState<Record<string, Record<string, unknown>>>({});
+  const [capBusy, setCapBusy] = useState<string | null>(null);
+  const [capStatus, setCapStatus] = useState<{ message: string; hasDraft?: boolean } | null>(null);
+  const [capError, setCapError] = useState<string | null>(null);
+
+  const capabilitiesByNode = useMemo(() => {
+    const map = new Map<string, ManagedServiceCapabilities>();
+    for (const item of capabilities) {
+      if (item.node_id) map.set(item.node_id, item);
+    }
+    return map;
+  }, [capabilities]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -113,6 +156,32 @@ export function DashboardView({
         </div>
       ) : null}
 
+      {capError ? (
+        <div
+          role="alert"
+          className="rounded-md border border-[var(--fleet-bad-border)] bg-[var(--fleet-bad-bg)] px-3 py-2 text-xs text-[var(--fleet-bad-text)]"
+        >
+          {capError}
+        </div>
+      ) : null}
+      {capStatus ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-3 py-2 text-xs text-[var(--fleet-good-text)]"
+        >
+          <span>{capStatus.message}</span>
+          {capStatus.hasDraft && onOpenPlan ? (
+            <button
+              type="button"
+              onClick={onOpenPlan}
+              className="rounded border border-[var(--fleet-good-border)] bg-[var(--fleet-surface)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+            >
+              Review in Plan &amp; Apply
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       <fieldset className="m-0 flex flex-wrap gap-2 border-0 p-0" aria-label="Service categories">
         {["all", ...categories].map((category) => {
           const active = selectedCategory === category;
@@ -142,6 +211,37 @@ export function DashboardView({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((card) => {
             const safeHref = safeHttpUrl(card.launch_url);
+            const cap = capabilitiesByNode.get(card.node_id);
+            const isExpanded = expandedNodeId === card.node_id;
+            const isBusyState = card.status === "starting" || card.status === "stopping";
+            const isOnDemand = card.lifecycle_policy === "on_demand";
+            const showDualOnDemandControls =
+              isOnDemand &&
+              !isBusyState &&
+              (card.status === "degraded" || card.status === "unknown");
+            const nextToggleEnabled = isOnDemand ? card.status !== "online" : !card.enabled;
+            const toggleLabel =
+              card.status === "starting"
+                ? "Starting..."
+                : card.status === "stopping"
+                  ? "Stopping..."
+                  : isOnDemand
+                    ? card.status === "online"
+                      ? "Stop"
+                      : "Start"
+                    : card.enabled
+                      ? "Stop"
+                      : "Start";
+            const expSchema = cap?.exposure_form_schema as JsonSchema | null | undefined;
+            const expKey = `${card.node_id}:${cap?.current_exposure_mode ?? ""}:${cap?.pinned_sha256 ?? ""}`;
+            const expFormValue = exposureValues[expKey] ?? {
+              mode:
+                cap?.current_exposure_mode ??
+                cap?.descriptor?.capabilities.exposure?.default_mode ??
+                "loopback",
+              hostname: cap?.descriptor?.capabilities.exposure?.reverse_proxy_hostname ?? "",
+              auth_required: cap?.descriptor?.capabilities.exposure?.auth_required ?? true,
+            };
             return (
               <article
                 key={card.node_id}
@@ -178,18 +278,188 @@ export function DashboardView({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-3">
-                  <span className="text-xs text-[var(--fleet-muted)]">{card.category}</span>
-                  <div className="flex items-center gap-2">
-                    {card.controllable ? (
+                {isExpanded && cap ? (
+                  <div className="flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-medium text-[var(--fleet-text)]">
+                        {cap.contract_id}
+                      </span>
+                      <StatusBadge
+                        label={cap.verification}
+                        tone={VERIFICATION_TONE[cap.verification]}
+                      />
+                    </div>
+                    {cap.descriptor?.capabilities.lifecycle ? (
+                      <div className="text-[var(--fleet-muted)]">
+                        Supervisor:{" "}
+                        <code className="font-mono text-[var(--fleet-text)]">
+                          {cap.descriptor.capabilities.lifecycle.supervisor.unit}
+                        </code>{" "}
+                        ({cap.descriptor.capabilities.lifecycle.policy})
+                      </div>
+                    ) : null}
+                    {cap.pinned_sha256 ? (
+                      <div className="font-mono text-[var(--fleet-muted)]">
+                        Pin: {cap.pinned_sha256.slice(0, 12)}
+                      </div>
+                    ) : null}
+                    {(cap.verification === "unpinned" || cap.verification === "hash_mismatch") &&
+                    onStagePin ? (
                       <button
                         type="button"
-                        onClick={() => onToggle(card.node_id, !card.enabled)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                        disabled={capBusy !== null}
+                        onClick={() => {
+                          setCapError(null);
+                          setCapStatus(null);
+                          setCapBusy(`pin-${card.node_id}`);
+                          void onStagePin(card.node_id, cap.contract_id)
+                            .then((draft) =>
+                              setCapStatus({
+                                message: `Staged contract pin draft ${draft.draft_id} for ${card.title}.`,
+                                hasDraft: true,
+                              }),
+                            )
+                            .catch((err: unknown) => setCapError(String(err)))
+                            .finally(() => setCapBusy(null));
+                        }}
+                        className="self-start rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:opacity-50 dark:hover:border-zinc-500"
                       >
-                        <Power aria-hidden className="h-3 w-3" />
-                        {card.enabled ? "Stop" : "Start"}
+                        {capBusy === `pin-${card.node_id}`
+                          ? "Staging pin..."
+                          : "Stage contract pin"}
                       </button>
+                    ) : null}
+                    {cap.verification === "verified" && expSchema && onStageExposure ? (
+                      <form
+                        className="flex flex-col gap-2 border-t border-[var(--fleet-border)] pt-2"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          setCapError(null);
+                          setCapStatus(null);
+                          setCapBusy(`exp-${card.node_id}`);
+                          const mode = String(expFormValue.mode ?? "loopback");
+                          const hostname =
+                            typeof expFormValue.hostname === "string" &&
+                            expFormValue.hostname.trim()
+                              ? expFormValue.hostname.trim()
+                              : undefined;
+                          const authRequired =
+                            typeof expFormValue.auth_required === "boolean"
+                              ? expFormValue.auth_required
+                              : undefined;
+                          void onStageExposure(card.node_id, {
+                            mode,
+                            ...(hostname ? { hostname } : {}),
+                            ...(authRequired !== undefined ? { auth_required: authRequired } : {}),
+                          })
+                            .then((draft) => {
+                              setExposureValues((prev) => {
+                                const next = { ...prev };
+                                delete next[expKey];
+                                return next;
+                              });
+                              setCapStatus({
+                                message: `Staged ${mode} exposure draft ${draft.draft_id} for ${card.title}.`,
+                                hasDraft: true,
+                              });
+                            })
+                            .catch((err: unknown) => setCapError(String(err)))
+                            .finally(() => setCapBusy(null));
+                        }}
+                      >
+                        <SchemaForm
+                          schema={expSchema}
+                          value={expFormValue}
+                          onChange={(next) =>
+                            setExposureValues((prev) => ({ ...prev, [expKey]: next }))
+                          }
+                        />
+                        <button
+                          type="submit"
+                          disabled={capBusy !== null}
+                          className="self-start rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+                        >
+                          {capBusy === `exp-${card.node_id}`
+                            ? "Staging..."
+                            : "Stage exposure draft"}
+                        </button>
+                      </form>
+                    ) : null}
+                    {cap.verification === "verified" &&
+                    onInvokeServiceAction &&
+                    (cap.descriptor?.capabilities.actions.length ?? 0) > 0 ? (
+                      <div className="flex flex-wrap gap-1.5 border-t border-[var(--fleet-border)] pt-2">
+                        {cap.descriptor?.capabilities.actions.map((act) => (
+                          <button
+                            key={act.id}
+                            type="button"
+                            disabled={capBusy !== null}
+                            onClick={() => {
+                              setCapError(null);
+                              setCapStatus(null);
+                              setCapBusy(`act-${card.node_id}-${act.id}`);
+                              void onInvokeServiceAction(card.node_id, act.id)
+                                .then((out) => setCapStatus({ message: out.detail }))
+                                .catch((err: unknown) => setCapError(String(err)))
+                                .finally(() => setCapBusy(null));
+                            }}
+                            className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:opacity-50 dark:hover:border-zinc-500"
+                          >
+                            {act.title}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-3">
+                  <span className="text-xs text-[var(--fleet-muted)]">{card.category}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {cap ? (
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        onClick={() =>
+                          setExpandedNodeId((cur) => (cur === card.node_id ? null : card.node_id))
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                      >
+                        <SlidersHorizontal aria-hidden className="h-3 w-3" />
+                        <span>Capabilities</span>
+                      </button>
+                    ) : null}
+                    {card.controllable ? (
+                      showDualOnDemandControls ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onToggle(card.node_id, true)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                          >
+                            <Power aria-hidden className="h-3 w-3" />
+                            Start
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onToggle(card.node_id, false)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                          >
+                            <Power aria-hidden className="h-3 w-3" />
+                            Stop
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusyState}
+                          onClick={() => onToggle(card.node_id, nextToggleEnabled)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:border-zinc-500"
+                        >
+                          <Power aria-hidden className="h-3 w-3" />
+                          {toggleLabel}
+                        </button>
+                      )
                     ) : null}
                     {safeHref ? (
                       <a
