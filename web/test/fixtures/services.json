@@ -9269,6 +9269,1858 @@
       {
         "confirm": false,
         "danger": false,
+        "description": "Diff legacy seed defaults against committed state and stage a non-destructive review draft.",
+        "id": "stage-seed-corrections",
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "draft_id": {
+              "default": "seed-corrections",
+              "maxLength": 63,
+              "title": "Draft Id",
+              "type": "string",
+              "x-ui": {
+                "placeholder": "seed-corrections"
+              }
+            }
+          },
+          "title": "StageSeedCorrectionsInput",
+          "type": "object"
+        },
+        "interactive_only": false,
+        "min_tier": "plan_only",
+        "output_schema": {
+          "$defs": {
+            "AppServiceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "bind_host": {
+                  "default": "0.0.0.0",
+                  "minLength": 1,
+                  "title": "Bind Host",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "category": {
+                  "default": "Apps",
+                  "minLength": 1,
+                  "title": "Category",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Dashboard"
+                  }
+                },
+                "controllable": {
+                  "default": true,
+                  "title": "Controllable",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "Runtime",
+                    "widget": "toggle"
+                  }
+                },
+                "enabled": {
+                  "default": true,
+                  "title": "Enabled",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "Runtime",
+                    "widget": "toggle"
+                  }
+                },
+                "forge_project_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Forge Project Id",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Forge",
+                    "visible_if": {
+                      "equals": "forge_project",
+                      "field": "runtime"
+                    }
+                  }
+                },
+                "health_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Health Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Health"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "kind": {
+                  "const": "app_service",
+                  "default": "app_service",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "launch_url": {
+                  "minLength": 1,
+                  "title": "Launch Url",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
+                "port": {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                },
+                "protocol": {
+                  "default": "tcp",
+                  "enum": [
+                    "tcp",
+                    "udp"
+                  ],
+                  "title": "Protocol",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Network",
+                    "widget": "select"
+                  }
+                },
+                "runtime": {
+                  "default": "external",
+                  "enum": [
+                    "forge_project",
+                    "systemd",
+                    "docker",
+                    "truenas_app",
+                    "external"
+                  ],
+                  "title": "Runtime",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Runtime",
+                    "widget": "select"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id",
+                "port",
+                "launch_url"
+              ],
+              "title": "AppServiceConfig",
+              "type": "object"
+            },
+            "AuthPolicyEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "domain_pattern": {
+                  "minLength": 1,
+                  "title": "Domain Pattern",
+                  "type": "string"
+                },
+                "justification": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Justification",
+                  "x-ui": {
+                    "help": "Required rationale when bypassing Authelia SSO.",
+                    "visible_if": {
+                      "equals": "bypass",
+                      "field": "policy"
+                    }
+                  }
+                },
+                "kind": {
+                  "const": "auth_policy",
+                  "default": "auth_policy",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "policy": {
+                  "default": "two_factor",
+                  "enum": [
+                    "bypass",
+                    "one_factor",
+                    "two_factor",
+                    "deny"
+                  ],
+                  "title": "Policy",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "domain_pattern"
+              ],
+              "title": "AuthPolicyEdgeData",
+              "type": "object"
+            },
+            "AutheliaAuthConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "default_policy": {
+                  "default": "two_factor",
+                  "enum": [
+                    "deny",
+                    "one_factor",
+                    "two_factor"
+                  ],
+                  "title": "Default Policy",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Policy",
+                    "widget": "select"
+                  }
+                },
+                "deployment": {
+                  "default": "docker_compose",
+                  "enum": [
+                    "docker_compose",
+                    "systemd"
+                  ],
+                  "title": "Deployment",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Runtime",
+                    "widget": "select"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "kind": {
+                  "const": "authelia_auth",
+                  "default": "authelia_auth",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "port": {
+                  "default": 9091,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id"
+              ],
+              "title": "AutheliaAuthConfig",
+              "type": "object"
+            },
+            "BladeBayPlacement": {
+              "additionalProperties": false,
+              "properties": {
+                "chassis_id": {
+                  "minLength": 1,
+                  "title": "Chassis Id",
+                  "type": "string"
+                },
+                "col": {
+                  "maximum": 16,
+                  "minimum": 1,
+                  "title": "Col",
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "blade_bay",
+                  "default": "blade_bay",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "rack_id": {
+                  "minLength": 1,
+                  "title": "Rack Id",
+                  "type": "string"
+                },
+                "row": {
+                  "maximum": 16,
+                  "minimum": 1,
+                  "title": "Row",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "rack_id",
+                "chassis_id",
+                "row",
+                "col"
+              ],
+              "title": "BladeBayPlacement",
+              "type": "object"
+            },
+            "CaddyProxyConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "deployment": {
+                  "default": "docker_compose",
+                  "enum": [
+                    "docker_compose",
+                    "systemd"
+                  ],
+                  "title": "Deployment",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Runtime",
+                    "widget": "select"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "http_port": {
+                  "default": 80,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Http Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                },
+                "https_port": {
+                  "default": 443,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Https Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                },
+                "kind": {
+                  "const": "caddy_proxy",
+                  "default": "caddy_proxy",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "tls_mode": {
+                  "default": "internal",
+                  "enum": [
+                    "internal",
+                    "acme"
+                  ],
+                  "title": "Tls Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "TLS",
+                    "widget": "select"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id"
+              ],
+              "title": "CaddyProxyConfig",
+              "type": "object"
+            },
+            "CanvasPosition": {
+              "additionalProperties": false,
+              "properties": {
+                "x": {
+                  "default": 0.0,
+                  "title": "X",
+                  "type": "number"
+                },
+                "y": {
+                  "default": 0.0,
+                  "title": "Y",
+                  "type": "number"
+                }
+              },
+              "title": "CanvasPosition",
+              "type": "object"
+            },
+            "DependsOnEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hard": {
+                  "default": true,
+                  "title": "Hard",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "const": "depends_on",
+                  "default": "depends_on",
+                  "title": "Kind",
+                  "type": "string"
+                }
+              },
+              "title": "DependsOnEdgeData",
+              "type": "object"
+            },
+            "DnsRecordEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "fqdn": {
+                  "minLength": 1,
+                  "title": "Fqdn",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "dns_record",
+                  "default": "dns_record",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Target Ip"
+                }
+              },
+              "required": [
+                "fqdn"
+              ],
+              "title": "DnsRecordEdgeData",
+              "type": "object"
+            },
+            "DockerStackConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "compose_path": {
+                  "minLength": 1,
+                  "title": "Compose Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "path",
+                    "group": "Compose"
+                  }
+                },
+                "compose_project": {
+                  "minLength": 1,
+                  "title": "Compose Project",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Compose"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "kind": {
+                  "const": "docker_stack",
+                  "default": "docker_stack",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "published_ports": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "title": "Published Ports",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id",
+                "compose_project",
+                "compose_path"
+              ],
+              "title": "DockerStackConfig",
+              "type": "object"
+            },
+            "EthernetEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "ethernet",
+                  "default": "ethernet",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "poe": {
+                  "default": false,
+                  "title": "Poe",
+                  "type": "boolean"
+                },
+                "speed_mbps": {
+                  "anyOf": [
+                    {
+                      "maximum": 100000,
+                      "minimum": 10,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": 1000,
+                  "title": "Speed Mbps"
+                },
+                "switch_port": {
+                  "maximum": 96,
+                  "minimum": 1,
+                  "title": "Switch Port",
+                  "type": "integer"
+                },
+                "trunk_vlans": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "title": "Trunk Vlans",
+                  "type": "array"
+                },
+                "vlan_id": {
+                  "default": 1,
+                  "maximum": 4094,
+                  "minimum": 1,
+                  "title": "Vlan Id",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "switch_port"
+              ],
+              "title": "EthernetEdgeData",
+              "type": "object"
+            },
+            "FleetNode": {
+              "additionalProperties": false,
+              "description": "One modeled node in the homelab fleet graph.",
+              "properties": {
+                "canvas_pos": {
+                  "$ref": "#/$defs/CanvasPosition"
+                },
+                "config": {
+                  "discriminator": {
+                    "mapping": {
+                      "app_service": "#/$defs/AppServiceConfig",
+                      "authelia_auth": "#/$defs/AutheliaAuthConfig",
+                      "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "docker_stack": "#/$defs/DockerStackConfig",
+                      "gateway": "#/$defs/GatewayConfig",
+                      "ipmi_bmc": "#/$defs/IpmiBmcConfig",
+                      "linux_host": "#/$defs/LinuxHostConfig",
+                      "pihole_dns": "#/$defs/PiholeDnsConfig",
+                      "t3_environment": "#/$defs/T3EnvironmentConfig",
+                      "truenas_blade": "#/$defs/TrueNasBladeConfig",
+                      "unifi_switch": "#/$defs/UniFiSwitchConfig",
+                      "wireguard_vpn": "#/$defs/WireGuardVpnConfig"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/GatewayConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/UniFiSwitchConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/LinuxHostConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/TrueNasBladeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/IpmiBmcConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/PiholeDnsConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CaddyProxyConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/AutheliaAuthConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/WireGuardVpnConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/DockerStackConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/AppServiceConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/T3EnvironmentConfig"
+                    }
+                  ],
+                  "title": "Config"
+                },
+                "control_plane_role": {
+                  "default": "workload",
+                  "enum": [
+                    "hub",
+                    "operator",
+                    "critical_path",
+                    "workload"
+                  ],
+                  "title": "Control Plane Role",
+                  "type": "string"
+                },
+                "id": {
+                  "title": "Id",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Label",
+                  "type": "string"
+                },
+                "lifecycle": {
+                  "default": "live",
+                  "enum": [
+                    "live",
+                    "planned",
+                    "decommissioned"
+                  ],
+                  "title": "Lifecycle",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "decommissioned": "neutral",
+                      "live": "good",
+                      "planned": "info"
+                    }
+                  }
+                },
+                "mixins": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Mixins",
+                  "type": "array"
+                },
+                "overrides": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/JsonValue"
+                  },
+                  "title": "Overrides",
+                  "type": "object"
+                },
+                "params": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  },
+                  "title": "Params",
+                  "type": "object"
+                },
+                "profile_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Profile Id"
+                },
+                "rack_placement": {
+                  "anyOf": [
+                    {
+                      "discriminator": {
+                        "mapping": {
+                          "blade_bay": "#/$defs/BladeBayPlacement",
+                          "u_unit": "#/$defs/UUnitPlacement"
+                        },
+                        "propertyName": "kind"
+                      },
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/UUnitPlacement"
+                        },
+                        {
+                          "$ref": "#/$defs/BladeBayPlacement"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Rack Placement"
+                },
+                "tags": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Tags",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "config"
+              ],
+              "title": "FleetNode",
+              "type": "object"
+            },
+            "GatewayConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "dhcp_range_end": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Dhcp Range End",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "dhcp_range_start": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Dhcp Range Start",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "kind": {
+                  "const": "gateway",
+                  "default": "gateway",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "lan_cidr": {
+                  "default": "192.168.2.0/24",
+                  "title": "Lan Cidr",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "management_ip": {
+                  "title": "Management Ip",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                }
+              },
+              "required": [
+                "management_ip"
+              ],
+              "title": "GatewayConfig",
+              "type": "object"
+            },
+            "HostsWorkloadEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "isolation": {
+                  "default": "native",
+                  "enum": [
+                    "native",
+                    "docker",
+                    "vm",
+                    "lxc"
+                  ],
+                  "title": "Isolation",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "hosts_workload",
+                  "default": "hosts_workload",
+                  "title": "Kind",
+                  "type": "string"
+                }
+              },
+              "title": "HostsWorkloadEdgeData",
+              "type": "object"
+            },
+            "HttpUpstreamEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "auth_required": {
+                  "default": true,
+                  "title": "Auth Required",
+                  "type": "boolean"
+                },
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "http_upstream",
+                  "default": "http_upstream",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "tls_upstream": {
+                  "default": false,
+                  "title": "Tls Upstream",
+                  "type": "boolean"
+                },
+                "upstream_port": {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Upstream Port",
+                  "type": "integer"
+                },
+                "websocket": {
+                  "default": false,
+                  "title": "Websocket",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "hostname",
+                "upstream_port"
+              ],
+              "title": "HttpUpstreamEdgeData",
+              "type": "object"
+            },
+            "IpmiBmcConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "bmc_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials"
+                  }
+                },
+                "fan_policy": {
+                  "default": "quiet",
+                  "enum": [
+                    "quiet",
+                    "balanced",
+                    "performance"
+                  ],
+                  "title": "Fan Policy",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Thermals",
+                    "widget": "select"
+                  }
+                },
+                "kind": {
+                  "const": "ipmi_bmc",
+                  "default": "ipmi_bmc",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "title": "Management Ip",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "max_temp_c": {
+                  "default": 78,
+                  "maximum": 105,
+                  "minimum": 40,
+                  "title": "Max Temp C",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Thermals",
+                    "unit": "C"
+                  }
+                },
+                "protocol": {
+                  "default": "ipmi",
+                  "enum": [
+                    "ipmi",
+                    "redfish"
+                  ],
+                  "title": "Protocol",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "BMC",
+                    "widget": "select"
+                  }
+                },
+                "target_node_id": {
+                  "minLength": 1,
+                  "title": "Target Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "BMC"
+                  }
+                }
+              },
+              "required": [
+                "management_ip",
+                "target_node_id"
+              ],
+              "title": "IpmiBmcConfig",
+              "type": "object"
+            },
+            "JsonValue": {},
+            "LinuxHostConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "arcus_profile": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Arcus Profile",
+                  "x-ui": {
+                    "group": "Config Sync"
+                  }
+                },
+                "host_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Host Node Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Placement",
+                    "help": "Optional parent blade/hypervisor node ID when this Linux host runs as a compute VM."
+                  }
+                },
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Identity"
+                  }
+                },
+                "keep_lightweight": {
+                  "default": false,
+                  "title": "Keep Lightweight",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "Policy",
+                    "help": "Reserve this host for brain/interconnect duties rather than heavy compute workloads.",
+                    "widget": "toggle"
+                  }
+                },
+                "kind": {
+                  "const": "linux_host",
+                  "default": "linux_host",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "title": "Management Ip",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "os_family": {
+                  "default": "ubuntu",
+                  "enum": [
+                    "arch",
+                    "ubuntu",
+                    "debian",
+                    "raspbian"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Identity",
+                    "widget": "select"
+                  }
+                },
+                "ssh_port": {
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Ssh Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Access"
+                  }
+                },
+                "ssh_user": {
+                  "default": "admin",
+                  "minLength": 1,
+                  "title": "Ssh User",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Access"
+                  }
+                }
+              },
+              "required": [
+                "hostname",
+                "management_ip"
+              ],
+              "title": "LinuxHostConfig",
+              "type": "object"
+            },
+            "ManagesBmcEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "channel": {
+                  "default": "lanplus",
+                  "minLength": 1,
+                  "title": "Channel",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "manages_bmc",
+                  "default": "manages_bmc",
+                  "title": "Kind",
+                  "type": "string"
+                }
+              },
+              "title": "ManagesBmcEdgeData",
+              "type": "object"
+            },
+            "PiholeDnsConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "kind": {
+                  "const": "pihole_dns",
+                  "default": "pihole_dns",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "local_domain": {
+                  "default": "home.arpa",
+                  "minLength": 1,
+                  "title": "Local Domain",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "DNS"
+                  }
+                },
+                "management_ip": {
+                  "title": "Management Ip",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "web_port": {
+                  "default": 80,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Web Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "DNS"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id",
+                "management_ip"
+              ],
+              "title": "PiholeDnsConfig",
+              "type": "object"
+            },
+            "RackDefinition": {
+              "additionalProperties": false,
+              "description": "Physical rack container with optional blade chassis grid.",
+              "properties": {
+                "blade_cols": {
+                  "default": 0,
+                  "maximum": 16,
+                  "minimum": 0,
+                  "title": "Blade Cols",
+                  "type": "integer"
+                },
+                "blade_rows": {
+                  "default": 0,
+                  "maximum": 16,
+                  "minimum": 0,
+                  "title": "Blade Rows",
+                  "type": "integer"
+                },
+                "chassis_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Chassis Id"
+                },
+                "id": {
+                  "title": "Id",
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Name",
+                  "type": "string"
+                },
+                "total_u": {
+                  "default": 12,
+                  "maximum": 60,
+                  "minimum": 1,
+                  "title": "Total U",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "name"
+              ],
+              "title": "RackDefinition",
+              "type": "object"
+            },
+            "SecretRef": {
+              "additionalProperties": false,
+              "description": "Opaque pointer to a secret stored outside the fleet graph.",
+              "properties": {
+                "provider": {
+                  "enum": [
+                    "bitwarden",
+                    "onepassword",
+                    "keyring",
+                    "env"
+                  ],
+                  "title": "Provider",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "bitwarden": "Bitwarden",
+                      "env": "Environment Variable",
+                      "keyring": "OS Keyring",
+                      "onepassword": "1Password"
+                    },
+                    "widget": "select"
+                  }
+                },
+                "ref": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "title": "Ref",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "provider",
+                "ref"
+              ],
+              "title": "SecretRef",
+              "type": "object"
+            },
+            "T3EnvironmentConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "balance_weight": {
+                  "default": "normal",
+                  "enum": [
+                    "prefer",
+                    "normal",
+                    "less_often",
+                    "manual_only"
+                  ],
+                  "title": "Balance Weight",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Load Balancing",
+                    "widget": "select"
+                  }
+                },
+                "environment_label": {
+                  "minLength": 1,
+                  "title": "Environment Label",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "T3 Code"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "kind": {
+                  "const": "t3_environment",
+                  "default": "t3_environment",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "port": {
+                  "default": 3773,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                },
+                "transport": {
+                  "default": "lan",
+                  "enum": [
+                    "lan",
+                    "tailscale",
+                    "connect"
+                  ],
+                  "title": "Transport",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Network",
+                    "widget": "select"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id",
+                "environment_label"
+              ],
+              "title": "T3EnvironmentConfig",
+              "type": "object"
+            },
+            "TopologyEdge": {
+              "additionalProperties": false,
+              "description": "Typed directed connection between two node sockets.",
+              "properties": {
+                "data": {
+                  "discriminator": {
+                    "mapping": {
+                      "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "depends_on": "#/$defs/DependsOnEdgeData",
+                      "dns_record": "#/$defs/DnsRecordEdgeData",
+                      "ethernet": "#/$defs/EthernetEdgeData",
+                      "hosts_workload": "#/$defs/HostsWorkloadEdgeData",
+                      "http_upstream": "#/$defs/HttpUpstreamEdgeData",
+                      "manages_bmc": "#/$defs/ManagesBmcEdgeData",
+                      "wireguard_peer": "#/$defs/WireGuardPeerEdgeData"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/EthernetEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/ManagesBmcEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/DnsRecordEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/HttpUpstreamEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/AuthPolicyEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/WireGuardPeerEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/HostsWorkloadEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/DependsOnEdgeData"
+                    }
+                  ],
+                  "title": "Data"
+                },
+                "id": {
+                  "title": "Id",
+                  "type": "string"
+                },
+                "source_node": {
+                  "title": "Source Node",
+                  "type": "string"
+                },
+                "source_socket": {
+                  "minLength": 1,
+                  "title": "Source Socket",
+                  "type": "string"
+                },
+                "target_node": {
+                  "title": "Target Node",
+                  "type": "string"
+                },
+                "target_socket": {
+                  "minLength": 1,
+                  "title": "Target Socket",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "source_node",
+                "source_socket",
+                "target_node",
+                "target_socket",
+                "data"
+              ],
+              "title": "TopologyEdge",
+              "type": "object"
+            },
+            "TopologyGraph": {
+              "additionalProperties": false,
+              "description": "Complete desired-state homelab model: racks, typed nodes, and typed edges.",
+              "properties": {
+                "edges": {
+                  "items": {
+                    "$ref": "#/$defs/TopologyEdge"
+                  },
+                  "title": "Edges",
+                  "type": "array"
+                },
+                "nodes": {
+                  "items": {
+                    "$ref": "#/$defs/FleetNode"
+                  },
+                  "title": "Nodes",
+                  "type": "array"
+                },
+                "racks": {
+                  "items": {
+                    "$ref": "#/$defs/RackDefinition"
+                  },
+                  "title": "Racks",
+                  "type": "array"
+                },
+                "revision": {
+                  "default": 1,
+                  "minimum": 1,
+                  "title": "Revision",
+                  "type": "integer"
+                },
+                "schema_version": {
+                  "const": 1,
+                  "default": 1,
+                  "title": "Schema Version",
+                  "type": "integer"
+                }
+              },
+              "title": "TopologyGraph",
+              "type": "object"
+            },
+            "TrueNasBladeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials"
+                  }
+                },
+                "api_url": {
+                  "title": "Api Url",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "API"
+                  }
+                },
+                "bmc_node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Bmc Node Id",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Hardware"
+                  }
+                },
+                "custom_hostname": {
+                  "default": false,
+                  "title": "Custom Hostname",
+                  "type": "boolean",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Blade",
+                    "help": "Allow a hostname outside the default truenas-r{row}-c{col} bay convention.",
+                    "widget": "toggle"
+                  }
+                },
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Blade"
+                  }
+                },
+                "kind": {
+                  "const": "truenas_blade",
+                  "default": "truenas_blade",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "title": "Management Ip",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "zfs_pools": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Zfs Pools",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Storage",
+                    "widget": "tags"
+                  }
+                }
+              },
+              "required": [
+                "hostname",
+                "management_ip",
+                "api_url"
+              ],
+              "title": "TrueNasBladeConfig",
+              "type": "object"
+            },
+            "UUnitPlacement": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "u_unit",
+                  "default": "u_unit",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "rack_id": {
+                  "minLength": 1,
+                  "title": "Rack Id",
+                  "type": "string"
+                },
+                "u_height": {
+                  "default": 1,
+                  "maximum": 20,
+                  "minimum": 1,
+                  "title": "U Height",
+                  "type": "integer"
+                },
+                "u_start": {
+                  "maximum": 60,
+                  "minimum": 1,
+                  "title": "U Start",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "rack_id",
+                "u_start"
+              ],
+              "title": "UUnitPlacement",
+              "type": "object"
+            },
+            "UniFiSwitchConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials"
+                  }
+                },
+                "controller_url": {
+                  "title": "Controller Url",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Switch"
+                  }
+                },
+                "kind": {
+                  "const": "unifi_switch",
+                  "default": "unifi_switch",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "title": "Management Ip",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Switch"
+                  }
+                },
+                "port_count": {
+                  "default": 24,
+                  "maximum": 96,
+                  "minimum": 4,
+                  "title": "Port Count",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Hardware"
+                  }
+                },
+                "site": {
+                  "default": "default",
+                  "minLength": 1,
+                  "title": "Site",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Switch"
+                  }
+                },
+                "vlans": {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "title": "Vlans",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                }
+              },
+              "required": [
+                "management_ip",
+                "controller_url"
+              ],
+              "title": "UniFiSwitchConfig",
+              "type": "object"
+            },
+            "WireGuardPeerEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "allowed_ips": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "title": "Allowed Ips",
+                  "type": "array"
+                },
+                "keepalive_s": {
+                  "anyOf": [
+                    {
+                      "maximum": 300,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": 25,
+                  "title": "Keepalive S"
+                },
+                "kind": {
+                  "const": "wireguard_peer",
+                  "default": "wireguard_peer",
+                  "title": "Kind",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "allowed_ips"
+              ],
+              "title": "WireGuardPeerEdgeData",
+              "type": "object"
+            },
+            "WireGuardVpnConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "deployment": {
+                  "default": "bare_metal",
+                  "enum": [
+                    "bare_metal",
+                    "container"
+                  ],
+                  "title": "Deployment",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Runtime",
+                    "help": "Bare-metal kernel WireGuard avoids container networking overhead for game streaming.",
+                    "widget": "select"
+                  }
+                },
+                "host_node_id": {
+                  "minLength": 1,
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Placement"
+                  }
+                },
+                "interface": {
+                  "default": "wg0",
+                  "minLength": 1,
+                  "title": "Interface",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                },
+                "kind": {
+                  "const": "wireguard_vpn",
+                  "default": "wireguard_vpn",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "listen_port": {
+                  "default": 51820,
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "title": "Listen Port",
+                  "type": "integer",
+                  "x-ui": {
+                    "group": "Network"
+                  }
+                },
+                "tunnel_cidr": {
+                  "default": "10.8.0.0/24",
+                  "title": "Tunnel Cidr",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network"
+                  }
+                }
+              },
+              "required": [
+                "host_node_id"
+              ],
+              "title": "WireGuardVpnConfig",
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Staged desired-state mutation pinned to a committed base revision.",
+          "properties": {
+            "base_revision": {
+              "minimum": 1,
+              "title": "Base Revision",
+              "type": "integer"
+            },
+            "created_at": {
+              "title": "Created At",
+              "type": "number"
+            },
+            "draft_id": {
+              "title": "Draft Id",
+              "type": "string"
+            },
+            "graph": {
+              "$ref": "#/$defs/TopologyGraph"
+            },
+            "source": {
+              "default": "ui",
+              "enum": [
+                "ui",
+                "cli",
+                "mcp",
+                "inventory_import"
+              ],
+              "title": "Source",
+              "type": "string"
+            },
+            "title": {
+              "maxLength": 140,
+              "minLength": 1,
+              "title": "Title",
+              "type": "string"
+            },
+            "topology_hash": {
+              "default": "",
+              "title": "Topology Hash",
+              "type": "string"
+            }
+          },
+          "required": [
+            "draft_id",
+            "title",
+            "base_revision",
+            "created_at",
+            "graph"
+          ],
+          "title": "Draft",
+          "type": "object"
+        },
+        "query": false,
+        "title": "Stage seed corrections draft"
+      },
+      {
+        "confirm": false,
+        "danger": false,
         "description": "Add or update one typed edge in a staged draft.",
         "id": "upsert-edge",
         "input_schema": {
@@ -17345,6 +19197,11 @@
                   "title": "Controllable",
                   "type": "boolean"
                 },
+                "drift": {
+                  "default": false,
+                  "title": "Drift",
+                  "type": "boolean"
+                },
                 "enabled": {
                   "default": true,
                   "title": "Enabled",
@@ -17388,9 +19245,10 @@
                 "status": {
                   "enum": [
                     "online",
+                    "offline",
+                    "degraded",
                     "stopped",
                     "planned",
-                    "degraded",
                     "unknown"
                   ],
                   "title": "Status",
@@ -17399,6 +19257,7 @@
                     "format": "badge",
                     "tones": {
                       "degraded": "warn",
+                      "offline": "bad",
                       "online": "good",
                       "planned": "info",
                       "stopped": "neutral",
@@ -17517,6 +19376,11 @@
               "title": "Controllable",
               "type": "boolean"
             },
+            "drift": {
+              "default": false,
+              "title": "Drift",
+              "type": "boolean"
+            },
             "enabled": {
               "default": true,
               "title": "Enabled",
@@ -17560,9 +19424,10 @@
             "status": {
               "enum": [
                 "online",
+                "offline",
+                "degraded",
                 "stopped",
                 "planned",
-                "degraded",
                 "unknown"
               ],
               "title": "Status",
@@ -17571,6 +19436,7 @@
                 "format": "badge",
                 "tones": {
                   "degraded": "warn",
+                  "offline": "bad",
                   "online": "good",
                   "planned": "info",
                   "stopped": "neutral",
@@ -17677,6 +19543,11 @@
               "title": "Controllable",
               "type": "boolean"
             },
+            "drift": {
+              "default": false,
+              "title": "Drift",
+              "type": "boolean"
+            },
             "enabled": {
               "default": true,
               "title": "Enabled",
@@ -17720,9 +19591,10 @@
             "status": {
               "enum": [
                 "online",
+                "offline",
+                "degraded",
                 "stopped",
                 "planned",
-                "degraded",
                 "unknown"
               ],
               "title": "Status",
@@ -17731,6 +19603,7 @@
                 "format": "badge",
                 "tones": {
                   "degraded": "warn",
+                  "offline": "bad",
                   "online": "good",
                   "planned": "info",
                   "stopped": "neutral",

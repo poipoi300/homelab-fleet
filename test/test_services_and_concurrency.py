@@ -767,7 +767,7 @@ async def test_ipv6_forge_discovery_and_runtime_ops_regressions(
         )
         await topo1.commit_draft("card-ports")
         cards_by_id = {card.node_id: card for card in (await dash1.refresh(NoInput())).cards}
-        assert cards_by_id["pihole-1"].launch_url == "http://[fd00::3]:80/admin"
+        assert cards_by_id["pihole-1"].launch_url == "http://[fd00::3]:8080/admin"
         assert cards_by_id["truenas-r1-c1"].port == 9443
         assert cards_by_id["unifi-sw-1"].port == 9444
         # Restore pihole IPv4 so subsequent preflight checks stay inside 192.168.2.0/24
@@ -1577,7 +1577,7 @@ async def test_cross_process_runtime_sync_and_mcp_live_blade_guards(tmp_path: Pa
         await rt_a.invoke("topology", "create-draft", {"draft_id": "sync-d1", "title": "D1"})
         rt_a.states.flush()
         await rt_b.invoke("topology", "create-draft", {"draft_id": "sync-d2", "title": "D2"})
-        await rt_b.invoke("dashboard", "toggle-service", {"node_id": "comfyui-app", "enabled": False})
+        await rt_b.invoke("dashboard", "toggle-service", {"node_id": "forge-dashboard-app", "enabled": False})
         st_node = topo_a.committed.node_map()["sillytavern-app"].model_copy(update={"label": "SillyTavern Sync"})
         await rt_a.invoke(
             "topology",

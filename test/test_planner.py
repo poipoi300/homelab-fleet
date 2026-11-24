@@ -657,10 +657,18 @@ def test_planner_blocks_vm_duplicate_ip_missing_auth_and_cross_edge_cycles() -> 
     assert caddy2_plan.blocked is True
     assert any(d.code == "MISSING_AUTH_POLICY" and "caddy-2" in d.node_ids for d in caddy2_plan.diagnostics)
 
-    # Decommissioned Authelia fails MISSING_AUTH_POLICY on live Caddy routes
+    # Decommissioned Authelia fails MISSING_AUTH_POLICY on live Caddy routes requiring auth
     decomm_nodes = [
         n.model_copy(update={"lifecycle": "decommissioned"}) if n.id == "authelia-1" else n for n in base.nodes
     ]
+    authed_route_edge = TopologyEdge(
+        id="http-pihole-authed",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="pihole-1",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(hostname="dns.home.arpa", upstream_port=8080, auth_required=True),
+    )
     decomm_auth_plan = build_plan(
         base,
         Draft(
@@ -668,7 +676,7 @@ def test_planner_blocks_vm_duplicate_ip_missing_auth_and_cross_edge_cycles() -> 
             title="Decomm Authelia",
             base_revision=1,
             created_at=1.0,
-            graph=TopologyGraph(racks=base.racks, nodes=decomm_nodes, edges=base.edges),
+            graph=TopologyGraph(racks=base.racks, nodes=decomm_nodes, edges=[*base.edges, authed_route_edge]),
         ),
     )
     assert decomm_auth_plan.blocked is True
@@ -709,10 +717,10 @@ def test_planner_blocks_vm_duplicate_ip_missing_auth_and_cross_edge_cycles() -> 
         d.code == "MISSING_AUTH_POLICY" and "app.sub.home.arpa" in d.message for d in sub_bypass_plan.diagnostics
     )
 
-    # Cross-edge cycle (sillytavern --depends_on--> caddy-1 while caddy-1 --http_upstream--> sillytavern) blocked
+    # Cross-edge cycle (bitwarden-app --depends_on--> caddy-1 while caddy-1 --http_upstream--> bitwarden-app) blocked
     cross_cycle_edge = TopologyEdge(
-        id="dep-silly-caddy",
-        source_node="sillytavern-app",
+        id="dep-vault-caddy",
+        source_node="bitwarden-app",
         source_socket="depends",
         target_node="caddy-1",
         target_socket="dep-in",
@@ -1003,12 +1011,12 @@ def test_planner_flags_profile_config_mismatch_and_usb_bundle_filters_unlisted_k
     assert any(d.code == "PROFILE_CONFIG_MISMATCH" and "brain-1" in d.node_ids for d in mismatch_plan.diagnostics)
 
     dup_http_edge = TopologyEdge(
-        id="http-dup-tavern",
+        id="http-dup-vault",
         source_node="caddy-1",
         source_socket="upstreams",
         target_node="comfyui-app",
         target_socket="http-in",
-        data=HttpUpstreamEdgeData(hostname="tavern.home.arpa", upstream_port=8188, auth_required=True),
+        data=HttpUpstreamEdgeData(hostname="vault.home.arpa", upstream_port=8188, auth_required=True),
     )
     dup_http_plan = build_plan(
         base,

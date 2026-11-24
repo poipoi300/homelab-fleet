@@ -823,6 +823,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/topology/actions/stage-seed-corrections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stage seed corrections draft
+         * @description Diff legacy seed defaults against committed state and stage a non-destructive review draft.
+         */
+        post: operations["topology_stage_seed_corrections"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/topology/actions/upsert-edge": {
         parameters: {
             query?: never;
@@ -2398,6 +2418,11 @@ export interface components {
              */
             controllable: boolean;
             /**
+             * Drift
+             * @default false
+             */
+            drift: boolean;
+            /**
              * Enabled
              * @default true
              */
@@ -2419,7 +2444,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "online" | "stopped" | "planned" | "degraded" | "unknown";
+            status: "online" | "offline" | "degraded" | "stopped" | "planned" | "unknown";
             /**
              * Status Source
              * @default modeled
@@ -2486,6 +2511,14 @@ export interface components {
              * @default true
              */
             multi: boolean;
+        };
+        /** StageSeedCorrectionsInput */
+        StageSeedCorrectionsInput: {
+            /**
+             * Draft Id
+             * @default seed-corrections
+             */
+            draft_id: string;
         };
         /** StateMessage */
         StateMessage: {
@@ -4266,6 +4299,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TopologyGraph"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    topology_stage_seed_corrections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StageSeedCorrectionsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Draft"];
                 };
             };
             /** @description Validation Error */

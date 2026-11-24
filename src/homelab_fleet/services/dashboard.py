@@ -33,7 +33,7 @@ from homelab_fleet.services.topology import TopologyService
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
-CardStatus = Literal["online", "stopped", "planned", "degraded", "unknown"]
+CardStatus = Literal["online", "offline", "degraded", "stopped", "planned", "unknown"]
 StatusSource = Literal["observed", "modeled"]
 
 
@@ -63,10 +63,18 @@ class ServiceCard(BaseModel):
     status: CardStatus = Field(
         json_schema_extra=ui(
             format="badge",
-            tones={"online": "good", "stopped": "neutral", "planned": "info", "degraded": "warn", "unknown": "neutral"},
+            tones={
+                "online": "good",
+                "offline": "bad",
+                "degraded": "warn",
+                "stopped": "neutral",
+                "planned": "info",
+                "unknown": "neutral",
+            },
         )
     )
     status_source: StatusSource = "modeled"
+    drift: bool = False
     controllable: bool = False
     enabled: bool = True
     runtime: str = "service"
@@ -130,11 +138,15 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
     ) -> None:
         super().__init__(runtime)
         self._topology = topology
+        self._inventory = inventory
         self._profiles = profiles
         self._observations: dict[str, NodeObservation] = {}
         topology.listen(self._rebuild)
         if inventory is not None:
             inventory.listen(self._on_observation)
+
+    def _local_host_id(self) -> str | None:
+        return self._inventory.config.local_host_node_id if self._inventory is not None else None
 
     def _on_observation(self, obs: NodeObservation) -> None:
         self._observations[obs.node_id] = obs
@@ -142,32 +154,61 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     def _app_status(
         self, node_id: str, host_node_id: str, port: int, lifecycle: str, enabled: bool
+    ) -> tuple[CardStatus, StatusSource, bool]:
+        if lifecycle == "planned":
+            return "planned", "modeled", False
+        local_host_id = self._local_host_id()
+        host_obs = self._observations.get(host_node_id)
+        direct_obs = self._observations.get(node_id)
+
+        # For workloads on the local host, prefer local psutil listening-port observations over URL probes.
+        if local_host_id is not None and host_node_id == local_host_id and host_obs is not None:
+            if host_obs.status in {"offline", "degraded"}:
+                return "degraded", "observed", False
+            if host_obs.listening_ports:
+                if port in host_obs.listening_ports:
+                    return "online", "observed", not enabled
+                return ("stopped", "observed", False) if not enabled else ("offline", "observed", False)
+            if direct_obs is None:
+                return ("stopped", "modeled", False) if not enabled else ("unknown", "observed", False)
+
+        if direct_obs is not None:
+            if direct_obs.status == "online":
+                return "online", "observed", not enabled
+            if direct_obs.status == "degraded":
+                return "degraded", "observed", False
+            if direct_obs.status == "offline":
+                return ("stopped", "observed", False) if not enabled else ("offline", "observed", False)
+
+        if host_obs is not None:
+            if host_obs.status in {"offline", "degraded"}:
+                return "degraded", "observed", False
+            if host_obs.listening_ports:
+                if port in host_obs.listening_ports:
+                    return "online", "observed", not enabled
+                return ("stopped", "observed", False) if not enabled else ("offline", "observed", False)
+            return ("stopped", "modeled", False) if not enabled else ("unknown", "observed", False)
+
+        if not enabled:
+            return "stopped", "modeled", False
+        return "unknown", "modeled", False
+
+    def _infra_status(
+        self, node_id: str, lifecycle: str, *, fallback_node_id: str | None = None
     ) -> tuple[CardStatus, StatusSource]:
         if lifecycle == "planned":
             return "planned", "modeled"
-        if not enabled:
-            return "stopped", "modeled"
-        direct_obs = self._observations.get(node_id)
-        if direct_obs is not None:
-            if direct_obs.status == "online":
-                return "online", "observed"
-            if direct_obs.status in {"offline", "degraded"}:
-                return "degraded", "observed"
-        obs = self._observations.get(host_node_id)
-        if obs is not None:
-            if obs.status in {"offline", "degraded"}:
-                return "degraded", "observed"
-            if obs.listening_ports:
-                return ("online", "observed") if port in obs.listening_ports else ("degraded", "observed")
-            return "unknown", "observed"
-        return "unknown", "modeled"
-
-    def _infra_status(self, node_id: str, lifecycle: str) -> tuple[CardStatus, StatusSource]:
-        if lifecycle == "planned":
-            return "planned", "modeled"
         obs = self._observations.get(node_id)
+        if obs is None and fallback_node_id is not None:
+            obs = self._observations.get(fallback_node_id)
         if obs is not None:
-            return ("online", "observed") if obs.status == "online" else ("degraded", "observed")
+            if obs.status == "online":
+                return "online", "observed"
+            if obs.status == "offline":
+                return "offline", "observed"
+            if obs.status == "degraded":
+                return "degraded", "observed"
+            return "unknown", "observed"
         return "unknown", "modeled"
 
     def _rebuild(self, graph: TopologyGraph) -> None:
@@ -181,7 +222,9 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             cfg = node.config
             if isinstance(cfg, AppServiceConfig):
                 host = nodes.get(cfg.host_node_id)
-                status, source = self._app_status(node.id, cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled)
+                status, source, drift = self._app_status(
+                    node.id, cfg.host_node_id, cfg.port, node.lifecycle, cfg.enabled
+                )
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
@@ -192,6 +235,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         port=cfg.port,
                         status=status,
                         status_source=source,
+                        drift=drift,
                         controllable=cfg.controllable,
                         enabled=cfg.enabled,
                         runtime=cfg.runtime,
@@ -199,7 +243,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     )
                 )
             elif isinstance(cfg, PiholeDnsConfig):
-                status, source = self._infra_status(cfg.host_node_id, node.lifecycle)
+                status, source = self._infra_status(node.id, node.lifecycle, fallback_node_id=cfg.host_node_id)
                 host_fmt = f"[{cfg.management_ip}]" if ":" in cfg.management_ip else cfg.management_ip
                 cards.append(
                     ServiceCard(
@@ -255,7 +299,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 )
             elif isinstance(cfg, AutheliaAuthConfig):
                 host = nodes.get(cfg.host_node_id)
-                status, source = self._app_status(node.id, cfg.host_node_id, cfg.port, node.lifecycle, True)
+                status, source, drift = self._app_status(node.id, cfg.host_node_id, cfg.port, node.lifecycle, True)
                 auth_edge_pair = next(
                     (
                         (edge.data.hostname, src)
@@ -295,6 +339,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         port=auth_port,
                         status=status,
                         status_source=source,
+                        drift=drift,
                         controllable=False,
                         enabled=True,
                         runtime="authelia",

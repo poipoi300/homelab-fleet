@@ -200,6 +200,33 @@ async def _run_clone_blade(
         return 1
 
 
+async def _run_stage_seed_corrections(draft_id: str, data_dir: Path | None) -> int:
+    paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
+    runtime = build_runtime(paths)
+    try:
+        try:
+            await runtime.start()
+            actor = getpass.getuser()
+            draft = await runtime.invoke(
+                "topology",
+                "stage-seed-corrections",
+                {"draft_id": draft_id},
+                actor=actor,
+                channel="cli",
+                tier="full_operator",
+            )
+            print(json.dumps(draft.model_dump(mode="json"), indent=2, sort_keys=True))
+            return 0
+        finally:
+            await runtime.stop()
+    except ActionError as error:
+        print(f"error ({error.status}): {scrub_secrets_in_text(error.message)}", file=sys.stderr)
+        return 1
+    except _CLI_STORAGE_ERRORS as error:
+        print(f"error (500): {_format_cli_error(error)}", file=sys.stderr)
+        return 1
+
+
 async def _run_mcp(tier: CapabilityTier, actor: str, data_dir: Path | None) -> int:
     paths = DataPaths(data_dir.resolve()) if data_dir else DataPaths.default()
     runtime = build_runtime(paths)
@@ -285,6 +312,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     clone_cmd.add_argument("--draft-id", required=True)
     clone_cmd.add_argument("--source", default="truenas-r1-c1")
 
+    seed_corr_cmd = sub.add_parser(
+        "stage-seed-corrections",
+        help="Stage a reviewable draft applying updated seed labels and defaults to an existing database.",
+    )
+    seed_corr_cmd.add_argument("--draft-id", default="seed-corrections")
+
     mcp_cmd = sub.add_parser("mcp", help="Run the policy-gated MCP server on stdio.")
     mcp_cmd.add_argument(
         "--tier",
@@ -313,6 +346,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_run_apply(args.draft_id, token, args.topology_hash, args.data_dir))
     if args.command == "clone-blade":
         return asyncio.run(_run_clone_blade(args.draft_id, args.source, args.data_dir))
+    if args.command == "stage-seed-corrections":
+        return asyncio.run(_run_stage_seed_corrections(args.draft_id, args.data_dir))
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":

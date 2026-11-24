@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
+import struct
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -117,6 +119,45 @@ class SubprocessCommandRunner:
         )
 
 
+DnsProbeFn = Callable[[str, int, str, float], Awaitable[tuple[int, float]]]
+
+
+def _encode_dns_query(txid: int, qname: str) -> bytes:
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    labels = b"".join(bytes([len(part)]) + part.encode("ascii") for part in qname.strip(".").split(".") if part)
+    return header + labels + b"\x00" + struct.pack("!HH", 1, 1)
+
+
+async def udp_dns_probe(host: str, port: int, qname: str, timeout_s: float) -> tuple[int, float]:
+    """Send a minimal RFC 1035 UDP DNS A query and return `(rcode, latency_ms)`."""
+    txid = secrets.randbits(16)
+    packet = _encode_dns_query(txid, qname)
+    loop = asyncio.get_running_loop()
+    reply_future: asyncio.Future[bytes] = loop.create_future()
+
+    class _DnsProto(asyncio.DatagramProtocol):
+        def datagram_received(self, data: bytes, _addr: object) -> None:
+            if not reply_future.done():
+                reply_future.set_result(data)
+
+        def error_received(self, exc: Exception) -> None:
+            if not reply_future.done():
+                reply_future.set_exception(exc)
+
+    started = time.perf_counter()
+    transport, _ = await loop.create_datagram_endpoint(_DnsProto, remote_addr=(host, port))
+    try:
+        transport.sendto(packet)
+        data = await asyncio.wait_for(reply_future, timeout=timeout_s)
+    finally:
+        transport.close()
+    latency_ms = (time.perf_counter() - started) * 1000.0
+    if len(data) < 12 or struct.unpack("!H", data[:2])[0] != txid:
+        raise OSError("malformed or mismatched DNS response packet")
+    rcode = data[3] & 0x0F
+    return rcode, latency_ms
+
+
 def _default_http_client(timeout_s: float, verify_tls: bool) -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=timeout_s, verify=verify_tls, follow_redirects=False)
 
@@ -128,12 +169,19 @@ class DriverContext:
     secrets: SecretResolver = field(default_factory=RuntimeSecretResolver)
     cmd: CommandRunner = field(default_factory=SubprocessCommandRunner)
     http_client_factory: Callable[[float, bool], httpx.AsyncClient] = _default_http_client
+    dns_probe: DnsProbeFn | None = None
     timeout_s: float = 10.0
     verify_tls: bool = True
     enrolled_wg_pubkeys: Mapping[str, str] = field(default_factory=dict)
 
     def http_client(self, *, verify_tls: bool | None = None) -> httpx.AsyncClient:
         return self.http_client_factory(self.timeout_s, self.verify_tls if verify_tls is None else verify_tls)
+
+    def effective_dns_probe(self) -> DnsProbeFn | None:
+        """Return explicit DNS probe, or real UDP :53 probe only when using live default HTTP transport."""
+        if self.dns_probe is not None:
+            return self.dns_probe
+        return udp_dns_probe if self.http_client_factory is _default_http_client else None
 
 
 class LiveNodeDriver(Protocol):

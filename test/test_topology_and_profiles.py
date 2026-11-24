@@ -52,8 +52,8 @@ def test_seed_topology_validates_and_projects_rack_and_blades() -> None:
     assert by_host["truenas-r1-c2"].bmc_ip == "192.168.2.7"
     assert by_host["truenas-r2-c1"].management_ip == "192.168.2.8"
     assert by_host["truenas-r2-c1"].bmc_ip == "192.168.2.9"
-    assert by_host["truenas-r2-c2"].management_ip == "192.168.2.10"
-    assert by_host["truenas-r2-c2"].bmc_ip == "192.168.2.11"
+    assert by_host["truenas-r2-c2"].management_ip == "192.168.2.12"
+    assert by_host["truenas-r2-c2"].bmc_ip == "192.168.2.13"
     assert len(rack_view.switch_ports) == 24
     assert "workstation-1" in snapshot.off_rack_nodes
 
@@ -338,7 +338,7 @@ def test_http_upstream_normalizes_trailing_dots_and_blocks_duplicate_hostnames()
         source_socket="upstreams",
         target_node="comfyui-app",
         target_socket="http-in",
-        data=HttpUpstreamEdgeData(hostname="tavern.home.arpa.", upstream_port=8188),
+        data=HttpUpstreamEdgeData(hostname="vault.home.arpa.", upstream_port=8188),
     )
     dup_plan = build_plan(
         base,

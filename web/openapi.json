@@ -4100,6 +4100,11 @@
             "title": "Controllable",
             "type": "boolean"
           },
+          "drift": {
+            "default": false,
+            "title": "Drift",
+            "type": "boolean"
+          },
           "enabled": {
             "default": true,
             "title": "Enabled",
@@ -4142,9 +4147,10 @@
           "status": {
             "enum": [
               "online",
+              "offline",
+              "degraded",
               "stopped",
               "planned",
-              "degraded",
               "unknown"
             ],
             "title": "Status",
@@ -4153,6 +4159,7 @@
               "format": "badge",
               "tones": {
                 "degraded": "warn",
+                "offline": "bad",
                 "online": "good",
                 "planned": "info",
                 "stopped": "neutral",
@@ -4190,6 +4197,7 @@
           "port",
           "status",
           "status_source",
+          "drift",
           "controllable",
           "enabled",
           "runtime",
@@ -4329,6 +4337,22 @@
           "multi"
         ],
         "title": "SocketSpec",
+        "type": "object"
+      },
+      "StageSeedCorrectionsInput": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_id": {
+            "default": "seed-corrections",
+            "maxLength": 63,
+            "title": "Draft Id",
+            "type": "string",
+            "x-ui": {
+              "placeholder": "seed-corrections"
+            }
+          }
+        },
+        "title": "StageSeedCorrectionsInput",
         "type": "object"
       },
       "StateMessage": {
@@ -7019,6 +7043,48 @@
           }
         },
         "summary": "Reset to default topology",
+        "tags": [
+          "topology"
+        ]
+      }
+    },
+    "/api/services/topology/actions/stage-seed-corrections": {
+      "post": {
+        "description": "Diff legacy seed defaults against committed state and stage a non-destructive review draft.",
+        "operationId": "topology_stage_seed_corrections",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageSeedCorrectionsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stage seed corrections draft",
         "tags": [
           "topology"
         ]

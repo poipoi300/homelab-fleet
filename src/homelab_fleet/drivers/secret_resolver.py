@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from collections.abc import Mapping
 from typing import Protocol
 
@@ -75,8 +76,14 @@ class DictSecretResolver:
 class RuntimeSecretResolver:
     """Resolve `SecretRef` pointers at execution time using env vars or host secret CLIs (no shell=True)."""
 
-    def __init__(self, *, timeout_s: float = 10.0) -> None:
+    def __init__(self, *, timeout_s: float = 10.0, cache_ttl_s: float = 300.0) -> None:
         self._timeout_s = timeout_s
+        self._cache_ttl_s = max(0.0, cache_ttl_s)
+        self._cache: dict[tuple[str, str], tuple[SecretValue, float]] = {}
+
+    def clear_cache(self) -> None:
+        """Drop all cached CLI secret entries from memory."""
+        self._cache.clear()
 
     async def _exec_secret_cli(self, argv: list[str], *, label: str) -> str:
         try:
@@ -113,27 +120,35 @@ class RuntimeSecretResolver:
         if not _SAFE_REF_RE.fullmatch(ref.ref):
             raise SecretResolutionError(f"invalid {ref.provider} SecretRef lookup key")
 
+        cache_key = (ref.provider, ref.ref)
+        if self._cache_ttl_s > 0.0:
+            cached = self._cache.get(cache_key)
+            if cached is not None and cached[1] > time.monotonic():
+                return cached[0]
+
         if ref.provider == "keyring":
             raw = await self._exec_secret_cli(
                 ["secret-tool", "lookup", "service", "homelab-fleet", "key", ref.ref],
                 label="keyring",
             )
-            return SecretValue(raw)
-
-        if ref.provider == "bitwarden":
+            value = SecretValue(raw)
+        elif ref.provider == "bitwarden":
             raw = await self._exec_secret_cli(
                 ["bw", "get", "password", ref.ref],
                 label="bitwarden",
             )
-            return SecretValue(raw)
-
-        if ref.provider == "onepassword":
+            value = SecretValue(raw)
+        elif ref.provider == "onepassword":
             argv = (
                 ["op", "read", ref.ref]
                 if ref.ref.startswith("op://")
                 else ["op", "item", "get", ref.ref, "--fields", "password", "--reveal"]
             )
             raw = await self._exec_secret_cli(argv, label="onepassword")
-            return SecretValue(raw)
+            value = SecretValue(raw)
+        else:
+            raise SecretResolutionError(f"unsupported secret provider {ref.provider!r}")
 
-        raise SecretResolutionError(f"unsupported secret provider {ref.provider!r}")
+        if self._cache_ttl_s > 0.0:
+            self._cache[cache_key] = (value, time.monotonic() + self._cache_ttl_s)
+        return value

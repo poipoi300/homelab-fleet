@@ -249,7 +249,7 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
                     "data": [
                         {
                             "_id": "dev-sw-1",
-                            "ip": "192.168.2.20",
+                            "ip": "192.168.2.19",
                             "state": 1,
                             "port_table": [{"up": True, "poe_power": "4.5"}, {"up": False, "poe_power": "0"}],
                             "port_overrides": list(sw_overrides),
@@ -288,15 +288,32 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     assert sw_overrides == [{"port_idx": 1, "native_vlan": 1}]
 
     # 3. Caddy + Authelia drivers: verify vault.home.arpa bypass & forward_auth + live /load rollback
+    from homelab_fleet.domain.topology import HttpUpstreamEdgeData
+
     caddy_node = nodes["caddy-1"]
     authelia_node = nodes["authelia-1"]
     assert isinstance(caddy_node.config, CaddyProxyConfig) and isinstance(authelia_node.config, AutheliaAuthConfig)
-    caddy_doc: dict[str, Any] = render_caddy_config(caddy_node, graph)
+    caddy_test_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=graph.nodes,
+        edges=[
+            *graph.edges,
+            TopologyEdge(
+                id="http-pihole-ui",
+                source_node="caddy-1",
+                source_socket="upstreams",
+                target_node="pihole-1",
+                target_socket="http-in",
+                data=HttpUpstreamEdgeData(hostname="dns.home.arpa", upstream_port=8080, auth_required=True),
+            ),
+        ],
+    )
+    caddy_doc: dict[str, Any] = render_caddy_config(caddy_node, caddy_test_graph)
     routes: list[dict[str, Any]] = caddy_doc["apps"]["http"]["servers"]["homelab_https"]["routes"]
     vault_route = next(r for r in routes if "vault.home.arpa" in r["match"][0]["host"])
-    tavern_route = next(r for r in routes if "tavern.home.arpa" in r["match"][0]["host"])
-    assert len(vault_route["handle"]) == 1  # explicit Bitwarden native-client bypass
-    assert len(tavern_route["handle"]) == 2  # Authelia forward_auth + reverse_proxy
+    dns_route = next(r for r in routes if "dns.home.arpa" in r["match"][0]["host"])
+    assert len(vault_route["handle"]) == 1  # explicit Vaultwarden native-client bypass
+    assert len(dns_route["handle"]) == 2  # Authelia forward_auth + reverse_proxy
 
     authelia_yaml = render_authelia_access_control(authelia_node, graph)
     assert "vault.home.arpa" in authelia_yaml and "policy: bypass" in authelia_yaml
@@ -646,20 +663,20 @@ async def test_live_apply_mid_run_rollback_and_dead_man_watchdog_confirm_or_auto
         # 2. Mid-run driver failure rolls back prior step and leaves committed revision unchanged
         stub_crit.fail_on_node = "pihole-1"
         await topo.create_draft(CreateDraftInput(draft_id="live-fail-rb", title="Fail mid-run"))
-        comfy = topo.committed.node_map()["comfyui-app"]
-        assert isinstance(comfy.config, AppServiceConfig)
+        forge_app = topo.committed.node_map()["forge-dashboard-app"]
+        assert isinstance(forge_app.config, AppServiceConfig)
         ph = topo.committed.node_map()["pihole-1"]
         assert isinstance(ph.config, PiholeDnsConfig)
         await topo.upsert_node(
             UpsertNodeInput(
                 draft_id="live-fail-rb",
-                node=comfy.model_copy(update={"config": comfy.config.model_copy(update={"enabled": False})}),
+                node=forge_app.model_copy(update={"config": forge_app.config.model_copy(update={"enabled": False})}),
             )
         )
         await topo.upsert_node(
             UpsertNodeInput(
                 draft_id="live-fail-rb",
-                node=ph.model_copy(update={"config": ph.config.model_copy(update={"web_port": 8080})}),
+                node=ph.model_copy(update={"config": ph.config.model_copy(update={"web_port": 8088})}),
             )
         )
         p_fail = await planner.simulate(SimulateInput(draft_id="live-fail-rb"))
@@ -1168,7 +1185,9 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
     assert (await app_drv.observe(st_node, graph, err_ctx)).status == "degraded"
     assert (await app_drv.observe(st_node, graph, net_ctx)).status == "offline"
     stopped_app = st_node.model_copy(update={"config": st_node.config.model_copy(update={"enabled": False})})
-    assert (await app_drv.observe(stopped_app, graph, err_ctx)).status == "offline"
+    # Disabled apps are still probed to surface real running/degraded drift instead of masking live state
+    assert (await app_drv.observe(stopped_app, graph, err_ctx)).status == "degraded"
+    assert (await app_drv.observe(stopped_app, graph, net_ctx)).status == "offline"
     with pytest.raises(DriverError):
         await app_drv.observe(wrong_node, graph, err_ctx)
     with pytest.raises(DriverError):
@@ -1274,7 +1293,7 @@ async def test_live_apply_commit_conflict_rollback_and_mcp_approval_burn(tmp_pat
             NodeObservation(node_id="sillytavern-app", status="offline", observed_at=1.0, detail="down")
         )
         st_card = next(c for c in dash.state.cards if c.node_id == "sillytavern-app")
-        assert st_card.status == "degraded" and st_card.status_source == "observed"
+        assert st_card.status == "offline" and st_card.status_source == "observed"
 
         # Seed an enrolled node WG pubkey to verify _build_driver_context loads it
         await rt.db.kv_put(
@@ -1740,8 +1759,464 @@ async def test_phase2_review_regressions_r1_to_r13(tmp_path: Path) -> None:
         secrets=DictSecretResolver({"phk": "ph-pass"}),
         http_client_factory=_mock_client_factory(ph_r12_handler),
     )
-    ph_r12_obs = await PiholeDriver().observe(ph_r12_node, base_graph, ph_r12_ctx)
+    ph_r12_drv = PiholeDriver()
+    ph_r12_obs = await ph_r12_drv.observe(ph_r12_node, base_graph, ph_r12_ctx)
     assert ph_r12_obs.status == "online" and ph_r12_obs.metrics["queries_total"] == 0
-    ph_r12_snap = await PiholeDriver().snapshot(ph_r12_node, base_graph, ph_r12_ctx)
+    # Second observe reuses cached SID without churning POST /api/auth
+    ph_r12_obs2 = await ph_r12_drv.observe(ph_r12_node, base_graph, ph_r12_ctx)
+    assert ph_r12_obs2.status == "online"
+    assert ph_calls.count(("POST", "/api/auth", None)) == 1
+    ph_r12_snap = await ph_r12_drv.snapshot(ph_r12_node, base_graph, ph_r12_ctx)
     assert ph_r12_snap.payload["hosts"] == [] and ph_r12_snap.payload["cnameRecords"] == []
-    assert ph_calls.count(("DELETE", "/api/auth", "sid-r12")) == 2
+    assert ph_calls.count(("DELETE", "/api/auth", "sid-r12")) == 1
+
+
+async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 1: honest offline/drift statuses, Pi-hole UDP :53 probe, TTL secret cache, preflight, and seed diff."""
+    from homelab_fleet.domain.planner import build_plan
+    from homelab_fleet.domain.seed import build_seed_corrections_graph
+    from homelab_fleet.domain.topology import Draft, GatewayConfig, HttpUpstreamEdgeData
+    from homelab_fleet.drivers.base import NodeObservation
+    from homelab_fleet.drivers.protocol import _encode_dns_query
+    from homelab_fleet.services.dashboard import ToggleServiceInput
+    from homelab_fleet.services.topology import StageSeedCorrectionsInput
+
+    # 1. RuntimeSecretResolver TTL cache avoids repeated CLI calls
+    call_log = tmp_path / "bw-calls.txt"
+    bin_dir = tmp_path / "cache-bin"
+    bin_dir.mkdir()
+    bw_stub = bin_dir / "bw"
+    bw_stub.write_text(f"#!/usr/bin/env bash\necho hit >> '{call_log}'\nprintf 'cached-secret\\n'\n", encoding="utf-8")
+    bw_stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    cached_res = RuntimeSecretResolver(timeout_s=5.0, cache_ttl_s=60.0)
+    ref = SecretRef(provider="bitwarden", ref="pihole-key")
+    assert (await cached_res.resolve(ref)).reveal() == "cached-secret"
+    assert (await cached_res.resolve(ref)).reveal() == "cached-secret"
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 1
+    cached_res.clear_cache()
+    assert (await cached_res.resolve(ref)).reveal() == "cached-secret"
+    assert len(call_log.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 2. Pi-hole UDP :53 probe: live without API token -> online, SERVFAIL -> degraded, timeout -> offline, 401 refresh
+    assert len(_encode_dns_query(0x1234, "pi.hole")) > 12
+    graph = default_topology()
+    ph_node = graph.node_map()["pihole-1"]
+    assert isinstance(ph_node.config, PiholeDnsConfig) and ph_node.config.web_port == 8080
+    ph_drv = PiholeDriver()
+
+    async def _dns_ok(_h: str, _p: int, _q: str, _t: float) -> tuple[int, float]:
+        return 0, 2.4
+
+    async def _dns_servfail(_h: str, _p: int, _q: str, _t: float) -> tuple[int, float]:
+        return 2, 3.1
+
+    async def _dns_timeout(_h: str, _p: int, _q: str, _t: float) -> tuple[int, float]:
+        raise TimeoutError("dns timeout")
+
+    # Missing secret + live :53 -> online (not offline/unknown!); wrong API key 401 + live :53 -> degraded
+    ctx_no_key = DriverContext(
+        secrets=DictSecretResolver({}),
+        dns_probe=_dns_ok,
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(401, json={})),
+    )
+    obs_no_key = await ph_drv.observe(ph_node, graph, ctx_no_key)
+    assert obs_no_key.status == "online" and obs_no_key.metrics["dns_latency_ms"] == 2.4
+    ctx_bad_auth = DriverContext(
+        secrets=DictSecretResolver({"bw://homelab/pihole/api-token": "wrong-pw"}),
+        dns_probe=_dns_ok,
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(401, json={})),
+    )
+    assert (await ph_drv.observe(ph_node, graph, ctx_bad_auth)).status == "degraded"
+    assert (await ph_drv.observe(ph_node, graph, DriverContext(dns_probe=_dns_servfail))).status == "degraded"
+    assert (await ph_drv.observe(ph_node, graph, DriverContext(dns_probe=_dns_timeout))).status == "offline"
+
+    # Expired cached SID triggers single 401 re-auth transparently and clears RuntimeSecretResolver cache
+    auth_count = 0
+    stats_calls = 0
+
+    def _sid_expire_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal auth_count, stats_calls
+        if request.url.path == "/api/auth":
+            auth_count += 1
+            return httpx.Response(200, json={"session": {"sid": f"sid-{auth_count}"}})
+        stats_calls += 1
+        if request.headers.get("X-FTL-SID") == "sid-1" and stats_calls >= 2:
+            return httpx.Response(401, json={})
+        return httpx.Response(200, json={"queries": {"total": 100, "blocked": 20}})
+
+    cli_lookups = 0
+
+    class _FakeCliResolver(RuntimeSecretResolver):
+        async def _exec_secret_cli(self, argv: list[str], *, label: str) -> str:
+            nonlocal cli_lookups
+            del argv, label
+            cli_lookups += 1
+            return "secret-pw"
+
+    rot_resolver = _FakeCliResolver(cache_ttl_s=300.0)
+    ctx_sid = DriverContext(
+        secrets=rot_resolver,
+        dns_probe=_dns_ok,
+        http_client_factory=_mock_client_factory(_sid_expire_handler),
+    )
+    obs_s1 = await ph_drv.observe(ph_node, graph, ctx_sid)
+    obs_s2 = await ph_drv.observe(ph_node, graph, ctx_sid)
+    assert obs_s1.status == "online" and obs_s2.status == "online" and auth_count == 2
+    assert cli_lookups == 2
+
+    # 3. DashboardService: local psutil precedence, offline vs degraded, disabled-but-running drift, Pi-hole lookup
+    rt = build_runtime(DataPaths(tmp_path / "step1-dash"))
+    await rt.start()
+    try:
+        dash = rt.services["dashboard"]
+        topo = rt.services["topology"]
+        assert isinstance(dash, DashboardService) and isinstance(topo, TopologyService)
+        # Pi-hole observation keyed by pihole-1 updates Pi-hole card to online!
+        dash._on_observation(NodeObservation(node_id="pihole-1", status="online", observed_at=1.0, detail="live"))
+        by_id = {c.node_id: c for c in dash.state.cards}
+        assert by_id["pihole-1"].status == "online" and by_id["pihole-1"].status_source == "observed"
+        assert by_id["bitwarden-app"].title == "Vaultwarden"
+        assert by_id["forge-dashboard-app"].title == "Forge Dashboard"
+        assert by_id["comfyui-app"].status == "planned"
+        # Local host observation: port 8000 NOT listening -> offline (not degraded!), even if direct_obs existed
+        dash._on_observation(
+            NodeObservation(node_id="workstation-1", status="online", observed_at=2.0, listening_ports=[8760])
+        )
+        by_id2 = {c.node_id: c for c in dash.state.cards}
+        assert by_id2["sillytavern-app"].status == "offline" and by_id2["sillytavern-app"].drift is False
+        assert by_id2["forge-dashboard-app"].status == "online" and by_id2["forge-dashboard-app"].drift is False
+        # Disabled service whose port IS listening -> online + drift=True!
+        await dash.toggle_service(ToggleServiceInput(node_id="forge-dashboard-app", enabled=False))
+        by_id3 = {c.node_id: c for c in dash.state.cards}
+        assert by_id3["forge-dashboard-app"].status == "online" and by_id3["forge-dashboard-app"].drift is True
+
+        # Additional DashboardService status branches (local/direct/infra states)
+        dash._on_observation(NodeObservation(node_id="workstation-1", status="online", observed_at=3.0, listening_ports=[]))
+        dash._on_observation(NodeObservation(node_id="sillytavern-app", status="degraded", observed_at=3.0))
+        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
+        dash._on_observation(NodeObservation(node_id="sillytavern-app", status="offline", observed_at=3.1))
+        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "offline"
+        dash._on_observation(NodeObservation(node_id="workstation-1", status="degraded", observed_at=3.2))
+        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
+        dash._on_observation(NodeObservation(node_id="brain-1", status="degraded", observed_at=3.2))
+        assert {c.node_id: c for c in dash.state.cards}["bitwarden-app"].status == "degraded"
+        dash._on_observation(NodeObservation(node_id="pihole-1", status="offline", observed_at=3.3))
+        assert {c.node_id: c for c in dash.state.cards}["pihole-1"].status == "offline"
+        dash._on_observation(NodeObservation(node_id="pihole-1", status="degraded", observed_at=3.4))
+        assert {c.node_id: c for c in dash.state.cards}["pihole-1"].status == "degraded"
+        dash._on_observation(NodeObservation(node_id="pihole-1", status="unknown", observed_at=3.5))
+        assert {c.node_id: c for c in dash.state.cards}["pihole-1"].status == "unknown"
+    finally:
+        await rt.stop()
+
+    # 3b. Real loopback UDP DNS probe (valid reply, mismatched txid, timeout) + uncached Pi-hole 401 path
+    import struct
+
+    from homelab_fleet.drivers.protocol import udp_dns_probe
+
+    loop = asyncio.get_running_loop()
+    mismatched_mode = False
+
+    class _FakeDnsServer(asyncio.DatagramProtocol):
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.transport = transport
+
+        def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            txid = struct.unpack("!H", data[:2])[0]
+            resp_txid = (txid ^ 0xFFFF) if mismatched_mode else txid
+            reply = struct.pack("!HHHHHH", resp_txid, 0x8180, 1, 0, 0, 0)
+            assert isinstance(self.transport, asyncio.DatagramTransport)
+            self.transport.sendto(reply, addr)
+
+    dns_transport, _ = await loop.create_datagram_endpoint(_FakeDnsServer, local_addr=("127.0.0.1", 0))
+    try:
+        dns_port = int(dns_transport.get_extra_info("sockname")[1])
+        rcode, latency_ms = await udp_dns_probe("127.0.0.1", dns_port, "pi.hole", 1.0)
+        assert rcode == 0 and latency_ms >= 0.0
+        mismatched_mode = True
+        with pytest.raises(OSError, match="malformed or mismatched"):
+            await udp_dns_probe("127.0.0.1", dns_port, "pi.hole", 1.0)
+    finally:
+        dns_transport.close()
+
+    # Pi-hole observe with sid_ttl_s=0.0 and 401 stats (no api_secret) while DNS :53 is live -> online
+    ph_no_secret = ph_node.model_copy(update={"config": ph_node.config.model_copy(update={"api_secret": None})})
+    ph_drv_nocache = PiholeDriver(sid_ttl_s=0.0)
+    ctx_401_live = DriverContext(
+        dns_probe=_dns_ok,
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(401, json={})),
+    )
+    obs_401_live = await ph_drv_nocache.observe(ph_no_secret, graph, ctx_401_live)
+    assert obs_401_live.status == "online" and "API auth HTTP 401" in obs_401_live.detail
+
+    # 3c. DHCP-aware IP allocator edge cases (no gateway fallback + exhausted static pool error)
+    no_gw_graph = TopologyGraph(
+        racks=graph.racks,
+        nodes=[n for n in graph.nodes if n.id not in {"gateway-1", "truenas-r2-c2", "truenas-r2-c2-ipmi"}],
+        edges=[
+            e
+            for e in graph.edges
+            if e.source_node not in {"gateway-1", "truenas-r2-c2", "truenas-r2-c2-ipmi"}
+            and e.target_node not in {"gateway-1", "truenas-r2-c2", "truenas-r2-c2-ipmi"}
+        ],
+    )
+    no_gw_cloned, no_gw_ids = plan_blade_clone_graph(no_gw_graph, source_node_id="truenas-r1-c1", target_bays=[(2, 2)])
+    assert no_gw_ids == ["truenas-r2-c2"]
+    assert no_gw_cloned.node_map()["truenas-r2-c2"] is not None
+
+    full_dhcp_nodes = [
+        n.model_copy(
+            update={
+                "config": n.config.model_copy(
+                    update={
+                        "lan_cidr": "192.168.2.0/29",
+                        "dhcp_range_start": "192.168.2.1",
+                        "dhcp_range_end": "192.168.2.6",
+                    }
+                )
+            }
+        )
+        if n.id == "gateway-1" and isinstance(n.config, GatewayConfig)
+        else n
+        for n in graph.nodes
+        if n.id not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+    ]
+    with pytest.raises(ProfileError, match="no free static IP"):
+        plan_blade_clone_graph(
+            TopologyGraph(
+                racks=graph.racks,
+                nodes=full_dhcp_nodes,
+                edges=[
+                    e
+                    for e in graph.edges
+                    if e.source_node not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+                    and e.target_node not in {"truenas-r2-c2", "truenas-r2-c2-ipmi"}
+                ],
+            ),
+            source_node_id="truenas-r1-c1",
+            target_bays=[(2, 2)],
+        )
+
+    # Fresh seed itself must have ZERO IP_INSIDE_DHCP_POOL warnings!
+    clean_plan = build_plan(
+        graph,
+        Draft(draft_id="clean-seed", title="Clean seed", base_revision=1, created_at=1.0, graph=graph),
+    )
+    assert not any(d.code == "IP_INSIDE_DHCP_POOL" for d in clean_plan.diagnostics)
+
+    # 4. Preflight: UPSTREAM_LOOPBACK_BIND (error) and IP_INSIDE_DHCP_POOL (warning)
+    bad_loopback_edge = TopologyEdge(
+        id="http-loopback-bad",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="sillytavern-app",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(hostname="tavern.home.arpa", upstream_port=8000, auth_required=True),
+    )
+    dhcp_overlap_nodes = [
+        n.model_copy(update={"config": n.config.model_copy(update={"management_ip": "192.168.2.50"})})
+        if n.id == "unifi-sw-1" and isinstance(n.config, UniFiSwitchConfig)
+        else n
+        for n in graph.nodes
+    ]
+    lb_plan = build_plan(
+        graph,
+        Draft(
+            draft_id="lb-err",
+            title="Loopback upstream",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=graph.racks, nodes=dhcp_overlap_nodes, edges=[*graph.edges, bad_loopback_edge]),
+        ),
+    )
+    assert lb_plan.blocked is True
+    assert any(d.code == "UPSTREAM_LOOPBACK_BIND" and d.severity == "error" for d in lb_plan.diagnostics)
+    # unifi-sw-1 placed at .50 inside .20..254 emits IP_INSIDE_DHCP_POOL warning (non-blocking)
+    assert any(d.code == "IP_INSIDE_DHCP_POOL" and d.severity == "warning" for d in lb_plan.diagnostics)
+
+    # 5. stage-seed-corrections updates a full legacy pre-2.4 committed DB cleanly while preserving custom nodes
+    from homelab_fleet.domain.topology import AuthPolicyEdgeData, DnsRecordEdgeData, LinuxHostConfig
+
+    legacy_nodes: list[FleetNode] = []
+    for n in graph.nodes:
+        if n.id == "gateway-1" and isinstance(n.config, GatewayConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={
+                        "label": "Gateway (.1)",
+                        "config": n.config.model_copy(
+                            update={"dhcp_range_start": "192.168.2.100", "dhcp_range_end": "192.168.2.220"}
+                        ),
+                    }
+                )
+            )
+        elif n.id == "unifi-sw-1" and isinstance(n.config, UniFiSwitchConfig):
+            legacy_nodes.append(
+                n.model_copy(update={"config": n.config.model_copy(update={"management_ip": "192.168.2.20"})})
+            )
+        elif n.id == "bitwarden-app":
+            legacy_nodes.append(n.model_copy(update={"label": "Bitwarden / Vaultwarden"}))
+        elif n.id == "pihole-1" and isinstance(n.config, PiholeDnsConfig):
+            legacy_nodes.append(n.model_copy(update={"config": n.config.model_copy(update={"web_port": 80})}))
+        elif n.id == "truenas-r2-c2" and isinstance(n.config, TrueNasBladeConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={
+                        "params": {**n.params, "mgmt_ip": "192.168.2.10"},
+                        "config": n.config.model_copy(
+                            update={"management_ip": "192.168.2.10", "api_url": "https://192.168.2.10"}
+                        ),
+                    }
+                )
+            )
+        elif n.id == "truenas-r2-c2-ipmi" and isinstance(n.config, IpmiBmcConfig):
+            legacy_nodes.append(
+                n.model_copy(update={"config": n.config.model_copy(update={"management_ip": "192.168.2.11"})})
+            )
+        elif n.id == "workstation-1" and isinstance(n.config, LinuxHostConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={
+                        "label": "workstation-1.home.arpa (Workstation)",
+                        "config": n.config.model_copy(update={"management_ip": "192.168.2.50"}),
+                    }
+                )
+            )
+        elif n.id == "sillytavern-app" and isinstance(n.config, AppServiceConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={
+                        "config": n.config.model_copy(
+                            update={"bind_host": "0.0.0.0", "launch_url": "http://192.168.2.50:8000"}
+                        )
+                    }
+                )
+            )
+        elif n.id == "comfyui-app" and isinstance(n.config, AppServiceConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={
+                        "lifecycle": "live",
+                        "tags": ["ai", "local-gpu", "custom-user-tag"],
+                        "config": n.config.model_copy(
+                            update={
+                                "bind_host": "0.0.0.0",
+                                "launch_url": "http://192.168.2.50:8188",
+                                "controllable": True,
+                                "enabled": True,
+                            }
+                        ),
+                    }
+                )
+            )
+        elif n.id == "forge-dashboard-app" and isinstance(n.config, AppServiceConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={
+                        "label": "forge dashboard",
+                        "config": n.config.model_copy(
+                            update={"bind_host": "0.0.0.0", "launch_url": "http://192.168.2.50:8760"}
+                        ),
+                    }
+                )
+            )
+        else:
+            legacy_nodes.append(n)
+    # Include a user-added non-seed node to prove it is preserved verbatim
+    legacy_nodes.append(
+        FleetNode(
+            id="custom-user-app",
+            label="Custom App",
+            lifecycle="live",
+            config=AppServiceConfig(
+                host_node_id="workstation-1",
+                category="Custom",
+                port=9999,
+                launch_url="http://127.0.0.1:9999",
+            ),
+        )
+    )
+    legacy_edges = [
+        e.model_copy(
+            update={
+                "data": e.data.model_copy(update={"justification": "Bitwarden/Vaultwarden handles its own native 2FA."})
+            }
+        )
+        if e.id == "auth-vault-bypass" and isinstance(e.data, AuthPolicyEdgeData)
+        else e
+        for e in graph.edges
+    ] + [
+        TopologyEdge(
+            id="http-sillytavern",
+            source_node="caddy-1",
+            source_socket="upstreams",
+            target_node="sillytavern-app",
+            target_socket="http-in",
+            data=HttpUpstreamEdgeData(hostname="tavern.home.arpa", upstream_port=8000, auth_required=True),
+        ),
+        TopologyEdge(
+            id="dns-tavern",
+            source_node="pihole-1",
+            source_socket="records",
+            target_node="caddy-1",
+            target_socket="dns-target",
+            data=DnsRecordEdgeData(fqdn="tavern.home.arpa", record_type="A", target_ip="192.168.2.2"),
+        ),
+    ]
+    legacy_graph = TopologyGraph(racks=graph.racks, nodes=legacy_nodes, edges=legacy_edges)
+    corrected, changes = build_seed_corrections_graph(legacy_graph)
+    assert len(changes) >= 12
+    assert "custom-user-app" in corrected.node_map()
+    assert corrected.node_map()["bitwarden-app"].label == "Vaultwarden"
+    assert corrected.node_map()["forge-dashboard-app"].label == "Forge Dashboard"
+    assert corrected.node_map()["comfyui-app"].lifecycle == "planned"
+    assert "custom-user-tag" in corrected.node_map()["comfyui-app"].tags
+    assert "planned" in corrected.node_map()["comfyui-app"].tags
+    sw_corr = corrected.node_map()["unifi-sw-1"].config
+    assert isinstance(sw_corr, UniFiSwitchConfig) and sw_corr.management_ip == "192.168.2.19"
+    assert "http-sillytavern" not in corrected.edge_map()
+    assert "dns-tavern" not in corrected.edge_map()
+    ph_corr = corrected.node_map()["pihole-1"].config
+    assert isinstance(ph_corr, PiholeDnsConfig) and ph_corr.web_port == 8080
+
+    # End-to-end service + CLI stage-seed-corrections
+    seed_dir = tmp_path / "seed-corr"
+    rt_corr = build_runtime(DataPaths(seed_dir))
+    await rt_corr.start()
+    try:
+        topo_c = rt_corr.services["topology"]
+        assert isinstance(topo_c, TopologyService)
+        await rt_corr.db.kv_put("topology", "committed", legacy_graph.model_dump(mode="json"))
+        staged = await topo_c.stage_seed_corrections(StageSeedCorrectionsInput(draft_id="fix-seed"))
+        assert staged.draft_id == "fix-seed"
+        assert staged.graph.node_map()["bitwarden-app"].label == "Vaultwarden"
+    finally:
+        await rt_corr.stop()
+
+
+def test_cli_stage_seed_corrections(tmp_path: Path) -> None:
+    """CLI `stage-seed-corrections` returns 1 when up-to-date and 0 when legacy seed defaults are staged."""
+    seed_dir = tmp_path / "seed-corr-cli"
+    # Fresh seeded DB already matches current seed -> exit 1 cleanly
+    assert cli_main(["--data-dir", str(seed_dir), "stage-seed-corrections", "--draft-id", "noop-seed"]) == 1
+
+    # Inject legacy seed node labels/values via Database kv_put -> CLI stages a reviewable correction draft (exit 0)
+    graph = default_topology()
+    legacy_nodes = [
+        n.model_copy(update={"label": "Bitwarden / Vaultwarden"}) if n.id == "bitwarden-app" else n for n in graph.nodes
+    ]
+    legacy = TopologyGraph(racks=graph.racks, nodes=legacy_nodes, edges=graph.edges)
+
+    async def _seed_legacy() -> None:
+        rt = build_runtime(DataPaths(seed_dir))
+        await rt.start()
+        try:
+            await rt.db.kv_put("topology", "committed", legacy.model_dump(mode="json"))
+        finally:
+            await rt.stop()
+
+    asyncio.run(_seed_legacy())
+    assert cli_main(["--data-dir", str(seed_dir), "stage-seed-corrections", "--draft-id", "fix-seed-cli"]) == 0

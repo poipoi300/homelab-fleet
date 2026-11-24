@@ -118,13 +118,13 @@ def default_topology() -> TopologyGraph:
     nodes: list[FleetNode] = [
         FleetNode(
             id="gateway-1",
-            label="Gateway (.1)",
+            label="Gateway",
             control_plane_role="critical_path",
             config=GatewayConfig(
                 management_ip="192.168.2.1",
                 lan_cidr="192.168.2.0/24",
-                dhcp_range_start="192.168.2.100",
-                dhcp_range_end="192.168.2.220",
+                dhcp_range_start="192.168.2.20",
+                dhcp_range_end="192.168.2.254",
             ),
             rack_placement=UUnitPlacement(rack_id="rack-main", u_start=12, u_height=1),
             canvas_pos=CanvasPosition(x=640, y=40),
@@ -135,7 +135,7 @@ def default_topology() -> TopologyGraph:
             label="UniFi Switch",
             control_plane_role="critical_path",
             config=UniFiSwitchConfig(
-                management_ip="192.168.2.20",
+                management_ip="192.168.2.19",
                 controller_url="https://192.168.2.2:8443",
                 port_count=24,
                 vlans=[1, 10, 20],
@@ -147,7 +147,7 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="brain-1",
-            label="Brain & Interconnect (.2)",
+            label="Brain & Interconnect",
             control_plane_role="hub",
             profile_id="ubuntu-server-base",
             overrides={"arcus_profile": "server-brain", "keep_lightweight": True},
@@ -165,7 +165,7 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="pihole-host",
-            label="Pi-hole Host (.3)",
+            label="Pi-hole Host",
             control_plane_role="critical_path",
             config=LinuxHostConfig(
                 hostname="pihole-1",
@@ -186,6 +186,7 @@ def default_topology() -> TopologyGraph:
                 host_node_id="pihole-host",
                 management_ip="192.168.2.3",
                 local_domain="home.arpa",
+                web_port=8080,
                 api_secret=SecretRef(provider="bitwarden", ref="bw://homelab/pihole/api-token"),
             ),
             canvas_pos=CanvasPosition(x=940, y=480),
@@ -229,7 +230,7 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="bitwarden-app",
-            label="Bitwarden / Vaultwarden",
+            label="Vaultwarden",
             config=AppServiceConfig(
                 host_node_id="brain-1",
                 category="Network & Core",
@@ -263,7 +264,7 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="truenas-r1-c1-ipmi",
-            label="Blade R1-C1 IPMI (.5)",
+            label="Blade R1-C1 IPMI",
             lifecycle="live",
             config=IpmiBmcConfig(
                 management_ip="192.168.2.5",
@@ -294,7 +295,7 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="truenas-r1-c2-ipmi",
-            label="Blade R1-C2 IPMI (.7)",
+            label="Blade R1-C2 IPMI",
             lifecycle="planned",
             config=IpmiBmcConfig(
                 management_ip="192.168.2.7",
@@ -324,7 +325,7 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="truenas-r2-c1-ipmi",
-            label="Blade R2-C1 IPMI (.9)",
+            label="Blade R2-C1 IPMI",
             lifecycle="planned",
             config=IpmiBmcConfig(
                 management_ip="192.168.2.9",
@@ -340,11 +341,11 @@ def default_topology() -> TopologyGraph:
             lifecycle="planned",
             profile_id="blade-truenas-scale",
             mixins=["mixin-quiet-fans"],
-            params={"row": 2, "col": 2, "mgmt_ip": "192.168.2.10"},
+            params={"row": 2, "col": 2, "mgmt_ip": "192.168.2.12"},
             config=TrueNasBladeConfig(
                 hostname="truenas-r2-c2",
-                management_ip="192.168.2.10",
-                api_url="https://192.168.2.10",
+                management_ip="192.168.2.12",
+                api_url="https://192.168.2.12",
                 bmc_node_id="truenas-r2-c2-ipmi",
                 zfs_pools=["tank"],
             ),
@@ -354,10 +355,10 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="truenas-r2-c2-ipmi",
-            label="Blade R2-C2 IPMI (.11)",
+            label="Blade R2-C2 IPMI",
             lifecycle="planned",
             config=IpmiBmcConfig(
-                management_ip="192.168.2.11",
+                management_ip="192.168.2.13",
                 target_node_id="truenas-r2-c2",
                 fan_policy="quiet",
             ),
@@ -366,12 +367,12 @@ def default_topology() -> TopologyGraph:
         ),
         FleetNode(
             id="workstation-1",
-            label="workstation-1.home.arpa (Workstation)",
+            label="workstation-1.home.arpa",
             control_plane_role="operator",
             config=LinuxHostConfig(
                 hostname="workstation-1.home.arpa",
                 os_family="arch",
-                management_ip="192.168.2.50",
+                management_ip="192.168.2.10",
                 ssh_user="operator",
                 arcus_profile="desktop",
             ),
@@ -385,8 +386,9 @@ def default_topology() -> TopologyGraph:
                 host_node_id="workstation-1",
                 category="AI & Creative",
                 runtime="external",
+                bind_host="127.0.0.1",
                 port=8000,
-                launch_url="http://192.168.2.50:8000",
+                launch_url="http://127.0.0.1:8000",
                 health_path="/",
                 controllable=True,
             ),
@@ -396,27 +398,31 @@ def default_topology() -> TopologyGraph:
         FleetNode(
             id="comfyui-app",
             label="ComfyUI",
+            lifecycle="planned",
             config=AppServiceConfig(
                 host_node_id="workstation-1",
                 category="AI & Creative",
                 runtime="external",
+                bind_host="127.0.0.1",
                 port=8188,
-                launch_url="http://192.168.2.50:8188",
+                launch_url="http://127.0.0.1:8188",
                 health_path="/",
-                controllable=True,
+                controllable=False,
+                enabled=False,
             ),
             canvas_pos=CanvasPosition(x=1540, y=480),
-            tags=["ai", "gpu", "workstation"],
+            tags=["ai", "gpu", "workstation", "planned"],
         ),
         FleetNode(
             id="forge-dashboard-app",
-            label="forge dashboard",
+            label="Forge Dashboard",
             config=AppServiceConfig(
                 host_node_id="workstation-1",
                 category="Dev & Forge",
                 runtime="forge_project",
+                bind_host="127.0.0.1",
                 port=8760,
-                launch_url="http://192.168.2.50:8760",
+                launch_url="http://127.0.0.1:8760",
                 health_path="/api/health",
                 controllable=True,
                 forge_project_id="forge-dashboard",
@@ -626,7 +632,7 @@ def default_topology() -> TopologyGraph:
                 domain_pattern="vault.home.arpa",
                 policy="bypass",
                 justification=(
-                    "Bitwarden/Vaultwarden handles native mobile and desktop client auth and 2FA directly; "
+                    "Vaultwarden handles native mobile and desktop client auth and 2FA directly; "
                     "forward-auth breaks native clients."
                 ),
             ),
@@ -640,16 +646,6 @@ def default_topology() -> TopologyGraph:
             data=HttpUpstreamEdgeData(hostname="vault.home.arpa", upstream_port=8222, auth_required=False),
         ),
         TopologyEdge(
-            id="http-sillytavern",
-            source_node="caddy-1",
-            source_socket="upstreams",
-            target_node="sillytavern-app",
-            target_socket="http-in",
-            data=HttpUpstreamEdgeData(
-                hostname="tavern.home.arpa", upstream_port=8000, websocket=True, auth_required=True
-            ),
-        ),
-        TopologyEdge(
             id="dns-vault",
             source_node="pihole-1",
             source_socket="records",
@@ -657,14 +653,213 @@ def default_topology() -> TopologyGraph:
             target_socket="dns-target",
             data=DnsRecordEdgeData(fqdn="vault.home.arpa", record_type="A", target_ip="192.168.2.2"),
         ),
-        TopologyEdge(
-            id="dns-tavern",
-            source_node="pihole-1",
-            source_socket="records",
-            target_node="caddy-1",
-            target_socket="dns-target",
-            data=DnsRecordEdgeData(fqdn="tavern.home.arpa", record_type="A", target_ip="192.168.2.2"),
-        ),
     ]
 
     return TopologyGraph(schema_version=1, revision=1, racks=[rack], nodes=nodes, edges=edges)
+
+
+_LEGACY_SEED_LABELS: dict[str, str] = {
+    "gateway-1": "Gateway (.1)",
+    "brain-1": "Brain & Interconnect (.2)",
+    "pihole-host": "Pi-hole Host (.3)",
+    "bitwarden-app": "Bitwarden / Vaultwarden",
+    "truenas-r1-c1-ipmi": "Blade R1-C1 IPMI (.5)",
+    "truenas-r1-c2-ipmi": "Blade R1-C2 IPMI (.7)",
+    "truenas-r2-c1-ipmi": "Blade R2-C1 IPMI (.9)",
+    "truenas-r2-c2-ipmi": "Blade R2-C2 IPMI (.11)",
+    "workstation-1": "workstation-1.home.arpa (Workstation)",
+    "forge-dashboard-app": "forge dashboard",
+}
+
+
+def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGraph, list[str]]:
+    """Compute a non-destructive graph applying updated seed defaults only where legacy defaults remain."""
+    seed = default_topology()
+    seed_nodes = seed.node_map()
+    changes: list[str] = []
+    next_nodes: list[FleetNode] = []
+
+    for node in committed.nodes:
+        target = seed_nodes.get(node.id)
+        if target is None:
+            next_nodes.append(node.model_copy(deep=True))
+            continue
+        updated = node.model_copy(deep=True)
+        legacy_label = _LEGACY_SEED_LABELS.get(node.id)
+        if legacy_label is not None and updated.label == legacy_label and updated.label != target.label:
+            updated = updated.model_copy(update={"label": target.label})
+            changes.append(f"{node.id}.label -> {target.label!r}")
+
+        if (
+            node.id == "gateway-1"
+            and isinstance(updated.config, GatewayConfig)
+            and isinstance(target.config, GatewayConfig)
+        ):
+            if updated.config.dhcp_range_start == "192.168.2.100" and updated.config.dhcp_range_end == "192.168.2.220":
+                updated = updated.model_copy(
+                    update={
+                        "config": updated.config.model_copy(
+                            update={
+                                "dhcp_range_start": target.config.dhcp_range_start,
+                                "dhcp_range_end": target.config.dhcp_range_end,
+                            }
+                        )
+                    }
+                )
+                changes.append("gateway-1.dhcp_range -> 192.168.2.20..254")
+        elif (
+            node.id == "unifi-sw-1"
+            and isinstance(updated.config, UniFiSwitchConfig)
+            and isinstance(target.config, UniFiSwitchConfig)
+        ):
+            if updated.config.management_ip == "192.168.2.20":
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"management_ip": target.config.management_ip})}
+                )
+                changes.append(f"unifi-sw-1.management_ip -> {target.config.management_ip}")
+        elif (
+            node.id == "pihole-1"
+            and isinstance(updated.config, PiholeDnsConfig)
+            and isinstance(target.config, PiholeDnsConfig)
+        ):
+            if updated.config.web_port == 80 and target.config.web_port != 80:
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"web_port": target.config.web_port})}
+                )
+                changes.append(f"pihole-1.web_port -> {target.config.web_port}")
+        elif (
+            node.id == "truenas-r2-c2"
+            and isinstance(updated.config, TrueNasBladeConfig)
+            and isinstance(target.config, TrueNasBladeConfig)
+        ):
+            if updated.lifecycle == "planned" and updated.config.management_ip == "192.168.2.10":
+                new_params = dict(updated.params)
+                new_params["mgmt_ip"] = target.config.management_ip
+                updated = updated.model_copy(
+                    update={
+                        "params": new_params,
+                        "config": updated.config.model_copy(
+                            update={
+                                "management_ip": target.config.management_ip,
+                                "api_url": target.config.api_url,
+                            }
+                        ),
+                    }
+                )
+                changes.append(f"truenas-r2-c2.management_ip -> {target.config.management_ip}")
+        elif (
+            node.id == "truenas-r2-c2-ipmi"
+            and isinstance(updated.config, IpmiBmcConfig)
+            and isinstance(target.config, IpmiBmcConfig)
+        ):
+            if updated.lifecycle == "planned" and updated.config.management_ip == "192.168.2.11":
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"management_ip": target.config.management_ip})}
+                )
+                changes.append(f"truenas-r2-c2-ipmi.management_ip -> {target.config.management_ip}")
+        elif (
+            node.id == "workstation-1"
+            and isinstance(updated.config, LinuxHostConfig)
+            and isinstance(target.config, LinuxHostConfig)
+        ):
+            if updated.config.management_ip == "192.168.2.50":
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"management_ip": target.config.management_ip})}
+                )
+                changes.append(f"workstation-1.management_ip -> {target.config.management_ip}")
+        elif (
+            node.id == "sillytavern-app"
+            and isinstance(updated.config, AppServiceConfig)
+            and isinstance(target.config, AppServiceConfig)
+        ):
+            if updated.config.launch_url == "http://192.168.2.50:8000" and updated.config.bind_host == "0.0.0.0":
+                updated = updated.model_copy(
+                    update={
+                        "config": updated.config.model_copy(
+                            update={"bind_host": target.config.bind_host, "launch_url": target.config.launch_url}
+                        )
+                    }
+                )
+                changes.append("sillytavern-app -> loopback 127.0.0.1:8000")
+        elif (
+            node.id == "comfyui-app"
+            and isinstance(updated.config, AppServiceConfig)
+            and isinstance(target.config, AppServiceConfig)
+        ):
+            if updated.lifecycle == "live" and updated.config.launch_url == "http://192.168.2.50:8188":
+                preserved_tags = [tag for tag in updated.tags if tag != "live"]
+                if "planned" not in preserved_tags:
+                    preserved_tags.append("planned")
+                updated = updated.model_copy(
+                    update={
+                        "lifecycle": "planned",
+                        "tags": preserved_tags,
+                        "config": updated.config.model_copy(
+                            update={
+                                "bind_host": target.config.bind_host,
+                                "launch_url": target.config.launch_url,
+                                "controllable": False,
+                                "enabled": False,
+                            }
+                        ),
+                    }
+                )
+                changes.append("comfyui-app -> planned (awaiting Windows migration)")
+        elif (
+            node.id == "forge-dashboard-app"
+            and isinstance(updated.config, AppServiceConfig)
+            and isinstance(target.config, AppServiceConfig)
+            and updated.config.launch_url == "http://192.168.2.50:8760"
+        ):
+            updated = updated.model_copy(
+                update={
+                    "config": updated.config.model_copy(
+                        update={"bind_host": target.config.bind_host, "launch_url": target.config.launch_url}
+                    )
+                }
+            )
+            changes.append("forge-dashboard-app -> loopback 127.0.0.1:8760")
+
+        next_nodes.append(updated)
+
+    next_node_map = {n.id: n for n in next_nodes}
+    silly_node = next_node_map.get("sillytavern-app")
+    silly_is_loopback = (
+        silly_node is not None
+        and isinstance(silly_node.config, AppServiceConfig)
+        and silly_node.config.bind_host in {"127.0.0.1", "localhost", "::1"}
+    )
+    next_edges: list[TopologyEdge] = []
+    for edge in committed.edges:
+        if silly_is_loopback and edge.id in {"http-sillytavern", "dns-tavern"}:
+            changes.append(f"removed loopback-crossing seed edge {edge.id!r}")
+            continue
+        if (
+            edge.id == "auth-vault-bypass"
+            and isinstance(edge.data, AuthPolicyEdgeData)
+            and edge.data.justification
+            and "Bitwarden/Vaultwarden" in edge.data.justification
+        ):
+            next_edges.append(
+                edge.model_copy(
+                    update={
+                        "data": edge.data.model_copy(
+                            update={
+                                "justification": edge.data.justification.replace("Bitwarden/Vaultwarden", "Vaultwarden")
+                            }
+                        )
+                    }
+                )
+            )
+            changes.append("auth-vault-bypass.justification -> Vaultwarden")
+            continue
+        next_edges.append(edge.model_copy(deep=True))
+
+    next_graph = TopologyGraph(
+        schema_version=committed.schema_version,
+        revision=committed.revision,
+        racks=[rack.model_copy(deep=True) for rack in committed.racks],
+        nodes=next_nodes,
+        edges=next_edges,
+    )
+    return next_graph, changes

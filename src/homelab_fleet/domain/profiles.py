@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import re
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
-from homelab_fleet.domain.rack import management_ip_of
+from homelab_fleet.domain.rack import gateway_dhcp_ranges, ip_in_dhcp_pool, management_ip_of
 from homelab_fleet.domain.secrets import assert_no_inline_secrets
 from homelab_fleet.domain.topology import (
     BladeBayPlacement,
     CanvasPosition,
     EthernetEdgeData,
     FleetNode,
+    GatewayConfig,
     IpmiBmcConfig,
     ManagesBmcEdgeData,
     NodeKind,
@@ -398,13 +400,30 @@ def plan_blade_clone_graph(
         if switch_node is not None and edge.source_node == switch_node.id and isinstance(edge.data, EthernetEdgeData)
     }
 
+    dhcp_ranges = gateway_dhcp_ranges(committed)
+    lan_nets = [
+        ipaddress.ip_network(n.config.lan_cidr, strict=False)
+        for n in committed.nodes
+        if n.lifecycle != "decommissioned" and isinstance(n.config, GatewayConfig)
+    ]
+
     def _next_lan_ip(start_octet: int = 6) -> str:
+        if lan_nets:
+            net = lan_nets[0]
+            for host_addr in net.hosts():
+                if int(host_addr) - int(net.network_address) < start_octet:
+                    continue
+                candidate = validate_ip(str(host_addr))
+                if candidate not in used_ips and ip_in_dhcp_pool(candidate, dhcp_ranges) is None:
+                    used_ips.add(candidate)
+                    return candidate
+            raise ProfileError(f"no free static IP addresses remaining in {net} outside DHCP pool for blade clone")
         for octet in range(start_octet, 250):
             candidate = validate_ip(f"192.168.2.{octet}")
-            if candidate not in used_ips:
+            if candidate not in used_ips and ip_in_dhcp_pool(candidate, dhcp_ranges) is None:
                 used_ips.add(candidate)
                 return candidate
-        raise ProfileError("no free 192.168.2.x IP addresses remaining for blade clone")
+        raise ProfileError("no free static IP addresses remaining for blade clone")
 
     def _next_switch_port() -> int | None:
         if switch_node is None or not isinstance(switch_node.config, UniFiSwitchConfig):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 from urllib.parse import quote
@@ -20,7 +21,7 @@ from homelab_fleet.domain.topology import (
 )
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError, StepOutcome
-from homelab_fleet.drivers.secret_resolver import SecretResolutionError
+from homelab_fleet.drivers.secret_resolver import RuntimeSecretResolver, SecretResolutionError
 
 
 def _pihole_base_url(node: FleetNode, cfg: PiholeDnsConfig) -> str:
@@ -71,6 +72,11 @@ class PiholeDriver:
     node_kinds: tuple[NodeKind, ...] = ("pihole_dns",)
     supports_apply: bool = True
 
+    def __init__(self, *, sid_ttl_s: float = 240.0) -> None:
+        self._sid_ttl_s = max(0.0, sid_ttl_s)
+        self._sid_cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._sid_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
     async def _auth_headers(
         self, node: FleetNode, cfg: PiholeDnsConfig, client: httpx.AsyncClient, ctx: DriverContext
     ) -> dict[str, str]:
@@ -88,6 +94,33 @@ class PiholeDriver:
             raise DriverError("Pi-hole auth response missing session sid")
         return {"X-FTL-SID": sid}
 
+    async def _observe_auth_headers(
+        self,
+        node: FleetNode,
+        cfg: PiholeDnsConfig,
+        client: httpx.AsyncClient,
+        ctx: DriverContext,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, str], bool]:
+        """Return `(headers, from_cache)` reusing Pi-hole v6 SIDs across observe polls to avoid session churn."""
+        if cfg.api_secret is None:
+            return {}, False
+        base = _pihole_base_url(node, cfg)
+        cache_key = (base, f"{cfg.api_secret.provider}:{cfg.api_secret.ref}")
+        lock = self._sid_locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            if not force_refresh and self._sid_ttl_s > 0.0:
+                cached = self._sid_cache.get(cache_key)
+                if cached is not None and cached[1] > time.monotonic():
+                    return {"X-FTL-SID": cached[0]}, True
+            headers = await self._auth_headers(node, cfg, client, ctx)
+            sid = headers.get("X-FTL-SID")
+            if sid and self._sid_ttl_s > 0.0:
+                self._sid_cache[cache_key] = (sid, time.monotonic() + self._sid_ttl_s)
+                return headers, True
+            return headers, False
+
     async def _close_session(self, base: str, headers: dict[str, str], client: httpx.AsyncClient) -> None:
         if "X-FTL-SID" not in headers:
             return
@@ -99,33 +132,98 @@ class PiholeDriver:
             raise DriverError(f"PiholeDriver cannot observe node kind {node.kind!r}")
         base = _pihole_base_url(node, node.config)
         now = time.time()
+        dns_latency_ms: float | None = None
+        probe_fn = ctx.effective_dns_probe()
+        if probe_fn is not None:
+            try:
+                rcode, latency_ms = await probe_fn(node.config.management_ip, 53, "pi.hole", ctx.timeout_s)
+            except (OSError, TimeoutError) as error:
+                return NodeObservation(
+                    node_id=node.id,
+                    status="offline",
+                    observed_at=now,
+                    detail=f"Pi-hole DNS :53 unreachable ({type(error).__name__})",
+                )
+            dns_latency_ms = round(latency_ms, 1)
+            if rcode != 0:
+                return NodeObservation(
+                    node_id=node.id,
+                    status="degraded",
+                    observed_at=now,
+                    detail=f"Pi-hole DNS :53 returned rcode {rcode}",
+                    listening_ports=[53],
+                    metrics={"dns_latency_ms": dns_latency_ms},
+                )
         try:
             async with ctx.http_client() as client:
-                headers = await self._auth_headers(node, node.config, client, ctx)
+                headers, cached_sid = await self._observe_auth_headers(node, node.config, client, ctx)
                 try:
                     resp = await client.get(f"{base}/api/stats/summary", headers=headers)
+                    if resp.status_code == 401 and cached_sid and node.config.api_secret is not None:
+                        cache_key = (base, f"{node.config.api_secret.provider}:{node.config.api_secret.ref}")
+                        self._sid_cache.pop(cache_key, None)
+                        if isinstance(ctx.secrets, RuntimeSecretResolver):
+                            ctx.secrets.clear_cache()
+                        headers, cached_sid = await self._observe_auth_headers(
+                            node, node.config, client, ctx, force_refresh=True
+                        )
+                        resp = await client.get(f"{base}/api/stats/summary", headers=headers)
+                    if resp.status_code in {401, 403} and dns_latency_ms is not None:
+                        return NodeObservation(
+                            node_id=node.id,
+                            status="online",
+                            observed_at=now,
+                            detail=f"Pi-hole DNS :53 live (API auth HTTP {resp.status_code})",
+                            listening_ports=[53, node.config.web_port],
+                            metrics={"dns_latency_ms": dns_latency_ms},
+                        )
                     if resp.status_code >= 400:
+                        metrics: dict[str, JsonValue] = (
+                            {"dns_latency_ms": dns_latency_ms} if dns_latency_ms is not None else {}
+                        )
                         return NodeObservation(
                             node_id=node.id,
                             status="degraded",
                             observed_at=now,
                             detail=f"Pi-hole API returned HTTP {resp.status_code}",
+                            listening_ports=[53] if dns_latency_ms is not None else [],
+                            metrics=metrics,
                         )
                     payload = resp.json()
                     queries = payload.get("queries") if isinstance(payload, dict) else None
                     total = int(queries.get("total", 0)) if isinstance(queries, dict) else 0
                     blocked = int(queries.get("blocked", 0)) if isinstance(queries, dict) else 0
+                    out_metrics: dict[str, JsonValue] = {"queries_total": total, "queries_blocked": blocked}
+                    if dns_latency_ms is not None:
+                        out_metrics["dns_latency_ms"] = dns_latency_ms
                     return NodeObservation(
                         node_id=node.id,
                         status="online",
                         observed_at=now,
                         detail=f"Pi-hole DNS online ({node.config.local_domain})",
-                        listening_ports=[53],
-                        metrics={"queries_total": total, "queries_blocked": blocked},
+                        listening_ports=[53, node.config.web_port],
+                        metrics=out_metrics,
                     )
                 finally:
-                    await self._close_session(base, headers, client)
+                    if not cached_sid:
+                        await self._close_session(base, headers, client)
         except (DriverError, SecretResolutionError, httpx.HTTPError, ValueError) as error:
+            if dns_latency_ms is not None:
+                hint = (
+                    "API token not configured"
+                    if isinstance(error, SecretResolutionError)
+                    else error.message
+                    if isinstance(error, DriverError)
+                    else f"admin API {type(error).__name__}"
+                )
+                return NodeObservation(
+                    node_id=node.id,
+                    status="online" if isinstance(error, SecretResolutionError) else "degraded",
+                    observed_at=now,
+                    detail=f"Pi-hole DNS :53 live ({hint})",
+                    listening_ports=[53],
+                    metrics={"dns_latency_ms": dns_latency_ms},
+                )
             detail = (
                 error.message
                 if isinstance(error, DriverError)

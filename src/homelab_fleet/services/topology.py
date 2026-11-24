@@ -13,7 +13,7 @@ from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error, scrub_identifier
-from homelab_fleet.domain.seed import default_topology
+from homelab_fleet.domain.seed import build_seed_corrections_graph, default_topology
 from homelab_fleet.domain.topology import (
     Draft,
     FleetNode,
@@ -86,6 +86,19 @@ class DraftRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     draft_id: str = Field(max_length=63, json_schema_extra=ui(bind="draft"))
+
+    @field_validator("draft_id")
+    @classmethod
+    def _check_draft_id(cls, value: str) -> str:
+        return validate_slug(value, "draft_id")
+
+
+class StageSeedCorrectionsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str = Field(
+        default="seed-corrections", max_length=63, json_schema_extra=ui(placeholder="seed-corrections")
+    )
 
     @field_validator("draft_id")
     @classmethod
@@ -552,6 +565,34 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         await self.runtime.db.kv_delete("drafts", request.draft_id)
         self._publish()
         return self.state
+
+    @action(title="Stage seed corrections draft", min_tier="plan_only")
+    async def stage_seed_corrections(self, request: StageSeedCorrectionsInput) -> Draft:
+        """Diff legacy seed defaults against committed state and stage a non-destructive review draft."""
+        await self.reload_from_db()
+        draft_id = request.draft_id
+        if draft_id in self._drafts:
+            raise ActionError(f"draft {draft_id!r} already exists", status=409)
+        next_graph, changes = build_seed_corrections_graph(self._committed)
+        if not changes:
+            raise ActionError("committed topology already matches current seed defaults", status=409)
+        ctx = current_invocation()
+        source: Literal["ui", "cli", "mcp", "inventory_import"] = (
+            "mcp"
+            if ctx is not None and ctx.channel == "mcp"
+            else "cli"
+            if ctx is not None and ctx.channel == "cli"
+            else "ui"
+        )
+        draft = Draft(
+            draft_id=draft_id,
+            title=f"Apply {len(changes)} seed correction(s)",
+            base_revision=self._committed.revision,
+            source=source,
+            created_at=time.time(),
+            graph=next_graph,
+        )
+        return await self.save_draft(draft, create_only=True)
 
     @action(
         title="Reset to default topology",

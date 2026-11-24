@@ -4,13 +4,14 @@ import { type ServiceCard, safeHttpUrl } from "@/api/client";
 import { StatusBadge } from "@/schema/SchemaView";
 import type { Tone } from "@/schema/schema";
 
-const STATUS_TONE: Record<ServiceCard["status"], Tone> = {
+const STATUS_TONE = {
   online: "good",
+  offline: "bad",
+  degraded: "warn",
   stopped: "neutral",
   planned: "info",
-  degraded: "warn",
   unknown: "neutral",
-};
+} satisfies Record<ServiceCard["status"], Tone>;
 
 export function DashboardView({
   cards,
@@ -169,7 +170,10 @@ export function DashboardView({
                     </p>
                   </div>
                   <div className="flex flex-col items-end gap-1">
-                    <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
+                    <div className="flex items-center gap-1">
+                      <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
+                      {card.drift ? <StatusBadge label="drift" tone="warn" /> : null}
+                    </div>
                     <span className="text-xs text-[var(--fleet-muted)]">{card.status_source}</span>
                   </div>
                 </div>

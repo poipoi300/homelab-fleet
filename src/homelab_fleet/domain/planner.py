@@ -12,7 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, ProfileError, resolve_profile
-from homelab_fleet.domain.rack import management_ip_of
+from homelab_fleet.domain.rack import gateway_dhcp_ranges, ip_in_dhcp_pool, management_ip_of
 from homelab_fleet.domain.secrets import redact_sensitive
 from homelab_fleet.domain.topology import (
     HOST_NODE_KINDS,
@@ -490,6 +490,7 @@ def _preflight(
                         )
                     )
 
+    dhcp_ranges = gateway_dhcp_ranges(graph)
     independent_ip_kinds: frozenset[NodeKind] = HOST_NODE_KINDS | {"gateway", "unifi_switch", "ipmi_bmc"}
     for ip_text, owners in sorted(ip_owners.items()):
         independent: list[str] = []
@@ -507,6 +508,20 @@ def _preflight(
                     message=f"IP address {ip_text} is claimed by multiple nodes: {', '.join(independent)}.",
                     node_ids=independent,
                 )
+            )
+        if dhcp_ranges and (gw_id := ip_in_dhcp_pool(ip_text, dhcp_ranges)) is not None:
+            diagnostics.extend(
+                PreflightDiagnostic(
+                    code="IP_INSIDE_DHCP_POOL",
+                    severity="warning",
+                    message=(
+                        f"Node {owner_id!r} static IP {ip_text} falls inside gateway {gw_id!r} DHCP pool; "
+                        "ensure a DHCP reservation exists or pick an IP outside the pool."
+                    ),
+                    node_ids=[owner_id, gw_id],
+                )
+                for owner_id in independent
+                if nodes[owner_id].kind != "gateway"
             )
 
     # 2. Switch ports and VLAN consistency
@@ -614,16 +629,36 @@ def _preflight(
                     edge_ids=[edge.id],
                 )
             )
-        if isinstance(target.config, AppServiceConfig) and not target.config.enabled:
-            diagnostics.append(
-                PreflightDiagnostic(
-                    code="DISABLED_UPSTREAM",
-                    severity="warning",
-                    message=f"Caddy route {edge.data.hostname!r} points to disabled app {target.id!r}.",
-                    node_ids=[edge.source_node, target.id],
-                    edge_ids=[edge.id],
+        if isinstance(target.config, AppServiceConfig):
+            if not target.config.enabled:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="DISABLED_UPSTREAM",
+                        severity="warning",
+                        message=f"Caddy route {edge.data.hostname!r} points to disabled app {target.id!r}.",
+                        node_ids=[edge.source_node, target.id],
+                        edge_ids=[edge.id],
+                    )
                 )
-            )
+            src_proxy = nodes[edge.source_node]
+            proxy_host = getattr(src_proxy.config, "host_node_id", edge.source_node)
+            if proxy_host != target.config.host_node_id and _normalize_bind_host(target.config.bind_host) in {
+                "127.0.0.1",
+                "::1",
+            }:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="UPSTREAM_LOOPBACK_BIND",
+                        severity="error",
+                        message=(
+                            f"Caddy route {edge.data.hostname!r} on {proxy_host!r} cannot reach loopback-bound app "
+                            f"{target.id!r} ({target.config.bind_host}:{target.config.port}) "
+                            f"on {target.config.host_node_id!r}."
+                        ),
+                        node_ids=[edge.source_node, target.id],
+                        edge_ids=[edge.id],
+                    )
+                )
         expected_ports = _upstream_ports_of(target)
         if expected_ports is not None and edge.data.upstream_port not in expected_ports:
             diagnostics.append(

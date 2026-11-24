@@ -341,6 +341,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             secrets=self._base_driver_ctx.secrets,
             cmd=self._base_driver_ctx.cmd,
             http_client_factory=self._base_driver_ctx.http_client_factory,
+            dns_probe=self._base_driver_ctx.dns_probe,
             timeout_s=self._base_driver_ctx.timeout_s,
             verify_tls=self._base_driver_ctx.verify_tls,
             enrolled_wg_pubkeys=pubkeys,

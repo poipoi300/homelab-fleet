@@ -7,6 +7,7 @@ import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView } from "@/schema/SchemaView";
 import type { JsonSchema } from "@/schema/schema";
 import { AuditView } from "@/views/AuditView";
+import { DashboardView } from "@/views/DashboardView";
 import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
@@ -2045,5 +2046,56 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     );
     expect(updatedBlade.overrides).toEqual({ zfs_pools: ["tank", "nvme-fast", "scratch"] });
     expect("api_secret" in (updatedBlade.overrides ?? {})).toBe(false);
+  });
+
+  test("DashboardView renders offline and drift badges and derives Start/Stop from enabled state", () => {
+    const toggled: Array<[string, boolean]> = [];
+    render(
+      <DashboardView
+        categories={["AI & Creative"]}
+        cards={[
+          {
+            node_id: "st-down",
+            title: "SillyTavern",
+            category: "AI & Creative",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://127.0.0.1:8000",
+            port: 8000,
+            status: "offline",
+            status_source: "observed",
+            drift: false,
+            controllable: true,
+            enabled: true,
+            runtime: "systemd",
+            tags: [],
+          },
+          {
+            node_id: "st-drift",
+            title: "Drifted App",
+            category: "AI & Creative",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://127.0.0.1:8001",
+            port: 8001,
+            status: "online",
+            status_source: "observed",
+            drift: true,
+            controllable: true,
+            enabled: false,
+            runtime: "systemd",
+            tags: [],
+          },
+        ]}
+        onToggle={(id, next) => toggled.push([id, next])}
+      />,
+    );
+    expect(screen.getByText("offline")).toBeTruthy();
+    expect(screen.getByText("drift")).toBeTruthy();
+    // Offline+enabled offers Stop -> enabled=false; drifted (online+disabled) offers Start -> enabled=true
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(toggled).toEqual([
+      ["st-down", false],
+      ["st-drift", true],
+    ]);
   });
 });

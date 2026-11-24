@@ -538,7 +538,7 @@ async def test_inventory_slug_disambiguation_and_authelia_dashboard_ports(tmp_pa
             NodeObservation(node_id="brain-1", status="online", observed_at=1.0, listening_ports=[22, 443, 8222])
         )
         cards_no_9091 = {c.node_id: c for c in dash_a.state.cards}
-        assert cards_no_9091["authelia-1"].status == "degraded"
+        assert cards_no_9091["authelia-1"].status == "offline"
         assert cards_no_9091["authelia-1"].port == 443
         dash_a._on_observation(
             NodeObservation(node_id="brain-1", status="online", observed_at=2.0, listening_ports=[22, 443, 8222, 9091])

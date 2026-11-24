@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,6 +11,7 @@ from homelab_fleet.domain.topology import (
     BladeBayPlacement,
     EthernetEdgeData,
     FleetNode,
+    GatewayConfig,
     NodeKind,
     NodeLifecycle,
     RackDefinition,
@@ -83,6 +85,39 @@ class FleetRackSnapshot(BaseModel):
 def management_ip_of(node: FleetNode) -> str | None:
     """Extract the management IP of a node when its config carries one."""
     return getattr(node.config, "management_ip", None)
+
+
+def gateway_dhcp_ranges(
+    graph: TopologyGraph,
+) -> list[tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address, ipaddress.IPv4Address | ipaddress.IPv6Address]]:
+    """Return `(gateway_node_id, start_addr, end_addr)` for every active gateway with a declared DHCP range."""
+    ranges: list[
+        tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address, ipaddress.IPv4Address | ipaddress.IPv6Address]
+    ] = []
+    for node in graph.nodes:
+        if node.lifecycle == "decommissioned" or not isinstance(node.config, GatewayConfig):
+            continue
+        if node.config.dhcp_range_start and node.config.dhcp_range_end:
+            start = ipaddress.ip_address(node.config.dhcp_range_start)
+            end = ipaddress.ip_address(node.config.dhcp_range_end)
+            if type(start) is type(end):
+                lo, hi = (start, end) if int(start) <= int(end) else (end, start)
+                ranges.append((node.id, lo, hi))
+    return ranges
+
+
+def ip_in_dhcp_pool(
+    ip_text: str,
+    ranges: list[
+        tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address, ipaddress.IPv4Address | ipaddress.IPv6Address]
+    ],
+) -> str | None:
+    """Return the gateway node ID whose DHCP range contains `ip_text`, or None if outside all DHCP pools."""
+    addr = ipaddress.ip_address(ip_text)
+    for gw_id, start, end in ranges:
+        if type(addr) is type(start) and int(start) <= int(addr) <= int(end):
+            return gw_id
+    return None
 
 
 def project_racks(graph: TopologyGraph) -> FleetRackSnapshot:

@@ -596,13 +596,6 @@ class AppServiceDriver:
         if not isinstance(node.config, AppServiceConfig):
             raise DriverError(f"AppServiceDriver cannot observe node kind {node.kind!r}")
         now = time.time()
-        if not node.config.enabled:
-            return NodeObservation(
-                node_id=node.id,
-                status="offline",
-                observed_at=now,
-                detail="Service disabled in desired state",
-            )
         base = node.config.launch_url.rstrip("/")
         health_path = node.config.health_path or ""
         probe_url = (
