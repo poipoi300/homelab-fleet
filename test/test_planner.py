@@ -19,6 +19,7 @@ from homelab_fleet.domain.topology import (
     FleetNode,
     HostsWorkloadEdgeData,
     HttpUpstreamEdgeData,
+    IpmiBmcConfig,
     LinuxHostConfig,
     TopologyEdge,
     TopologyGraph,
@@ -36,6 +37,8 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
     base = default_topology()
     cuts = find_cut_vertices(base)
     assert {"brain-1", "pihole-host", "workstation-1", "unifi-sw-1"} <= set(cuts)
+    # R2: Shared NC-SI BMC connects to the switch port, NOT through host OS lifecycle -> blade is NOT a cut vertex!
+    assert "truenas-r1-c1" not in cuts
 
     # Planned switch does NOT mask live unifi-sw-1 from cut set
     planned_sw = FleetNode(
@@ -81,20 +84,170 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
     assert pc_strand.blocked is True
     assert any(diag.code == "CONTROL_PLANE_STRANDED" and "workstation-1" in diag.node_ids for diag in pc_strand.diagnostics)
 
-    # Unplugging IPMI Ethernet strands truenas-r1-c1-ipmi EVEN THOUGH manages_bmc edge exists!
-    no_bmc_eth = TopologyGraph(
-        racks=base.racks,
-        nodes=base.nodes,
-        edges=[edge for edge in base.edges if edge.id != "eth-sw-ipmi-r1c1"],
-    )
+    # Dedicated IPMI BMC without Ethernet edge -> CONTROL_PLANE_STRANDED even though manages_bmc exists!
+    dedicated_bmc_nodes = [
+        node.model_copy(update={"config": node.config.model_copy(update={"lan_mode": "dedicated"})})
+        if node.id == "truenas-r1-c1-ipmi" and isinstance(node.config, IpmiBmcConfig)
+        else node
+        for node in base.nodes
+    ]
     bmc_strand = build_plan(
-        base, Draft(draft_id="strand-bmc", title="Unplug BMC", base_revision=1, created_at=1.0, graph=no_bmc_eth)
+        base,
+        Draft(
+            draft_id="strand-bmc",
+            title="Switch BMC to dedicated without cable",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=dedicated_bmc_nodes, edges=base.edges),
+        ),
     )
     assert bmc_strand.blocked is True
     assert any(
         diag.code == "CONTROL_PLANE_STRANDED" and "truenas-r1-c1-ipmi" in diag.node_ids
         for diag in bmc_strand.diagnostics
     )
+
+    # Shared NC-SI BMC: reachable through host blade's port 4, stranded when blade port 4 is unplugged!
+    no_blade_eth = TopologyGraph(
+        racks=base.racks,
+        nodes=base.nodes,
+        edges=[edge for edge in base.edges if edge.id != "eth-sw-blade-r1c1"],
+    )
+    blade_strand = build_plan(
+        base,
+        Draft(
+            draft_id="strand-blade", title="Unplug shared port 4", base_revision=1, created_at=1.0, graph=no_blade_eth
+        ),
+    )
+    assert blade_strand.blocked is True
+    assert any(
+        diag.code == "CONTROL_PLANE_STRANDED"
+        and "truenas-r1-c1" in diag.node_ids
+        and "truenas-r1-c1-ipmi" in diag.node_ids
+        for diag in blade_strand.diagnostics
+    )
+
+    # Shared NC-SI BMC VLAN mismatch blocks preflight; valid VLAN trunk passes with BMC_OOB_NOT_INDEPENDENT warning
+    bad_vlan_nodes = [
+        node.model_copy(update={"config": node.config.model_copy(update={"vlan_id": 20})})
+        if node.id == "truenas-r1-c1-ipmi" and isinstance(node.config, IpmiBmcConfig)
+        else node
+        for node in base.nodes
+    ]
+    vlan_mismatch = build_plan(
+        base,
+        Draft(
+            draft_id="bmc-vlan-mismatch",
+            title="Set BMC VLAN 20 without switch trunk",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=bad_vlan_nodes, edges=base.edges),
+        ),
+    )
+    assert vlan_mismatch.blocked is True
+    assert any(d.code == "BMC_SHARED_VLAN_MISMATCH" and d.severity == "error" for d in vlan_mismatch.diagnostics)
+    assert any(d.code == "BMC_OOB_NOT_INDEPENDENT" and d.severity == "warning" for d in vlan_mismatch.diagnostics)
+    trunked_edges = [
+        edge.model_copy(update={"data": edge.data.model_copy(update={"trunk_vlans": [20]})})
+        if edge.id == "eth-sw-blade-r1c1" and isinstance(edge.data, EthernetEdgeData)
+        else edge
+        for edge in base.edges
+    ]
+    vlan_ok = build_plan(
+        base,
+        Draft(
+            draft_id="bmc-vlan-ok",
+            title="Set BMC VLAN 20 with switch trunk",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=bad_vlan_nodes, edges=trunked_edges),
+        ),
+    )
+    assert vlan_ok.blocked is False
+    assert not any(d.code == "BMC_SHARED_VLAN_MISMATCH" for d in vlan_ok.diagnostics)
+    assert any(d.code == "BMC_OOB_NOT_INDEPENDENT" and d.severity == "warning" for d in vlan_ok.diagnostics)
+    bmc_step = next(s for s in vlan_ok.all_steps() if s.node_id == "truenas-r1-c1-ipmi")
+    assert bmc_step.risk in {"high", "control_plane_critical"}
+
+    # R4: Multi-NIC host where one NIC carries VLAN 20 and second carries only VLAN 1 -> warning (not error!)
+    second_nic = TopologyEdge(
+        id="eth-sw-blade-r1c1-nic2",
+        source_node="unifi-sw-1",
+        source_socket="ports",
+        target_node="truenas-r1-c1",
+        target_socket="nic",
+        data=EthernetEdgeData(switch_port=6, vlan_id=1, speed_mbps=1000),
+    )
+    multi_nic_plan = build_plan(
+        base,
+        Draft(
+            draft_id="bmc-multi-nic",
+            title="Multi-NIC shared BMC",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=bad_vlan_nodes, edges=[*trunked_edges, second_nic]),
+        ),
+    )
+    assert multi_nic_plan.blocked is False
+    assert any(d.code == "BMC_SHARED_VLAN_MISMATCH" and d.severity == "warning" for d in multi_nic_plan.diagnostics)
+
+    # R9: Even a planned host carrying a shared_ncsi BMC keeps a high risk floor when edited!
+    planned_shared_base = base.model_copy(
+        update={
+            "nodes": [
+                n.model_copy(update={"config": n.config.model_copy(update={"lan_mode": "shared_ncsi"})})
+                if n.id == "truenas-r1-c2-ipmi" and isinstance(n.config, IpmiBmcConfig)
+                else n
+                for n in base.nodes
+            ]
+        }
+    )
+    edited_r1c2_nodes = [
+        n.model_copy(update={"label": "Blade R1-C2 Updated"}) if n.id == "truenas-r1-c2" else n
+        for n in planned_shared_base.nodes
+    ]
+    planned_shared_plan = build_plan(
+        planned_shared_base,
+        Draft(
+            draft_id="edit-planned-shared-host",
+            title="Edit planned shared host",
+            base_revision=1,
+            created_at=1.0,
+            graph=planned_shared_base.model_copy(update={"nodes": edited_r1c2_nodes}),
+        ),
+    )
+    assert next(s for s in planned_shared_plan.all_steps() if s.node_id == "truenas-r1-c2").risk == "high"
+
+    # R1: Changing UniFi controller_flavor AND switch ports in the same draft is blocked by preflight
+    sw_unifi_os_nodes = [
+        n.model_copy(update={"config": n.config.model_copy(update={"controller_flavor": "unifi_os"})})
+        if n.id == "unifi-sw-1" and isinstance(n.config, UniFiSwitchConfig)
+        else n
+        for n in base.nodes
+    ]
+    flavor_only = build_plan(
+        base,
+        Draft(
+            draft_id="sw-flavor-only",
+            title="Enable UniFi OS controller",
+            base_revision=1,
+            created_at=1.0,
+            graph=base.model_copy(update={"nodes": sw_unifi_os_nodes}),
+        ),
+    )
+    assert flavor_only.blocked is False
+    flavor_plus_ports = build_plan(
+        base,
+        Draft(
+            draft_id="sw-flavor-and-ports",
+            title="Enable UniFi OS + edit ports",
+            base_revision=1,
+            created_at=1.0,
+            graph=TopologyGraph(racks=base.racks, nodes=sw_unifi_os_nodes, edges=trunked_edges),
+        ),
+    )
+    assert flavor_plus_ports.blocked is True
+    assert any(d.code == "UNIFI_CONTROLLER_CHANGE_WITH_PORTS" for d in flavor_plus_ports.diagnostics)
 
     # Promoting planned truenas-r1-c2 to live WITHOUT wiring Ethernet -> CONTROL_PLANE_STRANDED!
     promoted_nodes = [

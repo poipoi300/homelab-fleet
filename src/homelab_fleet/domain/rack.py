@@ -12,6 +12,7 @@ from homelab_fleet.domain.topology import (
     EthernetEdgeData,
     FleetNode,
     GatewayConfig,
+    IpmiBmcConfig,
     NodeKind,
     NodeLifecycle,
     RackDefinition,
@@ -64,6 +65,10 @@ class SwitchPortBinding(BaseModel):
     speed_mbps: int | None = None
     target_node_id: str | None = None
     target_label: str | None = None
+    shared_bmc_id: str | None = None
+    shared_bmc_label: str | None = None
+    shared_bmc_ip: str | None = None
+    shared_bmc_mode: Literal["shared_ncsi", "failover"] | None = None
 
 
 class RackLayoutView(BaseModel):
@@ -124,6 +129,15 @@ def project_racks(graph: TopologyGraph) -> FleetRackSnapshot:
     """Project a validated TopologyGraph into physical rack layouts and off-rack nodes."""
     nodes = graph.node_map()
     bmc_ips = {node.id: management_ip_of(node) for node in graph.nodes if node.kind == "ipmi_bmc"}
+    shared_bmc_by_host: dict[str, FleetNode] = {
+        node.config.target_node_id: node
+        for node in graph.nodes
+        if (
+            node.lifecycle != "decommissioned"
+            and isinstance(node.config, IpmiBmcConfig)
+            and node.config.lan_mode in {"shared_ncsi", "failover"}
+        )
+    }
     views: list[RackLayoutView] = []
     placed_ids: set[str] = set()
 
@@ -186,6 +200,14 @@ def project_racks(graph: TopologyGraph) -> FleetRackSnapshot:
             for edge in graph.edges:
                 if edge.source_node == switch_id and isinstance(edge.data, EthernetEdgeData):
                     target = nodes[edge.target_node]
+                    shared_bmc = shared_bmc_by_host.get(target.id)
+                    shared_mode: Literal["shared_ncsi", "failover"] | None = None
+                    if (
+                        shared_bmc is not None
+                        and isinstance(shared_bmc.config, IpmiBmcConfig)
+                        and shared_bmc.config.lan_mode in {"shared_ncsi", "failover"}
+                    ):
+                        shared_mode = shared_bmc.config.lan_mode
                     by_port[edge.data.switch_port] = SwitchPortBinding(
                         switch_id=switch_id,
                         port=edge.data.switch_port,
@@ -195,6 +217,10 @@ def project_racks(graph: TopologyGraph) -> FleetRackSnapshot:
                         speed_mbps=edge.data.speed_mbps,
                         target_node_id=target.id,
                         target_label=target.label,
+                        shared_bmc_id=shared_bmc.id if shared_bmc else None,
+                        shared_bmc_label=shared_bmc.label if shared_bmc else None,
+                        shared_bmc_ip=management_ip_of(shared_bmc) if shared_bmc else None,
+                        shared_bmc_mode=shared_mode,
                     )
             switch_ports.extend(
                 by_port.get(port, SwitchPortBinding(switch_id=switch_id, port=port))

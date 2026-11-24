@@ -1021,6 +1021,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -1060,6 +1080,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -1708,6 +1747,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -1747,6 +1806,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -2982,6 +3063,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -3021,6 +3122,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -3669,6 +3789,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -3708,6 +3848,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -4859,6 +5021,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -4898,6 +5080,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -5546,6 +5747,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -5585,6 +5806,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -6785,6 +7028,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -6824,6 +7087,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -7472,6 +7754,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -7511,6 +7813,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -8681,6 +9005,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -8720,6 +9064,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -9327,6 +9690,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -9366,6 +9749,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -10534,6 +10939,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -10573,6 +10998,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -11221,6 +11665,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -11260,6 +11724,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -12819,6 +13305,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -12858,6 +13364,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -13506,6 +14031,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -13545,6 +14090,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -14473,6 +15040,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -14512,6 +15099,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -14965,6 +15571,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -15004,6 +15630,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -16091,6 +16739,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -16130,6 +16798,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -16778,6 +17465,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -16817,6 +17524,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -18081,6 +18810,26 @@
               "title": "Kind",
               "type": "string"
             },
+            "lan_mode": {
+              "default": "dedicated",
+              "enum": [
+                "dedicated",
+                "shared_ncsi",
+                "failover"
+              ],
+              "title": "Lan Mode",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "dedicated": "Dedicated IPMI Port",
+                  "failover": "Failover (Dedicated + Shared NC-SI)",
+                  "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                },
+                "group": "Network",
+                "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                "widget": "select"
+              }
+            },
             "management_ip": {
               "title": "Management Ip",
               "type": "string",
@@ -18120,6 +18869,25 @@
               "x-ui": {
                 "format": "code",
                 "group": "BMC"
+              }
+            },
+            "vlan_id": {
+              "anyOf": [
+                {
+                  "maximum": 4094,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Vlan Id",
+              "x-ui": {
+                "advanced": true,
+                "group": "Network",
+                "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
               }
             }
           },
@@ -18768,6 +19536,26 @@
                 "group": "Credentials"
               }
             },
+            "controller_flavor": {
+              "default": "none",
+              "enum": [
+                "unifi_os",
+                "standalone",
+                "none"
+              ],
+              "title": "Controller Flavor",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "none": "None (Observe-Only / Unmanaged)",
+                  "standalone": "Standalone UniFi Network Application",
+                  "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                },
+                "group": "Switch",
+                "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                "widget": "select"
+              }
+            },
             "controller_url": {
               "title": "Controller Url",
               "type": "string",
@@ -18807,6 +19595,28 @@
               "type": "string",
               "x-ui": {
                 "group": "Switch"
+              }
+            },
+            "standalone_auth_mode": {
+              "default": "api_key",
+              "enum": [
+                "api_key",
+                "cookie_login"
+              ],
+              "title": "Standalone Auth Mode",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "api_key": "API Key (X-API-KEY header)",
+                  "cookie_login": "Username:Password Session Login (/api/login)"
+                },
+                "group": "Switch",
+                "help": "Authentication method for standalone UniFi controllers.",
+                "visible_if": {
+                  "equals": "standalone",
+                  "field": "controller_flavor"
+                },
+                "widget": "select"
               }
             },
             "vlans": {
@@ -19241,6 +20051,58 @@
                   "title": "Port",
                   "type": "integer"
                 },
+                "shared_bmc_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Shared Bmc Id"
+                },
+                "shared_bmc_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Shared Bmc Ip"
+                },
+                "shared_bmc_label": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Shared Bmc Label"
+                },
+                "shared_bmc_mode": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "shared_ncsi",
+                        "failover"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Shared Bmc Mode"
+                },
                 "speed_mbps": {
                   "anyOf": [
                     {
@@ -19616,6 +20478,58 @@
             "port": {
               "title": "Port",
               "type": "integer"
+            },
+            "shared_bmc_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Shared Bmc Id"
+            },
+            "shared_bmc_ip": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Shared Bmc Ip"
+            },
+            "shared_bmc_label": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Shared Bmc Label"
+            },
+            "shared_bmc_mode": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Shared Bmc Mode"
             },
             "speed_mbps": {
               "anyOf": [
@@ -21891,6 +22805,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -21930,6 +22864,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -22578,6 +23531,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -22617,6 +23590,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -23814,6 +24809,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -23853,6 +24868,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -24501,6 +25535,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -24540,6 +25594,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {
@@ -29077,6 +30153,26 @@
                   "title": "Kind",
                   "type": "string"
                 },
+                "lan_mode": {
+                  "default": "dedicated",
+                  "enum": [
+                    "dedicated",
+                    "shared_ncsi",
+                    "failover"
+                  ],
+                  "title": "Lan Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "dedicated": "Dedicated IPMI Port",
+                      "failover": "Failover (Dedicated + Shared NC-SI)",
+                      "shared_ncsi": "Shared Host NIC (NC-SI / LOM)"
+                    },
+                    "group": "Network",
+                    "help": "Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+                    "widget": "select"
+                  }
+                },
                 "management_ip": {
                   "title": "Management Ip",
                   "type": "string",
@@ -29116,6 +30212,25 @@
                   "x-ui": {
                     "format": "code",
                     "group": "BMC"
+                  }
+                },
+                "vlan_id": {
+                  "anyOf": [
+                    {
+                      "maximum": 4094,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Vlan Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Network",
+                    "help": "Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk)."
                   }
                 }
               },
@@ -29764,6 +30879,26 @@
                     "group": "Credentials"
                   }
                 },
+                "controller_flavor": {
+                  "default": "none",
+                  "enum": [
+                    "unifi_os",
+                    "standalone",
+                    "none"
+                  ],
+                  "title": "Controller Flavor",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "none": "None (Observe-Only / Unmanaged)",
+                      "standalone": "Standalone UniFi Network Application",
+                      "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)"
+                    },
+                    "group": "Switch",
+                    "help": "Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+                    "widget": "select"
+                  }
+                },
                 "controller_url": {
                   "title": "Controller Url",
                   "type": "string",
@@ -29803,6 +30938,28 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Switch"
+                  }
+                },
+                "standalone_auth_mode": {
+                  "default": "api_key",
+                  "enum": [
+                    "api_key",
+                    "cookie_login"
+                  ],
+                  "title": "Standalone Auth Mode",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "api_key": "API Key (X-API-KEY header)",
+                      "cookie_login": "Username:Password Session Login (/api/login)"
+                    },
+                    "group": "Switch",
+                    "help": "Authentication method for standalone UniFi controllers.",
+                    "visible_if": {
+                      "equals": "standalone",
+                      "field": "controller_flavor"
+                    },
+                    "widget": "select"
                   }
                 },
                 "vlans": {

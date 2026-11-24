@@ -19,6 +19,7 @@ from homelab_fleet.domain.topology import (
     BladeBayPlacement,
     DnsRecordEdgeData,
     Draft,
+    EthernetEdgeData,
     FleetNode,
     HostsWorkloadEdgeData,
     HttpUpstreamEdgeData,
@@ -55,12 +56,90 @@ def test_seed_topology_validates_and_projects_rack_and_blades() -> None:
     assert by_host["truenas-r2-c2"].management_ip == "192.168.2.12"
     assert by_host["truenas-r2-c2"].bmc_ip == "192.168.2.13"
     assert len(rack_view.switch_ports) == 24
+    by_port = {p.port: p for p in rack_view.switch_ports}
+    assert by_port[4].target_node_id == "truenas-r1-c1"
+    assert by_port[4].shared_bmc_id == "truenas-r1-c1-ipmi"
+    assert by_port[4].shared_bmc_ip == "192.168.2.5"
+    assert by_port[4].shared_bmc_mode == "shared_ncsi"
+    assert by_port[5].target_node_id is None
     assert "workstation-1" in snapshot.off_rack_nodes
 
     noop_draft = Draft(draft_id="noop", title="Noop", base_revision=1, created_at=1.0, graph=graph)
     noop_plan = build_plan(graph, noop_draft, profiles=default_profiles(), mixins=default_mixins(), now=1.0)
     assert noop_plan.blocked is False
     assert noop_plan.diagnostics == []
+
+    # R6: Legacy UniFiSwitchConfig with api_secret and omitted controller_flavor defaults to 'unifi_os'
+    legacy_sw = UniFiSwitchConfig.model_validate(
+        {
+            "management_ip": "192.168.2.19",
+            "controller_url": "https://192.168.2.2:8443",
+            "api_secret": {"provider": "bitwarden", "ref": "bw://homelab/unifi/api-token"},
+        }
+    )
+    assert legacy_sw.controller_flavor == "unifi_os"
+
+    # R2: manages_bmc edge target must match source BMC's target_node_id
+    from homelab_fleet.domain.topology import ManagesBmcEdgeData
+
+    bad_bmc_edges = [
+        TopologyEdge(
+            id="bmc-r1c1",
+            source_node="truenas-r1-c1-ipmi",
+            source_socket="manages",
+            target_node="truenas-r1-c2",
+            target_socket="bmc",
+            data=ManagesBmcEdgeData(channel="lanplus"),
+        )
+        if e.id == "bmc-r1c1"
+        else e
+        for e in graph.edges
+    ]
+    with pytest.raises(ValidationError, match="manages_bmc target"):
+        TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=bad_bmc_edges)
+
+    # Step 4 seed corrections: legacy dedicated truenas-r1-c1-ipmi + exact seed eth-sw-ipmi-r1c1 migrates to shared_ncsi
+    from homelab_fleet.domain.seed import build_seed_corrections_graph
+
+    legacy_bmc_nodes = [
+        n.model_copy(update={"config": n.config.model_copy(update={"lan_mode": "dedicated"})})
+        if n.id == "truenas-r1-c1-ipmi" and isinstance(n.config, IpmiBmcConfig)
+        else n
+        for n in graph.nodes
+    ]
+    legacy_bmc_edge = TopologyEdge(
+        id="eth-sw-ipmi-r1c1",
+        source_node="unifi-sw-1",
+        source_socket="ports",
+        target_node="truenas-r1-c1-ipmi",
+        target_socket="nic",
+        data=EthernetEdgeData(switch_port=5, vlan_id=1, speed_mbps=1000),
+    )
+    legacy_bmc_graph = graph.model_copy(update={"nodes": legacy_bmc_nodes, "edges": [*graph.edges, legacy_bmc_edge]})
+    migrated_bmc, bmc_changes = build_seed_corrections_graph(legacy_bmc_graph)
+    assert any("shared_ncsi" in c for c in bmc_changes)
+    assert any("eth-sw-ipmi-r1c1" in c for c in bmc_changes)
+    assert not any(e.id == "eth-sw-ipmi-r1c1" for e in migrated_bmc.edges)
+    r1_bmc = migrated_bmc.node_map()["truenas-r1-c1-ipmi"]
+    assert isinstance(r1_bmc.config, IpmiBmcConfig) and r1_bmc.config.lan_mode == "shared_ncsi"
+
+    # R3: Customized dedicated port-5 edge OR missing host blade edge is NOT migrated/removed!
+    custom_bmc_edge = legacy_bmc_edge.model_copy(
+        update={"data": EthernetEdgeData(switch_port=7, vlan_id=10, speed_mbps=1000)}
+    )
+    custom_graph = graph.model_copy(update={"nodes": legacy_bmc_nodes, "edges": [*graph.edges, custom_bmc_edge]})
+    kept_custom, custom_changes = build_seed_corrections_graph(custom_graph)
+    assert custom_changes == []
+    assert any(e.id == "eth-sw-ipmi-r1c1" for e in kept_custom.edges)
+    no_host_eth_graph = graph.model_copy(
+        update={
+            "nodes": legacy_bmc_nodes,
+            "edges": [e for e in graph.edges if e.id != "eth-sw-blade-r1c1"] + [legacy_bmc_edge],
+        }
+    )
+    kept_no_host, no_host_changes = build_seed_corrections_graph(no_host_eth_graph)
+    assert no_host_changes == []
+    assert any(e.id == "eth-sw-ipmi-r1c1" for e in kept_no_host.edges)
 
 
 def test_topology_rejects_invalid_sockets_cycles_asymmetric_bmc_and_supports_blade_vms() -> None:

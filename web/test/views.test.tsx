@@ -1374,9 +1374,13 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
                   vlan_id: 1,
                   trunk_vlans: [],
                   poe: false,
-                  speed_mbps: 1000,
+                  speed_mbps: 10000,
                   target_node_id: "truenas-r1-c1",
                   target_label: "Blade R1-C1",
+                  shared_bmc_id: "truenas-r1-c1-ipmi",
+                  shared_bmc_label: "Blade R1-C1 IPMI",
+                  shared_bmc_ip: "192.168.2.5",
+                  shared_bmc_mode: "shared_ncsi",
                 },
                 {
                   switch_id: "unifi-sw-1",
@@ -1387,6 +1391,24 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
                   speed_mbps: 1000,
                   target_node_id: "truenas-r1-c1-ipmi",
                   target_label: "Blade R1-C1 IPMI",
+                  shared_bmc_id: null,
+                  shared_bmc_label: null,
+                  shared_bmc_ip: null,
+                  shared_bmc_mode: null,
+                },
+                {
+                  switch_id: "unifi-sw-1",
+                  port: 6,
+                  vlan_id: 1,
+                  trunk_vlans: [],
+                  poe: false,
+                  speed_mbps: 10000,
+                  target_node_id: "truenas-r1-c2",
+                  target_label: "Blade R1-C2",
+                  shared_bmc_id: "truenas-r1-c2-ipmi",
+                  shared_bmc_label: "Blade R1-C2 IPMI",
+                  shared_bmc_ip: "192.168.2.7",
+                  shared_bmc_mode: "failover",
                 },
               ],
             },
@@ -1397,6 +1419,18 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     );
     expect(screen.getByRole("heading", { level: 2, name: "Off-Rack Nodes" })).toBeTruthy();
     expect(screen.getByText("r1c1")).toBeTruthy();
+    expect(screen.getByText("+ BMC (shared)")).toBeTruthy();
+    expect(
+      screen.getByRole("listitem", {
+        name: /Port 4: Blade R1-C1 \+ BMC 192\.168\.2\.5 \(shared NC-SI\)/,
+      }),
+    ).toBeTruthy();
+    expect(screen.getByText("+ BMC (failover)")).toBeTruthy();
+    expect(
+      screen.getByRole("listitem", {
+        name: /Port 6: Blade R1-C2 \+ BMC 192\.168\.2\.7 \(failover NC-SI\)/,
+      }),
+    ).toBeTruthy();
     expect(screen.getByText("r1c1-bmc")).toBeTruthy();
     cleanup();
 
@@ -1440,6 +1474,8 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       config: {
         kind: "unifi_switch",
         management_ip: "192.168.2.20",
+        controller_flavor: "none",
+        standalone_auth_mode: "api_key",
         controller_url: "https://192.168.2.2:8443",
         site: "default",
         port_count: 24,

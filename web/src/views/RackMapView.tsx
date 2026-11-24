@@ -211,8 +211,12 @@ export function RackMapView({
                 className="grid grid-cols-3 gap-1.5 sm:grid-cols-6 xl:grid-cols-12"
               >
                 {entry.switch_ports.map((port) => {
+                  const isFailover = port.shared_bmc_mode === "failover";
+                  const sharedSuffix = port.shared_bmc_id
+                    ? ` + BMC ${port.shared_bmc_ip ?? port.shared_bmc_id} (${isFailover ? "failover NC-SI" : "shared NC-SI"})`
+                    : "";
                   const label = port.target_label
-                    ? `Port ${port.port}: ${port.target_label} (VLAN ${port.vlan_id ?? 1})`
+                    ? `Port ${port.port}: ${port.target_label}${sharedSuffix} (VLAN ${port.vlan_id ?? 1})`
                     : `Port ${port.port}: unused`;
                   return (
                     <li
@@ -237,6 +241,11 @@ export function RackMapView({
                       >
                         {port.target_node_id ? compactPortTarget(port.target_node_id) : "free"}
                       </div>
+                      {port.shared_bmc_id ? (
+                        <div className="truncate font-mono text-[10px] font-medium text-[var(--fleet-warn-text)]">
+                          {isFailover ? "+ BMC (failover)" : "+ BMC (shared)"}
+                        </div>
+                      ) : null}
                     </li>
                   );
                 })}

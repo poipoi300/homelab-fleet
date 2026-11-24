@@ -1540,7 +1540,7 @@ async def test_cross_process_runtime_sync_and_mcp_live_blade_guards(tmp_path: Pa
         assert enrolled_res is not None and enrolled_res["result"]["isError"] is True
         assert "403" in enrolled_res["result"]["content"][0]["text"]
 
-        # Live truenas-r1-c1 demote -> planned is high-risk, so MCP full_operator CANNOT apply without approval!
+        # Live truenas-r1-c1 demote -> planned is high-risk (shared NC-SI BMC stays reachable via switch!), MCP -> 403!
         await mcp_full.call_tool("topology__create_draft", {"draft_id": "demote-r1c1", "title": "Demote"})
         topo_a = rt_a.services["topology"]
         assert isinstance(topo_a, TopologyService)
@@ -1553,7 +1553,8 @@ async def test_cross_process_runtime_sync_and_mcp_live_blade_guards(tmp_path: Pa
             },
         )
         sim_demote = await mcp_full.call_tool("planner__simulate", {"draft_id": "demote-r1c1"})
-        assert sim_demote["highest_risk"] in {"high", "control_plane_critical"}
+        assert sim_demote["blocked"] is False
+        assert sim_demote["highest_risk"] == "high"
         with pytest.raises(ActionError) as demote_denied:
             await mcp_full.call_tool(
                 "planner__apply",

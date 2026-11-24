@@ -253,11 +253,45 @@ class UniFiSwitchConfig(BaseModel):
 
     kind: Literal["unifi_switch"] = "unifi_switch"
     management_ip: str = Field(json_schema_extra=ui(format="code", group="Switch"))
+    controller_flavor: Literal["unifi_os", "standalone", "none"] = Field(
+        default="none",
+        json_schema_extra=ui(
+            widget="select",
+            group="Switch",
+            enum_labels={
+                "unifi_os": "UniFi OS (UDM / Cloud Key Gen2)",
+                "standalone": "Standalone UniFi Network Application",
+                "none": "None (Observe-Only / Unmanaged)",
+            },
+            help="Controller API flavor. Keep 'none' until a UniFi Network controller is configured.",
+        ),
+    )
+    standalone_auth_mode: Literal["api_key", "cookie_login"] = Field(
+        default="api_key",
+        json_schema_extra=ui(
+            widget="select",
+            group="Switch",
+            visible_if={"field": "controller_flavor", "equals": "standalone"},
+            enum_labels={
+                "api_key": "API Key (X-API-KEY header)",
+                "cookie_login": "Username:Password Session Login (/api/login)",
+            },
+            help="Authentication method for standalone UniFi controllers.",
+        ),
+    )
     controller_url: str = Field(json_schema_extra=ui(format="url", group="Switch"))
     site: str = Field(default="default", min_length=1, json_schema_extra=ui(group="Switch"))
     port_count: int = Field(default=24, ge=4, le=96, json_schema_extra=ui(group="Hardware"))
     vlans: list[int] = Field(default_factory=lambda: [1], json_schema_extra=ui(group="Network"))
     api_secret: SecretRef | None = Field(default=None, json_schema_extra=ui(group="Credentials", advanced=True))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_legacy_flavor(cls, value: object) -> object:
+        # Preserve persisted pre-M2.4 configs that set api_secret without an explicit controller_flavor.
+        if isinstance(value, Mapping) and "controller_flavor" not in value and value.get("api_secret") is not None:
+            return {**value, "controller_flavor": "unifi_os"}
+        return value
 
     @field_validator("management_ip")
     @classmethod
@@ -379,6 +413,29 @@ class IpmiBmcConfig(BaseModel):
 
     kind: Literal["ipmi_bmc"] = "ipmi_bmc"
     management_ip: str = Field(json_schema_extra=ui(format="code", group="Network"))
+    lan_mode: Literal["dedicated", "shared_ncsi", "failover"] = Field(
+        default="dedicated",
+        json_schema_extra=ui(
+            widget="select",
+            group="Network",
+            enum_labels={
+                "dedicated": "Dedicated IPMI Port",
+                "shared_ncsi": "Shared Host NIC (NC-SI / LOM)",
+                "failover": "Failover (Dedicated + Shared NC-SI)",
+            },
+            help="Physical BMC NIC mode. Shared NC-SI shares the host blade's switch port.",
+        ),
+    )
+    vlan_id: int | None = Field(
+        default=None,
+        ge=1,
+        le=4094,
+        json_schema_extra=ui(
+            group="Network",
+            advanced=True,
+            help="Optional BMC VLAN tag on a shared NC-SI port (must match the host's switch port VLAN/trunk).",
+        ),
+    )
     protocol: Literal["ipmi", "redfish"] = Field(default="ipmi", json_schema_extra=ui(widget="select", group="BMC"))
     target_node_id: str = Field(min_length=1, json_schema_extra=ui(format="code", group="BMC"))
     fan_policy: Literal["quiet", "balanced", "performance"] = Field(
@@ -1248,6 +1305,13 @@ class TopologyGraph(BaseModel):
                         f"edge {edge.id!r}: hosts_workload source {edge.source_node!r} conflicts with "
                         f"{target.id!r}.host_node_id {declared_host!r}"
                     )
+            if isinstance(edge.data, ManagesBmcEdgeData) and (
+                not isinstance(source.config, IpmiBmcConfig) or source.config.target_node_id != edge.target_node
+            ):
+                raise ValueError(
+                    f"edge {edge.id!r}: manages_bmc target {edge.target_node!r} conflicts with "
+                    f"{source.id!r}.target_node_id"
+                )
         return self
 
     def node_map(self) -> dict[str, FleetNode]:

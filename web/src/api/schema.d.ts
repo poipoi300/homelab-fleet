@@ -2119,6 +2119,12 @@ export interface components {
              * @enum {string}
              */
             kind: "ipmi_bmc";
+            /**
+             * Lan Mode
+             * @default dedicated
+             * @enum {string}
+             */
+            lan_mode: "dedicated" | "shared_ncsi" | "failover";
             /** Management Ip */
             management_ip: string;
             /**
@@ -2134,6 +2140,8 @@ export interface components {
             protocol: "ipmi" | "redfish";
             /** Target Node Id */
             target_node_id: string;
+            /** Vlan Id */
+            vlan_id?: number | null;
         };
         JsonValue: unknown;
         /**
@@ -2978,6 +2986,14 @@ export interface components {
             poe: boolean;
             /** Port */
             port: number;
+            /** Shared Bmc Id */
+            shared_bmc_id: string | null;
+            /** Shared Bmc Ip */
+            shared_bmc_ip: string | null;
+            /** Shared Bmc Label */
+            shared_bmc_label: string | null;
+            /** Shared Bmc Mode */
+            shared_bmc_mode: ("shared_ncsi" | "failover") | null;
             /** Speed Mbps */
             speed_mbps: number | null;
             /** Switch Id */
@@ -3132,6 +3148,12 @@ export interface components {
         /** UniFiSwitchConfig */
         UniFiSwitchConfig: {
             api_secret?: components["schemas"]["SecretRef"] | null;
+            /**
+             * Controller Flavor
+             * @default none
+             * @enum {string}
+             */
+            controller_flavor: "unifi_os" | "standalone" | "none";
             /** Controller Url */
             controller_url: string;
             /**
@@ -3151,6 +3173,12 @@ export interface components {
              * @default default
              */
             site: string;
+            /**
+             * Standalone Auth Mode
+             * @default api_key
+             * @enum {string}
+             */
+            standalone_auth_mode: "api_key" | "cookie_login";
             /** Vlans */
             vlans?: number[];
         };

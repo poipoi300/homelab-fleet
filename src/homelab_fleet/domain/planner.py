@@ -30,6 +30,7 @@ from homelab_fleet.domain.topology import (
     GatewayConfig,
     HostsWorkloadEdgeData,
     HttpUpstreamEdgeData,
+    IpmiBmcConfig,
     ManagesBmcEdgeData,
     NodeKind,
     PiholeDnsConfig,
@@ -239,15 +240,34 @@ def _upstream_ports_of(node: FleetNode) -> set[int] | None:
 
 
 def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[str]], list[str]]:
-    """Build the undirected physical underlay strictly over live nodes via `ethernet` and `hosts_workload` edges."""
+    """Build the undirected physical underlay strictly over live nodes.
+
+    Includes `ethernet` and `hosts_workload` edges. For live `shared_ncsi` / `failover` BMCs, connects
+    the BMC directly to the live switch(es) carrying its `target_node_id` host's `ethernet` link(s)
+    regardless of the host's OS lifecycle (NC-SI runs independently of host OS state; the switch,
+    not the blade, is the articulation point). Dedicated BMCs still require their own `ethernet` edge.
+    """
     live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
     adjacency: dict[str, set[str]] = {node_id: set() for node_id in live_ids}
+    eth_sources_by_target: dict[str, set[str]] = defaultdict(set)
     for edge in graph.edges:
+        if isinstance(edge.data, EthernetEdgeData):
+            eth_sources_by_target[edge.target_node].add(edge.source_node)
         if edge.data.kind not in _UNDERLAY_EDGE_KINDS:
             continue
         if edge.source_node in live_ids and edge.target_node in live_ids:
             adjacency[edge.source_node].add(edge.target_node)
             adjacency[edge.target_node].add(edge.source_node)
+
+    for node in graph.nodes:
+        if node.id not in live_ids or not isinstance(node.config, IpmiBmcConfig):
+            continue
+        if node.config.lan_mode not in {"shared_ncsi", "failover"}:
+            continue
+        for switch_id in eth_sources_by_target.get(node.config.target_node_id, ()):
+            if switch_id in live_ids:
+                adjacency[node.id].add(switch_id)
+                adjacency[switch_id].add(node.id)
 
     roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "hub")
     if not roots:
@@ -569,6 +589,136 @@ def _preflight(
                     message=f"Switch {switch_id!r} port {port} is wired to multiple edges.",
                     node_ids=[switch_id, *[edge.target_node for edge in port_edges]],
                     edge_ids=[edge.id for edge in port_edges],
+                )
+            )
+
+    # 2b. Shared NC-SI / failover BMC VLAN consistency & OOB independence warnings
+    eth_edges_by_target: dict[str, list[TopologyEdge]] = defaultdict(list)
+    for edge in graph.edges:
+        if isinstance(edge.data, EthernetEdgeData):
+            eth_edges_by_target[edge.target_node].append(edge)
+    cur_nodes_map = current.node_map()
+    cur_edges_map = current.edge_map()
+    for node in graph.nodes:
+        if node.lifecycle == "decommissioned" or not isinstance(node.config, IpmiBmcConfig):
+            continue
+        if node.config.lan_mode not in {"shared_ncsi", "failover"}:
+            continue
+        host_id = node.config.target_node_id
+        host_eth_edges = eth_edges_by_target.get(host_id, [])
+        if node.config.vlan_id is not None and host_eth_edges:
+            matching: list[TopologyEdge] = []
+            mismatched: list[TopologyEdge] = []
+            for eth in host_eth_edges:
+                assert isinstance(eth.data, EthernetEdgeData)
+                allowed_vlans = {eth.data.vlan_id, *eth.data.trunk_vlans}
+                if node.config.vlan_id in allowed_vlans:
+                    matching.append(eth)
+                else:
+                    mismatched.append(eth)
+            if not matching:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="BMC_SHARED_VLAN_MISMATCH",
+                        severity="error",
+                        message=(
+                            f"Shared NC-SI BMC {node.id!r} expects VLAN {node.config.vlan_id}, "
+                            f"but no switch port wired to host {host_id!r} carries VLAN {node.config.vlan_id}."
+                        ),
+                        node_ids=[node.id, host_id, *sorted({e.source_node for e in mismatched})],
+                        edge_ids=[e.id for e in mismatched],
+                    )
+                )
+            elif mismatched:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="BMC_SHARED_VLAN_MISMATCH",
+                        severity="warning",
+                        message=(
+                            f"Shared NC-SI BMC {node.id!r} expects VLAN {node.config.vlan_id}, which is present on "
+                            f"{[e.id for e in matching]} but absent on other host {host_id!r} NIC edge(s) "
+                            f"{[e.id for e in mismatched]}; confirm which NIC hosts the NC-SI LOM."
+                        ),
+                        node_ids=[node.id, host_id, *sorted({e.source_node for e in mismatched})],
+                        edge_ids=[e.id for e in mismatched],
+                    )
+                )
+        # Emit BMC_OOB_NOT_INDEPENDENT warning whenever the draft adds/modifies the shared BMC, host, or shared port
+        touched = (
+            cur_nodes_map.get(node.id) != node
+            or cur_nodes_map.get(host_id) != nodes.get(host_id)
+            or any(cur_edges_map.get(eth.id) != eth for eth in host_eth_edges)
+        )
+        if touched and node.config.lan_mode == "shared_ncsi":
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="BMC_OOB_NOT_INDEPENDENT",
+                    severity="warning",
+                    message=(
+                        f"BMC {node.id!r} shares host {host_id!r}'s physical NIC (shared_ncsi); "
+                        "switch port or NIC changes affect both host and out-of-band IPMI reachability."
+                    ),
+                    node_ids=[node.id, host_id],
+                    edge_ids=[eth.id for eth in host_eth_edges],
+                )
+            )
+
+    # 2c. R1: Reject changing a UniFi switch controller flavor/URL/site AND mutating its switch ports in the same draft
+    cur_sw_ports: dict[str, list[tuple[int, str, int, tuple[int, ...], bool, int | None]]] = defaultdict(list)
+    for edge in current.edges:
+        if isinstance(edge.data, EthernetEdgeData):
+            cur_sw_ports[edge.source_node].append(
+                (
+                    edge.data.switch_port,
+                    edge.target_node,
+                    edge.data.vlan_id,
+                    tuple(edge.data.trunk_vlans),
+                    edge.data.poe,
+                    edge.data.speed_mbps,
+                )
+            )
+    new_sw_ports: dict[str, list[tuple[int, str, int, tuple[int, ...], bool, int | None]]] = defaultdict(list)
+    for edge in graph.edges:
+        if isinstance(edge.data, EthernetEdgeData):
+            new_sw_ports[edge.source_node].append(
+                (
+                    edge.data.switch_port,
+                    edge.target_node,
+                    edge.data.vlan_id,
+                    tuple(edge.data.trunk_vlans),
+                    edge.data.poe,
+                    edge.data.speed_mbps,
+                )
+            )
+    for node in graph.nodes:
+        if not isinstance(node.config, UniFiSwitchConfig):
+            continue
+        prev_sw = cur_nodes_map.get(node.id)
+        if prev_sw is None or not isinstance(prev_sw.config, UniFiSwitchConfig):
+            continue
+        controller_changed = (
+            prev_sw.config.controller_flavor,
+            prev_sw.config.controller_url,
+            prev_sw.config.site,
+        ) != (
+            node.config.controller_flavor,
+            node.config.controller_url,
+            node.config.site,
+        )
+        if (
+            controller_changed
+            and node.config.controller_flavor != "none"
+            and sorted(cur_sw_ports.get(node.id, [])) != sorted(new_sw_ports.get(node.id, []))
+        ):
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="UNIFI_CONTROLLER_CHANGE_WITH_PORTS",
+                    severity="error",
+                    message=(
+                        f"Switch {node.id!r} changes controller_flavor/controller_url/site and switch port bindings "
+                        "in the same draft (rollback cannot target two controllers); apply controller switchover first."
+                    ),
+                    node_ids=[node.id],
                 )
             )
 
@@ -946,6 +1096,8 @@ def _classify_single(node: FleetNode, operation: StepOperation, cut_vertices: se
     ):
         return "control_plane_critical"
     if node.kind == "truenas_blade" and node.lifecycle == "live":
+        return "high"
+    if isinstance(node.config, IpmiBmcConfig) and node.config.lan_mode == "shared_ncsi":
         return "high"
     if node.kind in {"truenas_blade", "ipmi_bmc", "linux_host"}:
         return "high" if operation == "delete" else "medium"
@@ -1346,6 +1498,18 @@ def build_plan(
             prior = edge_risk_floor.get(owner_node_id)
             if prior is None or _RISK_RANK[floor] > _RISK_RANK[prior]:
                 edge_risk_floor[owner_node_id] = floor
+
+    # Shared NC-SI host nodes also carry a high risk floor even when planned or off-spine
+    shared_ncsi_hosts = {
+        node.config.target_node_id
+        for g in (current, draft.graph)
+        for node in g.nodes
+        if isinstance(node.config, IpmiBmcConfig) and node.config.lan_mode == "shared_ncsi"
+    }
+    for host_id in shared_ncsi_hosts:
+        prior = edge_risk_floor.get(host_id)
+        if prior is None or _RISK_RANK["high"] > _RISK_RANK[prior]:
+            edge_risk_floor[host_id] = "high"
 
     steps_by_node: dict[str, PlanStep] = {}
 

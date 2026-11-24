@@ -136,6 +136,7 @@ def default_topology() -> TopologyGraph:
             control_plane_role="critical_path",
             config=UniFiSwitchConfig(
                 management_ip="192.168.2.19",
+                controller_flavor="none",
                 controller_url="https://192.168.2.2:8443",
                 port_count=24,
                 vlans=[1, 10, 20],
@@ -268,6 +269,7 @@ def default_topology() -> TopologyGraph:
             lifecycle="live",
             config=IpmiBmcConfig(
                 management_ip="192.168.2.5",
+                lan_mode="shared_ncsi",
                 target_node_id="truenas-r1-c1",
                 fan_policy="quiet",
                 bmc_secret=SecretRef(provider="bitwarden", ref="bw://homelab/truenas-r1-c1/ipmi"),
@@ -481,14 +483,6 @@ def default_topology() -> TopologyGraph:
             data=EthernetEdgeData(switch_port=4, vlan_id=1, speed_mbps=10000),
         ),
         TopologyEdge(
-            id="eth-sw-ipmi-r1c1",
-            source_node="unifi-sw-1",
-            source_socket="ports",
-            target_node="truenas-r1-c1-ipmi",
-            target_socket="nic",
-            data=EthernetEdgeData(switch_port=5, vlan_id=1, speed_mbps=1000),
-        ),
-        TopologyEdge(
             id="eth-sw-workstation",
             source_node="unifi-sw-1",
             source_socket="ports",
@@ -679,6 +673,21 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
     seed = default_topology()
     seed_nodes = seed.node_map()
     changes: list[str] = []
+    legacy_r1c1_ipmi_edge_data = EthernetEdgeData(switch_port=5, vlan_id=1, speed_mbps=1000)
+    has_legacy_r1c1_ipmi_edge = any(
+        e.id == "eth-sw-ipmi-r1c1"
+        and e.source_node == "unifi-sw-1"
+        and e.target_node == "truenas-r1-c1-ipmi"
+        and isinstance(e.data, EthernetEdgeData)
+        and e.data == legacy_r1c1_ipmi_edge_data
+        for e in committed.edges
+    )
+    has_r1c1_host_eth = any(
+        e.id == "eth-sw-blade-r1c1" and e.target_node == "truenas-r1-c1" and isinstance(e.data, EthernetEdgeData)
+        for e in committed.edges
+    )
+    migrate_r1c1_ncsi = has_legacy_r1c1_ipmi_edge and has_r1c1_host_eth
+
     next_nodes: list[FleetNode] = []
 
     for node in committed.nodes:
@@ -749,6 +758,16 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
                     }
                 )
                 changes.append(f"truenas-r2-c2.management_ip -> {target.config.management_ip}")
+        elif (
+            node.id == "truenas-r1-c1-ipmi"
+            and isinstance(updated.config, IpmiBmcConfig)
+            and isinstance(target.config, IpmiBmcConfig)
+        ):
+            if updated.config.lan_mode == "dedicated" and migrate_r1c1_ncsi:
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"lan_mode": target.config.lan_mode})}
+                )
+                changes.append("truenas-r1-c1-ipmi.lan_mode -> shared_ncsi")
         elif (
             node.id == "truenas-r2-c2-ipmi"
             and isinstance(updated.config, IpmiBmcConfig)
@@ -834,8 +853,17 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
         and isinstance(silly_node.config, AppServiceConfig)
         and silly_node.config.bind_host in {"127.0.0.1", "localhost", "::1"}
     )
+    r1c1_ipmi = next_node_map.get("truenas-r1-c1-ipmi")
+    r1c1_is_shared_ncsi = (
+        r1c1_ipmi is not None
+        and isinstance(r1c1_ipmi.config, IpmiBmcConfig)
+        and r1c1_ipmi.config.lan_mode == "shared_ncsi"
+    )
     next_edges: list[TopologyEdge] = []
     for edge in committed.edges:
+        if migrate_r1c1_ncsi and r1c1_is_shared_ncsi and edge.id == "eth-sw-ipmi-r1c1":
+            changes.append("removed duplicate switch port edge 'eth-sw-ipmi-r1c1' (shared NC-SI on port 4)")
+            continue
         if silly_is_loopback and edge.id in {"http-sillytavern", "dns-tavern"}:
             changes.append(f"removed loopback-crossing seed edge {edge.id!r}")
             continue

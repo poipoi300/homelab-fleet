@@ -267,7 +267,10 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     sw_node = nodes["unifi-sw-1"].model_copy(
         update={
             "config": nodes["unifi-sw-1"].config.model_copy(
-                update={"api_secret": SecretRef(provider="bitwarden", ref="unifi-api-key")}
+                update={
+                    "controller_flavor": "unifi_os",
+                    "api_secret": SecretRef(provider="bitwarden", ref="unifi-api-key"),
+                }
             )
         }
     )
@@ -288,6 +291,105 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     assert len(sw_overrides) >= 5
     assert (await unifi_drv.rollback_step(step_sw, sw_snap, sw_graph, unifi_ctx)).status == "rolled_back"
     assert sw_overrides == [{"port_idx": 1, "native_vlan": 1}]
+
+    # 2b. UniFi controller_flavor='none' (observe-only) & 'standalone' (cookie login /api/s/{site}/...)
+    none_sw = nodes["unifi-sw-1"]
+    assert isinstance(none_sw.config, UniFiSwitchConfig) and none_sw.config.controller_flavor == "none"
+
+    def _fail_if_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"controller_flavor='none' must not perform HTTP call: {request.url}")
+
+    none_ctx = DriverContext(secrets=secrets_res, http_client_factory=_mock_client_factory(_fail_if_called))
+    none_obs = await unifi_drv.observe(none_sw, graph, none_ctx)
+    assert none_obs.status == "unknown" and "observe-only" in none_obs.detail
+    none_snap = await unifi_drv.snapshot(none_sw, graph, none_ctx)
+    assert (await unifi_drv.apply_step(step_sw, graph, graph, none_ctx)).status == "skipped"
+    assert (await unifi_drv.rollback_step(step_sw, none_snap, graph, none_ctx)).status == "skipped"
+
+    standalone_logged_in = False
+    standalone_logouts = 0
+    standalone_overrides: list[dict[str, Any]] = []
+
+    def standalone_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal standalone_logged_in, standalone_logouts
+        if request.method == "POST" and request.url.path == "/api/login":
+            body = json.loads(request.content)
+            assert body == {"username": "admin", "password": "pw-standalone"}
+            standalone_logged_in = True
+            return httpx.Response(200, json={"meta": {"rc": "ok"}}, headers={"X-Csrf-Token": "csrf-tok"})
+        if request.method == "POST" and request.url.path == "/api/logout":
+            standalone_logouts += 1
+            return httpx.Response(200, json={"meta": {"rc": "ok"}})
+        if request.method == "GET" and request.url.path == "/api/s/default/stat/device":
+            assert standalone_logged_in and request.headers.get("x-csrf-token") == "csrf-tok"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "_id": "dev-sa-1",
+                            "ip": "192.168.2.19",
+                            "state": 1,
+                            "port_table": [{"up": True, "poe_power": "2.0"}],
+                            "port_overrides": [],
+                        }
+                    ]
+                },
+            )
+        if request.method == "PUT" and request.url.path == "/api/s/default/rest/device/dev-sa-1":
+            assert request.headers.get("x-csrf-token") == "csrf-tok"
+            standalone_overrides[:] = json.loads(request.content)["port_overrides"]
+            return httpx.Response(200, json={"meta": {"rc": "ok"}})
+        return httpx.Response(404)
+
+    sa_secrets = DictSecretResolver({"unifi-sa-creds": "admin:pw-standalone"})
+    sa_sw = nodes["unifi-sw-1"].model_copy(
+        update={
+            "config": nodes["unifi-sw-1"].config.model_copy(
+                update={
+                    "controller_flavor": "standalone",
+                    "standalone_auth_mode": "cookie_login",
+                    "api_secret": SecretRef(provider="bitwarden", ref="unifi-sa-creds"),
+                }
+            )
+        }
+    )
+    sa_graph = TopologyGraph(
+        racks=graph.racks, nodes=[sa_sw if n.id == "unifi-sw-1" else n for n in graph.nodes], edges=graph.edges
+    )
+    sa_ctx = DriverContext(secrets=sa_secrets, http_client_factory=_mock_client_factory(standalone_handler))
+    sa_obs = await unifi_drv.observe(sa_sw, sa_graph, sa_ctx)
+    assert sa_obs.status == "online" and sa_obs.metrics["poe_watts"] == 2.0
+    assert (await unifi_drv.snapshot(sa_sw, sa_graph, sa_ctx)).payload["device_id"] == "dev-sa-1"
+    assert (await unifi_drv.apply_step(step_sw, sa_graph, sa_graph, sa_ctx)).status == "ok"
+    assert len(standalone_overrides) >= 5
+    # R5: Every cookie_login operation cleanly calls /api/logout
+    assert standalone_logouts == 3
+
+    # R1: Flavor transitions (metadata-only vs port change error vs unifi_os -> none skip)
+    meta_out = await unifi_drv.apply_step(step_sw, graph, sw_graph, none_ctx)
+    assert meta_out.status == "ok" and meta_out.changes == ["controller:metadata_only"]
+    from homelab_fleet.domain.planner import FieldChange
+    from homelab_fleet.domain.topology import EthernetEdgeData
+
+    meta_step = step_sw.model_copy(
+        update={"changes": [FieldChange(field="config.controller_flavor", before="unifi_os", after="standalone")]}
+    )
+    assert (await unifi_drv.rollback_step(meta_step, sw_snap, sw_graph, none_ctx)).changes == [
+        "controller:metadata_only"
+    ]
+    sw_port_changed_edges = [
+        e.model_copy(update={"data": e.data.model_copy(update={"vlan_id": 10})})
+        if e.id == "eth-sw-workstation" and isinstance(e.data, EthernetEdgeData)
+        else e
+        for e in sw_graph.edges
+    ]
+    sw_changed_graph = sw_graph.model_copy(update={"edges": sw_port_changed_edges})
+    with pytest.raises(DriverError, match="commit controller switchover first"):
+        await unifi_drv.apply_step(step_sw, graph, sw_changed_graph, unifi_ctx)
+    with pytest.raises(DriverError, match="commit controller switchover first"):
+        await unifi_drv.apply_step(step_sw, sa_graph, sw_changed_graph, unifi_ctx)
+    assert (await unifi_drv.apply_step(step_sw, sw_graph, graph, none_ctx)).status == "skipped"
 
     # 3. Caddy + Authelia drivers: verify vault.home.arpa bypass & forward_auth + live /load rollback
     from homelab_fleet.domain.topology import HttpUpstreamEdgeData
@@ -1053,7 +1155,9 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
     sw_drv = UniFiSwitchDriver()
     sw_raw = nodes["unifi-sw-1"]
     assert isinstance(sw_raw.config, UniFiSwitchConfig)
-    sw_node = sw_raw.model_copy(update={"config": sw_raw.config.model_copy(update={"api_secret": None})})
+    sw_node = sw_raw.model_copy(
+        update={"config": sw_raw.config.model_copy(update={"controller_flavor": "unifi_os", "api_secret": None})}
+    )
     sw_nosec_graph = TopologyGraph(
         racks=graph.racks,
         nodes=[sw_node if n.id == "unifi-sw-1" else n for n in graph.nodes],
@@ -1068,6 +1172,28 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
         http_client_factory=_mock_client_factory(lambda _r: httpx.Response(200, json={"data": []}))
     )
     assert (await sw_drv.observe(sw_node, graph, empty_sw_ctx)).status == "offline"
+    sa_bad_login = sw_raw.model_copy(
+        update={
+            "config": sw_raw.config.model_copy(
+                update={
+                    "controller_flavor": "standalone",
+                    "standalone_auth_mode": "cookie_login",
+                    "api_secret": SecretRef(provider="bitwarden", ref="sa-bad"),
+                }
+            )
+        }
+    )
+    sa_bad_ctx = DriverContext(
+        secrets=DictSecretResolver({"sa-bad": "admin:wrong"}),
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(401, json={})),
+    )
+    assert (await sw_drv.observe(sa_bad_login, graph, sa_bad_ctx)).status == "offline"
+    sa_malformed_ctx = DriverContext(
+        secrets=DictSecretResolver({"sa-bad": "no-colon-secret"}),
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(200, json={})),
+    )
+    bad_fmt_obs = await sw_drv.observe(sa_bad_login, graph, sa_malformed_ctx)
+    assert bad_fmt_obs.status == "offline" and "username:password" in bad_fmt_obs.detail
     with pytest.raises(DriverError):
         await sw_drv.snapshot(sw_node, graph, net_ctx)
     with pytest.raises(DriverError):
