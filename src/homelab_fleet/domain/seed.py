@@ -205,7 +205,11 @@ def default_topology() -> TopologyGraph:
             id="authelia-1",
             label="Authelia SSO",
             control_plane_role="critical_path",
-            config=AutheliaAuthConfig(host_node_id="brain-1", deployment="docker_compose"),
+            config=AutheliaAuthConfig(
+                host_node_id="brain-1",
+                deployment="docker_compose",
+                public_url="https://auth.homelab.example",
+            ),
             canvas_pos=CanvasPosition(x=940, y=40),
             tags=["auth", "docker"],
         ),
@@ -238,6 +242,7 @@ def default_topology() -> TopologyGraph:
                 runtime="docker",
                 port=8222,
                 launch_url="https://vault.home.arpa",
+                public_url="https://vault.homelab.example",
                 health_path="/alive",
                 controllable=False,
             ),
@@ -758,6 +763,26 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
                     }
                 )
                 changes.append(f"truenas-r2-c2.management_ip -> {target.config.management_ip}")
+        elif (
+            node.id == "bitwarden-app"
+            and isinstance(updated.config, AppServiceConfig)
+            and isinstance(target.config, AppServiceConfig)
+        ):
+            if updated.config.public_url is None and target.config.public_url is not None:
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"public_url": target.config.public_url})}
+                )
+                changes.append(f"bitwarden-app.public_url -> {target.config.public_url}")
+        elif (
+            node.id == "authelia-1"
+            and isinstance(updated.config, AutheliaAuthConfig)
+            and isinstance(target.config, AutheliaAuthConfig)
+        ):
+            if updated.config.public_url is None and target.config.public_url is not None:
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"public_url": target.config.public_url})}
+                )
+                changes.append(f"authelia-1.public_url -> {target.config.public_url}")
         elif (
             node.id == "truenas-r1-c1-ipmi"
             and isinstance(updated.config, IpmiBmcConfig)

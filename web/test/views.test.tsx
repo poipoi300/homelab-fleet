@@ -2109,6 +2109,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8000",
+            public_url: null,
             port: 8000,
             status: "offline",
             status_source: "observed",
@@ -2126,6 +2127,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8002",
+            public_url: null,
             port: 8002,
             status: "starting",
             status_source: "observed",
@@ -2143,6 +2145,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8003",
+            public_url: null,
             port: 8003,
             status: "stopping",
             status_source: "observed",
@@ -2302,6 +2305,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8000",
+            public_url: null,
             port: 8000,
             status: "degraded",
             status_source: "observed",
@@ -2337,6 +2341,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8000",
+            public_url: "https://vault.homelab.example",
             port: 8000,
             status: "offline",
             status_source: "observed",
@@ -2354,6 +2359,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8001",
+            public_url: "javascript:alert(1)",
             port: 8001,
             status: "online",
             status_source: "observed",
@@ -2371,6 +2377,12 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     );
     expect(screen.getByText("offline")).toBeTruthy();
     expect(screen.getByText("drift")).toBeTruthy();
+    // Dual Local + Public links when both valid; unsafe javascript: public_url falls back to single Open link
+    const localLink = screen.getByRole("link", { name: "Local" }) as HTMLAnchorElement;
+    const publicLink = screen.getByRole("link", { name: "Public" }) as HTMLAnchorElement;
+    expect(localLink.getAttribute("href")).toBe("http://127.0.0.1:8000/");
+    expect(publicLink.getAttribute("href")).toBe("https://vault.homelab.example/");
+    expect(screen.getAllByRole("link", { name: "Open" }).length).toBe(1);
     // Offline+enabled offers Stop -> enabled=false; drifted (online+disabled) offers Start -> enabled=true
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
@@ -2434,6 +2446,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
               category: "AI & Creative",
               host_label: "workstation-1.home.arpa",
               launch_url: "http://127.0.0.1:8000",
+              public_url: null,
               port: 8000,
               status: "offline",
               status_source: "observed",
@@ -2451,6 +2464,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
               category: "AI & Creative",
               host_label: "workstation-1.home.arpa",
               launch_url: "http://127.0.0.1:8004",
+              public_url: null,
               port: 8004,
               status: "offline",
               status_source: "observed",
@@ -2582,6 +2596,60 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     fireEvent.click(screen.getByRole("button", { name: "Stage contract pin" }));
     await waitFor(() =>
       expect(called.some((c) => c.url.includes("/capabilities/actions/stage-pin"))).toBe(true),
+    );
+  });
+
+  test("deduplicates identical local/public URLs and falls back to a safe public URL", () => {
+    render(
+      <DashboardView
+        cards={[
+          {
+            node_id: "same-url",
+            title: "Same URL App",
+            category: "Apps",
+            host_label: "brain-1",
+            launch_url: "https://vault.homelab.example",
+            public_url: "https://vault.homelab.example/",
+            status: "online",
+            status_source: "observed",
+            drift: false,
+            controllable: false,
+            enabled: true,
+            lifecycle_policy: "desired_state",
+            has_capabilities: false,
+            port: 443,
+            runtime: "docker",
+            tags: [],
+          },
+          {
+            node_id: "public-only",
+            title: "Public Fallback App",
+            category: "Apps",
+            host_label: "brain-1",
+            launch_url: "javascript:alert(1)",
+            public_url: "https://auth.homelab.example",
+            status: "online",
+            status_source: "observed",
+            drift: false,
+            controllable: false,
+            enabled: true,
+            lifecycle_policy: "desired_state",
+            has_capabilities: false,
+            port: 443,
+            runtime: "docker",
+            tags: [],
+          },
+        ]}
+        categories={["Apps"]}
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("link", { name: "Local" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Open" }).getAttribute("href")).toBe(
+      "https://vault.homelab.example/",
+    );
+    expect(screen.getByRole("link", { name: "Public" }).getAttribute("href")).toBe(
+      "https://auth.homelab.example/",
     );
   });
 });

@@ -23,6 +23,8 @@ from homelab_fleet.domain.topology import (
     AutheliaAuthConfig,
     AuthPolicyEdgeData,
     CaddyProxyConfig,
+    CloudflareEdgeConfig,
+    CloudflareRouteEdgeData,
     DependsOnEdgeData,
     DnsRecordEdgeData,
     DockerStackConfig,
@@ -166,6 +168,15 @@ _DRIVER_SPECS: tuple[
         "T3 CLI status / OTLP metrics",
         False,
     ),
+    (
+        "cloudflare_edge",
+        "Cloudflare Public DNS Edge",
+        "Read-only Cloudflare zone observer detecting public DNS and proxy-state drift.",
+        "ingress",
+        CloudflareEdgeConfig,
+        "Cloudflare v4 HTTPS API (Read-Only)",
+        False,
+    ),
 )
 
 
@@ -178,6 +189,7 @@ _EDGE_MODELS: dict[SocketKind, type[BaseModel]] = {
     "wireguard_peer": WireGuardPeerEdgeData,
     "hosts_workload": HostsWorkloadEdgeData,
     "depends_on": DependsOnEdgeData,
+    "cloudflare_route": CloudflareRouteEdgeData,
 }
 
 

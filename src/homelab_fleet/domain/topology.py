@@ -33,6 +33,7 @@ NodeKind = Literal[
     "docker_stack",
     "app_service",
     "t3_environment",
+    "cloudflare_edge",
 ]
 
 HOST_NODE_KINDS: frozenset[NodeKind] = frozenset({"linux_host", "truenas_blade"})
@@ -49,6 +50,7 @@ SocketKind = Literal[
     "wireguard_peer",
     "hosts_workload",
     "depends_on",
+    "cloudflare_route",
 ]
 
 CanvasLayer = Literal["physical", "network", "apps"]
@@ -138,6 +140,15 @@ def validate_http_url(value: str, label: str = "url") -> str:
     assert_no_inline_secrets(cleaned, label)
     parse_http_url(cleaned, label)
     return cleaned
+
+
+def validate_optional_http_url(value: object, label: str = "public_url") -> str | None:
+    """Normalize blank strings to None and validate non-empty optional http(s) URLs."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return None if not value.strip() else validate_http_url(value, label)
+    raise ValueError(f"{label} must be an http:// or https:// URL")
 
 
 def validate_hostname(value: str, label: str = "hostname") -> str:
@@ -388,6 +399,7 @@ class TrueNasBladeConfig(BaseModel):
     )
     management_ip: str = Field(json_schema_extra=ui(format="code", group="Network"))
     api_url: str = Field(json_schema_extra=ui(format="url", group="API"))
+    public_url: str | None = Field(default=None, json_schema_extra=ui(format="url", group="Dashboard"))
     bmc_node_id: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Hardware"))
     zfs_pools: list[str] = Field(default_factory=list, json_schema_extra=ui(widget="tags", group="Storage"))
     api_secret: SecretRef | None = Field(default=None, json_schema_extra=ui(group="Credentials", advanced=True))
@@ -401,6 +413,11 @@ class TrueNasBladeConfig(BaseModel):
     @classmethod
     def _check_api_url(cls, value: str) -> str:
         return validate_http_url(value, "api_url")
+
+    @field_validator("public_url", mode="before")
+    @classmethod
+    def _check_public_url(cls, value: object) -> str | None:
+        return validate_optional_http_url(value, "public_url")
 
     @field_validator("management_ip")
     @classmethod
@@ -498,6 +515,12 @@ class AutheliaAuthConfig(BaseModel):
     default_policy: Literal["deny", "one_factor", "two_factor"] = Field(
         default="two_factor", json_schema_extra=ui(widget="select", group="Policy")
     )
+    public_url: str | None = Field(default=None, json_schema_extra=ui(format="url", group="Dashboard"))
+
+    @field_validator("public_url", mode="before")
+    @classmethod
+    def _check_public_url(cls, value: object) -> str | None:
+        return validate_optional_http_url(value, "public_url")
 
 
 class WireGuardVpnConfig(BaseModel):
@@ -566,6 +589,7 @@ class AppServiceConfig(BaseModel):
     port: int = Field(ge=1, le=65535, json_schema_extra=ui(group="Network"))
     protocol: Literal["tcp", "udp"] = Field(default="tcp", json_schema_extra=ui(widget="select", group="Network"))
     launch_url: str = Field(min_length=1, json_schema_extra=ui(format="url", group="Dashboard"))
+    public_url: str | None = Field(default=None, json_schema_extra=ui(format="url", group="Dashboard"))
     health_path: str | None = Field(default=None, json_schema_extra=ui(format="code", group="Health"))
     controllable: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
     enabled: bool = Field(default=True, json_schema_extra=ui(widget="toggle", group="Runtime"))
@@ -613,6 +637,11 @@ class AppServiceConfig(BaseModel):
     def _check_launch_url(cls, value: str) -> str:
         return validate_http_url(value, "launch_url")
 
+    @field_validator("public_url", mode="before")
+    @classmethod
+    def _check_public_url(cls, value: object) -> str | None:
+        return validate_optional_http_url(value, "public_url")
+
     @field_validator("category", "bind_host")
     @classmethod
     def _check_text(cls, value: str) -> str:
@@ -657,6 +686,33 @@ class T3EnvironmentConfig(BaseModel):
         return cleaned
 
 
+class CloudflareEdgeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["cloudflare_edge"] = "cloudflare_edge"
+    zone_name: str = Field(min_length=1, json_schema_extra=ui(format="code", group="Cloudflare"))
+    zone_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-fA-F]{32}$",
+        json_schema_extra=ui(format="code", group="Cloudflare", advanced=True),
+    )
+    observer_api_secret: SecretRef | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            group="Credentials",
+            advanced=True,
+            help="Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read.",
+        ),
+    )
+
+    @field_validator("zone_name")
+    @classmethod
+    def _check_zone_name(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "zone_name").strip().rstrip(".")
+        assert_no_inline_secrets(cleaned, "cloudflare_edge.zone_name")
+        return validate_hostname(cleaned, "zone_name")
+
+
 NodeConfig = Annotated[
     GatewayConfig
     | UniFiSwitchConfig
@@ -669,7 +725,8 @@ NodeConfig = Annotated[
     | WireGuardVpnConfig
     | DockerStackConfig
     | AppServiceConfig
-    | T3EnvironmentConfig,
+    | T3EnvironmentConfig
+    | CloudflareEdgeConfig,
     Field(discriminator="kind"),
 ]
 
@@ -686,6 +743,7 @@ NODE_CONFIG_MODELS: dict[NodeKind, type[BaseModel]] = {
     "docker_stack": DockerStackConfig,
     "app_service": AppServiceConfig,
     "t3_environment": T3EnvironmentConfig,
+    "cloudflare_edge": CloudflareEdgeConfig,
 }
 
 
@@ -738,6 +796,7 @@ TRUENAS_ALLOWED_PROFILE_KEYS: frozenset[str] = frozenset(
         "custom_hostname",
         "management_ip",
         "api_url",
+        "public_url",
         "bmc_node_id",
         "zfs_pools",
         "hardware",
@@ -970,6 +1029,52 @@ class DependsOnEdgeData(BaseModel):
     hard: bool = True
 
 
+class CloudflareRouteEdgeData(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["cloudflare_route"] = "cloudflare_route"
+    hostname: str = Field(min_length=1)
+    record_type: Literal["A", "AAAA", "CNAME"] = "A"
+    target: str = Field(min_length=1)
+    proxied: bool | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            widget="toggle",
+            help="Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+        ),
+    )
+
+    @field_validator("hostname")
+    @classmethod
+    def _check_hostname(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "cloudflare_route.hostname").strip().rstrip(".")
+        assert_no_inline_secrets(cleaned, "cloudflare_route.hostname")
+        return validate_hostname(cleaned, "cloudflare_route.hostname")
+
+    @field_validator("target")
+    @classmethod
+    def _check_target_text(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "cloudflare_route.target").strip().rstrip(".")
+        assert_no_inline_secrets(cleaned, "cloudflare_route.target")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _check_target_matches_type(self) -> CloudflareRouteEdgeData:
+        if self.record_type == "A":
+            addr = ipaddress.ip_address(validate_ip(self.target))
+            if addr.version != 4:
+                raise ValueError("cloudflare_route A record target must be an IPv4 address")
+            self.target = str(addr)
+        elif self.record_type == "AAAA":
+            addr = ipaddress.ip_address(validate_ip(self.target))
+            if addr.version != 6:
+                raise ValueError("cloudflare_route AAAA record target must be an IPv6 address")
+            self.target = str(addr)
+        else:
+            self.target = validate_hostname(self.target, "cloudflare_route.target")
+        return self
+
+
 EdgeData = Annotated[
     EthernetEdgeData
     | ManagesBmcEdgeData
@@ -978,7 +1083,8 @@ EdgeData = Annotated[
     | AuthPolicyEdgeData
     | WireGuardPeerEdgeData
     | HostsWorkloadEdgeData
-    | DependsOnEdgeData,
+    | DependsOnEdgeData
+    | CloudflareRouteEdgeData,
     Field(discriminator="kind"),
 ]
 
@@ -1036,6 +1142,9 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="workloads", label="VMs & Apps", kind="hosts_workload", direction="out", layer="apps"),
         SocketSpec(id="http-in", label="WebUI / API", kind="http_upstream", direction="in", layer="apps"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(
+            id="cloudflare-in", label="Cloudflare route", kind="cloudflare_route", direction="in", layer="network"
+        ),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "ipmi_bmc": (
@@ -1054,17 +1163,26 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="upstreams", label="HTTP upstreams", kind="http_upstream", direction="out", layer="apps"),
         SocketSpec(id="auth", label="Auth guard", kind="auth_policy", direction="in", layer="apps"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(
+            id="cloudflare-in", label="Cloudflare route", kind="cloudflare_route", direction="in", layer="network"
+        ),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "authelia_auth": (
         SocketSpec(id="hosted-on", label="Hosted on", kind="hosts_workload", direction="in", layer="apps"),
         SocketSpec(id="policies", label="Auth policies", kind="auth_policy", direction="out", layer="apps"),
         SocketSpec(id="http-in", label="Portal", kind="http_upstream", direction="in", layer="apps"),
+        SocketSpec(
+            id="cloudflare-in", label="Cloudflare route", kind="cloudflare_route", direction="in", layer="network"
+        ),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
     "wireguard_vpn": (
         SocketSpec(id="hosted-on", label="Hosted on", kind="hosts_workload", direction="in", layer="apps"),
         SocketSpec(id="peers", label="VPN peers", kind="wireguard_peer", direction="out", layer="network"),
+        SocketSpec(
+            id="cloudflare-in", label="Cloudflare route", kind="cloudflare_route", direction="in", layer="network"
+        ),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="network"),
     ),
     "docker_stack": (
@@ -1077,6 +1195,9 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="hosted-on", label="Hosted on", kind="hosts_workload", direction="in", layer="apps"),
         SocketSpec(id="http-in", label="HTTP upstream", kind="http_upstream", direction="in", layer="apps"),
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(
+            id="cloudflare-in", label="Cloudflare route", kind="cloudflare_route", direction="in", layer="network"
+        ),
         SocketSpec(id="depends", label="Depends on", kind="depends_on", direction="out", layer="apps"),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
@@ -1085,6 +1206,10 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="http-in", label="HTTP upstream", kind="http_upstream", direction="in", layer="apps"),
         SocketSpec(id="depends", label="Depends on", kind="depends_on", direction="out", layer="apps"),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
+    ),
+    "cloudflare_edge": (
+        SocketSpec(id="routes", label="Public DNS routes", kind="cloudflare_route", direction="out", layer="network"),
+        SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="network"),
     ),
 }
 

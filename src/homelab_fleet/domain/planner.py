@@ -21,6 +21,8 @@ from homelab_fleet.domain.topology import (
     AuthPolicyEdgeData,
     BladeBayPlacement,
     CaddyProxyConfig,
+    CloudflareEdgeConfig,
+    CloudflareRouteEdgeData,
     DependsOnEdgeData,
     DnsRecordEdgeData,
     DockerStackConfig,
@@ -80,7 +82,53 @@ _CREATE_STAGE_ORDER: dict[StepKind, tuple[int, str]] = {
     "pihole_dns": (5, "dns"),
     "authelia_auth": (6, "ingress-auth"),
     "caddy_proxy": (6, "ingress-auth"),
+    "cloudflare_edge": (7, "public-edge"),
 }
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_PRIVATE_CNAME_SUFFIXES = (
+    ".local",
+    ".home.arpa",
+    ".internal",
+    ".lan",
+    ".localdomain",
+    ".localhost",
+    ".test",
+    ".example",
+    ".invalid",
+    ".onion",
+)
+
+
+def _is_non_public_ip(raw_ip: str) -> bool:
+    addr = ipaddress.ip_address(raw_ip)
+    if (
+        (not addr.is_global)
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return True
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET
+
+
+def _is_private_cname_target(target: str) -> bool:
+    lowered = target.strip().rstrip(".").lower()
+    if not lowered or lowered == "localhost" or any(lowered.endswith(suffix) for suffix in _PRIVATE_CNAME_SUFFIXES):
+        return True
+    try:
+        return _is_non_public_ip(lowered)
+    except ValueError:
+        pass
+    labels = lowered.split(".")
+    if len(labels) < 2:
+        return True
+    tld = labels[-1]
+    return not ((tld.isalpha() and len(tld) >= 2) or (tld.startswith("xn--") and len(tld) > 4))
+
 
 # Physical underlay connectivity ONLY (excludes logical DNS, WireGuard overlay, and sideband BMC).
 _UNDERLAY_EDGE_KINDS: frozenset[str] = frozenset({"ethernet", "hosts_workload"})
@@ -901,7 +949,102 @@ def _preflight(
                 )
             )
 
-    # 5. Physical underlay control-plane reachability: every live node must be reachable from a live hub
+    # 4b. Cloudflare public DNS route safety (private targets, proxied UDP/WireGuard, zone mismatch, duplicates)
+    cf_routes_by_host: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
+    for edge in graph.edges:
+        if not isinstance(edge.data, CloudflareRouteEdgeData):
+            continue
+        src = nodes[edge.source_node]
+        target = nodes[edge.target_node]
+        zone_key = src.config.zone_name.lower() if isinstance(src.config, CloudflareEdgeConfig) else edge.source_node
+        cf_routes_by_host[(zone_key, edge.data.hostname.lower())].append(
+            (edge.id, edge.source_node, edge.data.record_type)
+        )
+        if isinstance(src.config, CloudflareEdgeConfig):
+            zone = src.config.zone_name.lower()
+            host = edge.data.hostname.lower()
+            if host != zone and not host.endswith(f".{zone}"):
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="CLOUDFLARE_ZONE_MISMATCH",
+                        severity="error",
+                        message=(
+                            f"Cloudflare route {edge.data.hostname!r} does not belong to zone "
+                            f"{src.config.zone_name!r} on {src.id!r}."
+                        ),
+                        node_ids=[src.id, target.id],
+                        edge_ids=[edge.id],
+                    )
+                )
+        is_private = (
+            _is_non_public_ip(edge.data.target)
+            if edge.data.record_type in {"A", "AAAA"}
+            else _is_private_cname_target(edge.data.target)
+        )
+        if is_private:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="CLOUDFLARE_PRIVATE_TARGET",
+                    severity="error",
+                    message=(
+                        f"Cloudflare public DNS route {edge.data.hostname!r} points to non-public/private "
+                        f"target {edge.data.target!r}; public DNS records must use routable public targets."
+                    ),
+                    node_ids=[src.id, target.id],
+                    edge_ids=[edge.id],
+                )
+            )
+        is_udp_target = target.kind == "wireguard_vpn" or (
+            isinstance(target.config, AppServiceConfig) and target.config.protocol == "udp"
+        )
+        if edge.data.proxied is True and is_udp_target:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="CLOUDFLARE_UDP_PROXIED",
+                    severity="error",
+                    message=(
+                        f"Cloudflare route {edge.data.hostname!r} enables orange-cloud proxying on UDP/WireGuard "
+                        f"target {target.id!r}; set proxied=false (DNS-only) for non-HTTP protocols."
+                    ),
+                    node_ids=[src.id, target.id],
+                    edge_ids=[edge.id],
+                )
+            )
+
+    for (zone_key, host_key), cf_entries in sorted(cf_routes_by_host.items()):
+        by_type: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for edge_id, cf_id, rec_type in cf_entries:
+            by_type[rec_type].append((edge_id, cf_id))
+        for rec_type, typed_entries in sorted(by_type.items()):
+            if len(typed_entries) > 1:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="DUPLICATE_CLOUDFLARE_HOSTNAME",
+                        severity="error",
+                        message=(
+                            f"Cloudflare zone {zone_key!r} defines duplicate {rec_type} routes for {host_key!r}: "
+                            f"{', '.join(sorted(eid for eid, _ in typed_entries))}."
+                        ),
+                        node_ids=sorted({cid for _, cid in typed_entries}),
+                        edge_ids=sorted(eid for eid, _ in typed_entries),
+                    )
+                )
+        if "CNAME" in by_type and len(by_type) > 1:
+            other_types = ", ".join(sorted(k for k in by_type if k != "CNAME"))
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="DUPLICATE_CLOUDFLARE_HOSTNAME",
+                    severity="error",
+                    message=(
+                        f"Cloudflare zone {zone_key!r} defines a CNAME alongside {other_types} "
+                        f"for {host_key!r}: {', '.join(sorted(eid for eid, _, _ in cf_entries))}."
+                    ),
+                    node_ids=sorted({cid for _, cid, _ in cf_entries}),
+                    edge_ids=sorted(eid for eid, _, _ in cf_entries),
+                )
+            )
+
+    # 5. Physical underlay control-plane reachability: every live LAN node must be reachable from a live hub
     current_hubs = {node.id for node in current.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
     draft_hubs = {node.id for node in graph.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
     if current_hubs and not draft_hubs:
@@ -915,7 +1058,7 @@ def _preflight(
         )
 
     after_reachable = reachable_live_nodes(graph)
-    draft_live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
+    draft_live_ids = {node.id for node in graph.nodes if node.lifecycle == "live" and node.kind != "cloudflare_edge"}
     stranded = sorted(draft_live_ids - after_reachable)
     if stranded:
         diagnostics.append(
@@ -954,7 +1097,7 @@ def _preflight(
                 dep_adj[edge.source_node].add(edge.target_node)
             else:
                 dep_adj[edge.target_node].add(edge.source_node)
-        elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
+        elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData, CloudflareRouteEdgeData)):
             dep_adj[edge.source_node].add(edge.target_node)
     for node in graph.nodes:
         host_ref = getattr(node.config, "host_node_id", None)
@@ -1321,8 +1464,8 @@ def _step_dependencies(
                 add_dep(edge.target_node, edge.source_node)
             else:
                 add_dep(edge.source_node, edge.target_node)
-        elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
-            # source depends on target (or caddy proxies to target) -> target runs before source
+        elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData, CloudflareRouteEdgeData)):
+            # source depends on target (or caddy/cloudflare routes to target) -> target runs before source
             add_dep(edge.target_node, edge.source_node)
 
     for node in target.nodes:
@@ -1342,7 +1485,7 @@ def _step_dependencies(
         if src_step.operation == "delete" and dst_step.operation == "delete":
             if isinstance(edge.data, (HostsWorkloadEdgeData, EthernetEdgeData, ManagesBmcEdgeData)):
                 add_dep(edge.target_node, edge.source_node)
-            elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData)):
+            elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData, CloudflareRouteEdgeData)):
                 add_dep(edge.source_node, edge.target_node)
 
     # 3. Expand-before-contract: creates finish before critical spine updates / deletes unless transitive dep exists
@@ -1444,7 +1587,15 @@ def build_plan(
     # (prevents edge-ID rebinding from downgrading critical spine/auth/ingress edge mutations).
     edge_changes_by_node: dict[str, list[FieldChange]] = defaultdict(list)
     edge_risk_floor: dict[str, RiskLevel] = {}
-    critical_edge_kinds = {"ethernet", "auth_policy", "http_upstream", "dns_record", "wireguard_peer", "manages_bmc"}
+    critical_edge_kinds = {
+        "ethernet",
+        "auth_policy",
+        "http_upstream",
+        "dns_record",
+        "wireguard_peer",
+        "manages_bmc",
+        "cloudflare_route",
+    }
     for edge_id in sorted(set(before_edges) | set(after_edges)):
         b_edge = before_edges.get(edge_id)
         a_edge = after_edges.get(edge_id)

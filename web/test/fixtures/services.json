@@ -206,6 +206,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -354,6 +370,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -489,6 +521,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -675,6 +819,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -723,6 +868,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -1485,6 +1633,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -1519,6 +1668,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -1672,6 +1824,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -2195,6 +2363,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -2343,6 +2527,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -2478,6 +2678,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -2717,6 +3029,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -2765,6 +3078,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -3527,6 +3843,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -3561,6 +3878,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -3714,6 +4034,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -4206,6 +4542,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -4354,6 +4706,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -4489,6 +4857,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -4675,6 +5155,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -4723,6 +5204,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -5485,6 +5969,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -5519,6 +6004,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -5672,6 +6160,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -6213,6 +6717,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -6361,6 +6881,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -6496,6 +7032,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -6682,6 +7330,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -6730,6 +7379,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -7492,6 +8144,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -7526,6 +8179,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -7679,6 +8335,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -8190,6 +8862,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -8338,6 +9026,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -8473,6 +9177,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -8659,6 +9475,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -8707,6 +9524,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -9469,6 +10289,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -9503,6 +10324,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -9615,6 +10439,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -10124,6 +10964,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -10272,6 +11128,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -10407,6 +11279,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -10593,6 +11577,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -10641,6 +11626,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -11403,6 +12391,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -11437,6 +12426,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -11590,6 +12582,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -11986,6 +12994,59 @@
               "title": "AuthPolicyEdgeData",
               "type": "object"
             },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
+              "type": "object"
+            },
             "DependsOnEdgeData": {
               "additionalProperties": false,
               "properties": {
@@ -12196,6 +13257,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -12230,6 +13292,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -12490,6 +13555,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -12638,6 +13719,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -12773,6 +13870,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -12959,6 +14168,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -13007,6 +14217,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -13769,6 +14982,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -13803,6 +15017,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -13956,6 +15173,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -14459,6 +15692,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -14555,6 +15804,22 @@
                   "type": "integer",
                   "x-ui": {
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 }
               },
@@ -14693,6 +15958,65 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
             "DockerStackConfig": {
               "additionalProperties": false,
               "properties": {
@@ -14761,6 +16085,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -14809,6 +16134,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -15498,6 +16826,22 @@
                     "group": "Network"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "zfs_pools": {
                   "items": {
                     "type": "string"
@@ -15924,6 +17268,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -16072,6 +17432,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -16207,6 +17583,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -16393,6 +17881,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -16441,6 +17930,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -17203,6 +18695,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -17237,6 +18730,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -17390,6 +18886,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -17942,6 +19454,22 @@
                 "widget": "select"
               }
             },
+            "public_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Public Url",
+              "x-ui": {
+                "format": "url",
+                "group": "Dashboard"
+              }
+            },
             "runtime": {
               "default": "external",
               "enum": [
@@ -18090,6 +19618,22 @@
               "x-ui": {
                 "group": "Network"
               }
+            },
+            "public_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Public Url",
+              "x-ui": {
+                "format": "url",
+                "group": "Dashboard"
+              }
             }
           },
           "required": [
@@ -18225,6 +19769,118 @@
             }
           },
           "title": "CanvasPosition",
+          "type": "object"
+        },
+        "CloudflareEdgeConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "cloudflare_edge",
+              "default": "cloudflare_edge",
+              "title": "Kind",
+              "type": "string"
+            },
+            "observer_api_secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "x-ui": {
+                "advanced": true,
+                "group": "Credentials",
+                "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+              }
+            },
+            "zone_id": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-fA-F]{32}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Zone Id",
+              "x-ui": {
+                "advanced": true,
+                "format": "code",
+                "group": "Cloudflare"
+              }
+            },
+            "zone_name": {
+              "minLength": 1,
+              "title": "Zone Name",
+              "type": "string",
+              "x-ui": {
+                "format": "code",
+                "group": "Cloudflare"
+              }
+            }
+          },
+          "required": [
+            "zone_name"
+          ],
+          "title": "CloudflareEdgeConfig",
+          "type": "object"
+        },
+        "CloudflareRouteEdgeData": {
+          "additionalProperties": false,
+          "properties": {
+            "hostname": {
+              "minLength": 1,
+              "title": "Hostname",
+              "type": "string"
+            },
+            "kind": {
+              "const": "cloudflare_route",
+              "default": "cloudflare_route",
+              "title": "Kind",
+              "type": "string"
+            },
+            "proxied": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Proxied",
+              "x-ui": {
+                "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                "widget": "toggle"
+              }
+            },
+            "record_type": {
+              "default": "A",
+              "enum": [
+                "A",
+                "AAAA",
+                "CNAME"
+              ],
+              "title": "Record Type",
+              "type": "string"
+            },
+            "target": {
+              "minLength": 1,
+              "title": "Target",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hostname",
+            "target"
+          ],
+          "title": "CloudflareRouteEdgeData",
           "type": "object"
         },
         "DependsOnEdgeData": {
@@ -18464,6 +20120,7 @@
                   "app_service": "#/$defs/AppServiceConfig",
                   "authelia_auth": "#/$defs/AutheliaAuthConfig",
                   "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                  "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                   "docker_stack": "#/$defs/DockerStackConfig",
                   "gateway": "#/$defs/GatewayConfig",
                   "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -18512,6 +20169,9 @@
                 },
                 {
                   "$ref": "#/$defs/T3EnvironmentConfig"
+                },
+                {
+                  "$ref": "#/$defs/CloudflareEdgeConfig"
                 }
               ],
               "title": "Config"
@@ -19274,6 +20934,7 @@
               "discriminator": {
                 "mapping": {
                   "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                  "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                   "depends_on": "#/$defs/DependsOnEdgeData",
                   "dns_record": "#/$defs/DnsRecordEdgeData",
                   "ethernet": "#/$defs/EthernetEdgeData",
@@ -19308,6 +20969,9 @@
                 },
                 {
                   "$ref": "#/$defs/DependsOnEdgeData"
+                },
+                {
+                  "$ref": "#/$defs/CloudflareRouteEdgeData"
                 }
               ],
               "title": "Data"
@@ -19461,6 +21125,22 @@
               "x-ui": {
                 "format": "code",
                 "group": "Network"
+              }
+            },
+            "public_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Public Url",
+              "x-ui": {
+                "format": "url",
+                "group": "Dashboard"
               }
             },
             "zfs_pools": {
@@ -19985,7 +21665,8 @@
                     "wireguard_vpn",
                     "docker_stack",
                     "app_service",
-                    "t3_environment"
+                    "t3_environment",
+                    "cloudflare_edge"
                   ],
                   "title": "Kind",
                   "type": "string"
@@ -20413,7 +22094,8 @@
                 "wireguard_vpn",
                 "docker_stack",
                 "app_service",
-                "t3_environment"
+                "t3_environment",
+                "cloudflare_edge"
               ],
               "title": "Kind",
               "type": "string"
@@ -20705,6 +22387,21 @@
                   "default": null,
                   "title": "Port"
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url"
+                  }
+                },
                 "runtime": {
                   "default": "service",
                   "title": "Runtime",
@@ -20902,6 +22599,21 @@
               "default": null,
               "title": "Port"
             },
+            "public_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Public Url",
+              "x-ui": {
+                "format": "url"
+              }
+            },
             "runtime": {
               "default": "service",
               "title": "Runtime",
@@ -21086,6 +22798,21 @@
               ],
               "default": null,
               "title": "Port"
+            },
+            "public_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Public Url",
+              "x-ui": {
+                "format": "url"
+              }
             },
             "runtime": {
               "default": "service",
@@ -21990,6 +23717,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -22138,6 +23881,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -22273,6 +24032,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -22459,6 +24330,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -22507,6 +24379,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -23269,6 +25144,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -23303,6 +25179,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -23456,6 +25335,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -23994,6 +25889,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -24142,6 +26053,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -24277,6 +26204,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -24463,6 +26502,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -24511,6 +26551,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -25273,6 +27316,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -25307,6 +27351,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -25460,6 +27507,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -26843,7 +28906,8 @@
                 "wireguard_vpn",
                 "docker_stack",
                 "app_service",
-                "t3_environment"
+                "t3_environment",
+                "cloudflare_edge"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -26957,7 +29021,8 @@
                       "wireguard_vpn",
                       "docker_stack",
                       "app_service",
-                      "t3_environment"
+                      "t3_environment",
+                      "cloudflare_edge"
                     ],
                     "type": "string"
                   },
@@ -27033,7 +29098,8 @@
                   "wireguard_vpn",
                   "docker_stack",
                   "app_service",
-                  "t3_environment"
+                  "t3_environment",
+                  "cloudflare_edge"
                 ],
                 "type": "string"
               },
@@ -27121,7 +29187,8 @@
                     "wireguard_vpn",
                     "docker_stack",
                     "app_service",
-                    "t3_environment"
+                    "t3_environment",
+                    "cloudflare_edge"
                   ],
                   "title": "Node Kind",
                   "type": "string"
@@ -27204,7 +29271,8 @@
                 "wireguard_vpn",
                 "docker_stack",
                 "app_service",
-                "t3_environment"
+                "t3_environment",
+                "cloudflare_edge"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -27295,7 +29363,8 @@
                   "wireguard_vpn",
                   "docker_stack",
                   "app_service",
-                  "t3_environment"
+                  "t3_environment",
+                  "cloudflare_edge"
                 ],
                 "type": "string"
               },
@@ -27373,7 +29442,8 @@
                 "wireguard_vpn",
                 "docker_stack",
                 "app_service",
-                "t3_environment"
+                "t3_environment",
+                "cloudflare_edge"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -28088,7 +30158,8 @@
                         "wireguard_vpn",
                         "docker_stack",
                         "app_service",
-                        "t3_environment"
+                        "t3_environment",
+                        "cloudflare_edge"
                       ],
                       "type": "string"
                     },
@@ -28840,7 +30911,8 @@
                     "wireguard_vpn",
                     "docker_stack",
                     "app_service",
-                    "t3_environment"
+                    "t3_environment",
+                    "cloudflare_edge"
                   ],
                   "type": "string"
                 },
@@ -29338,6 +31410,22 @@
                     "widget": "select"
                   }
                 },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
+                },
                 "runtime": {
                   "default": "external",
                   "enum": [
@@ -29486,6 +31574,22 @@
                   "x-ui": {
                     "group": "Network"
                   }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
+                  }
                 }
               },
               "required": [
@@ -29621,6 +31725,118 @@
                 }
               },
               "title": "CanvasPosition",
+              "type": "object"
+            },
+            "CloudflareEdgeConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "cloudflare_edge",
+                  "default": "cloudflare_edge",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "observer_api_secret": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/SecretRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "x-ui": {
+                    "advanced": true,
+                    "group": "Credentials",
+                    "help": "Read-only Cloudflare API token scoped strictly to Zone:Read + DNS:Read."
+                  }
+                },
+                "zone_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-fA-F]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Zone Id",
+                  "x-ui": {
+                    "advanced": true,
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                },
+                "zone_name": {
+                  "minLength": 1,
+                  "title": "Zone Name",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Cloudflare"
+                  }
+                }
+              },
+              "required": [
+                "zone_name"
+              ],
+              "title": "CloudflareEdgeConfig",
+              "type": "object"
+            },
+            "CloudflareRouteEdgeData": {
+              "additionalProperties": false,
+              "properties": {
+                "hostname": {
+                  "minLength": 1,
+                  "title": "Hostname",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "cloudflare_route",
+                  "default": "cloudflare_route",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "proxied": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Proxied",
+                  "x-ui": {
+                    "help": "Expected Cloudflare orange-cloud proxy state (unset preserves observed state).",
+                    "widget": "toggle"
+                  }
+                },
+                "record_type": {
+                  "default": "A",
+                  "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME"
+                  ],
+                  "title": "Record Type",
+                  "type": "string"
+                },
+                "target": {
+                  "minLength": 1,
+                  "title": "Target",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hostname",
+                "target"
+              ],
+              "title": "CloudflareRouteEdgeData",
               "type": "object"
             },
             "DependsOnEdgeData": {
@@ -29807,6 +32023,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
                       "ipmi_bmc": "#/$defs/IpmiBmcConfig",
@@ -29855,6 +32072,9 @@
                     },
                     {
                       "$ref": "#/$defs/T3EnvironmentConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareEdgeConfig"
                     }
                   ],
                   "title": "Config"
@@ -30617,6 +32837,7 @@
                   "discriminator": {
                     "mapping": {
                       "auth_policy": "#/$defs/AuthPolicyEdgeData",
+                      "cloudflare_route": "#/$defs/CloudflareRouteEdgeData",
                       "depends_on": "#/$defs/DependsOnEdgeData",
                       "dns_record": "#/$defs/DnsRecordEdgeData",
                       "ethernet": "#/$defs/EthernetEdgeData",
@@ -30651,6 +32872,9 @@
                     },
                     {
                       "$ref": "#/$defs/DependsOnEdgeData"
+                    },
+                    {
+                      "$ref": "#/$defs/CloudflareRouteEdgeData"
                     }
                   ],
                   "title": "Data"
@@ -30804,6 +33028,22 @@
                   "x-ui": {
                     "format": "code",
                     "group": "Network"
+                  }
+                },
+                "public_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Public Url",
+                  "x-ui": {
+                    "format": "url",
+                    "group": "Dashboard"
                   }
                 },
                 "zfs_pools": {
@@ -31875,7 +34115,8 @@
                     "wireguard_vpn",
                     "docker_stack",
                     "app_service",
-                    "t3_environment"
+                    "t3_environment",
+                    "cloudflare_edge"
                   ],
                   "title": "Node Kind",
                   "type": "string"
@@ -31944,7 +34185,8 @@
                     "auth_policy",
                     "wireguard_peer",
                     "hosts_workload",
-                    "depends_on"
+                    "depends_on",
+                    "cloudflare_route"
                   ],
                   "title": "Kind",
                   "type": "string"
@@ -32003,7 +34245,8 @@
                   "auth_policy",
                   "wireguard_peer",
                   "hosts_workload",
-                  "depends_on"
+                  "depends_on",
+                  "cloudflare_route"
                 ]
               },
               "title": "Edge Schemas",
@@ -32067,7 +34310,8 @@
                 "wireguard_vpn",
                 "docker_stack",
                 "app_service",
-                "t3_environment"
+                "t3_environment",
+                "cloudflare_edge"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -32136,7 +34380,8 @@
                 "auth_policy",
                 "wireguard_peer",
                 "hosts_workload",
-                "depends_on"
+                "depends_on",
+                "cloudflare_route"
               ],
               "title": "Kind",
               "type": "string"
@@ -32195,7 +34440,8 @@
               "auth_policy",
               "wireguard_peer",
               "hosts_workload",
-              "depends_on"
+              "depends_on",
+              "cloudflare_route"
             ]
           },
           "title": "Edge Schemas",

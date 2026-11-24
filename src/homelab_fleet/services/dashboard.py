@@ -13,6 +13,9 @@ from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
     CaddyProxyConfig,
+    CloudflareEdgeConfig,
+    CloudflareRouteEdgeData,
+    FleetNode,
     PiholeDnsConfig,
     TopologyGraph,
     TrueNasBladeConfig,
@@ -58,6 +61,7 @@ class ServiceCard(BaseModel):
     category: str
     host_label: str
     launch_url: str = Field(json_schema_extra=ui(format="url"))
+    public_url: str | None = Field(default=None, json_schema_extra=ui(format="url"))
     port: int | None = None
     status: CardStatus = Field(
         json_schema_extra=ui(
@@ -270,6 +274,38 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             return "unknown", "observed"
         return "unknown", "modeled"
 
+    @staticmethod
+    def _resolve_public_url(node: FleetNode, graph: TopologyGraph) -> str | None:
+        """Return explicit `public_url` or a proxied `cloudflare_route -> node` HTTPS URL (never guessed)."""
+        explicit = getattr(node.config, "public_url", None)
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        if node.lifecycle not in {"live", "planned"} or node.kind == "wireguard_vpn":
+            return None
+        if isinstance(node.config, AppServiceConfig) and node.config.protocol != "tcp":
+            return None
+        nodes = graph.node_map()
+        type_rank = {"A": 0, "AAAA": 1, "CNAME": 2}
+        candidates: list[tuple[int, int, str, str]] = []
+        for edge in graph.edges:
+            if edge.target_node != node.id or not isinstance(edge.data, CloudflareRouteEdgeData):
+                continue
+            if edge.data.proxied is not True:
+                continue
+            src = nodes.get(edge.source_node)
+            if (
+                src is None
+                or src.lifecycle not in {"live", "planned"}
+                or not isinstance(src.config, CloudflareEdgeConfig)
+            ):
+                continue
+            host = edge.data.hostname
+            candidates.append((type_rank.get(edge.data.record_type, 9), len(host), host.lower(), edge.id))
+        if not candidates:
+            return None
+        candidates.sort()
+        return f"https://{candidates[0][2]}"
+
     def _rebuild(self, graph: TopologyGraph) -> None:
         nodes = graph.node_map()
         self._prune_pending_transitions(set(nodes))
@@ -312,6 +348,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         category=cfg.category,
                         host_label=host.label if host else cfg.host_node_id,
                         launch_url=cfg.launch_url,
+                        public_url=self._resolve_public_url(node, graph),
                         port=cfg.port,
                         status=status,
                         status_source=source,
@@ -352,6 +389,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         category="Storage & Blades",
                         host_label=cfg.hostname,
                         launch_url=cfg.api_url,
+                        public_url=self._resolve_public_url(node, graph),
                         port=_url_port(cfg.api_url, default=443),
                         status=status,
                         status_source=source,
@@ -418,6 +456,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         category="Network & Core",
                         host_label=host.label if host else cfg.host_node_id,
                         launch_url=auth_url,
+                        public_url=self._resolve_public_url(node, graph),
                         port=auth_port,
                         status=status,
                         status_source=source,

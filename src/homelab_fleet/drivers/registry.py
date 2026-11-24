@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from homelab_fleet.drivers.brain import AppServiceDriver, AutheliaDriver, CaddyDriver, WireGuardDriver
+from homelab_fleet.drivers.cloudflare import CloudflareDriver
 from homelab_fleet.drivers.ipmi import IpmiBmcDriver
 from homelab_fleet.drivers.pihole import PiholeDriver
 from homelab_fleet.drivers.protocol import LiveDriverRegistry
@@ -11,7 +12,7 @@ from homelab_fleet.drivers.unifi import UniFiSwitchDriver
 
 
 def default_live_driver_registry() -> LiveDriverRegistry:
-    """Return the default Phase 2 live driver registry covering `.2`, `.3`, `.4/.5`, `.20`, and apps."""
+    """Return the default Phase 2 live driver registry covering `.2`, `.3`, `.4/.5`, `.19`, Cloudflare, and apps."""
     return LiveDriverRegistry(
         (
             PiholeDriver(),
@@ -22,5 +23,6 @@ def default_live_driver_registry() -> LiveDriverRegistry:
             AutheliaDriver(),
             WireGuardDriver(),
             AppServiceDriver(),
+            CloudflareDriver(),
         )
     )

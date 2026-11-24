@@ -924,6 +924,7 @@ async def test_truenas_blade_cloning_and_driver_edge_schema_catalog(tmp_path: Pa
         "wireguard_peer",
         "hosts_workload",
         "depends_on",
+        "cloudflare_route",
     }
 
     # Pure domain blade clone: clones custom ZFS pool + overrides from truenas-r1-c1 into r1-c2, r2-c1, r2-c2

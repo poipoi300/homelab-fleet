@@ -1121,6 +1121,8 @@ export interface components {
              * @enum {string}
              */
             protocol: "tcp" | "udp";
+            /** Public Url */
+            public_url?: string | null;
             /**
              * Runtime
              * @default external
@@ -1265,6 +1267,8 @@ export interface components {
              * @default 9091
              */
             port: number;
+            /** Public Url */
+            public_url?: string | null;
         };
         /** BladeBayCell */
         BladeBayCell: {
@@ -1449,6 +1453,39 @@ export interface components {
             source_node_id: string;
             /** Topology Hash */
             topology_hash: string;
+        };
+        /** CloudflareEdgeConfig */
+        CloudflareEdgeConfig: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "cloudflare_edge";
+            observer_api_secret?: components["schemas"]["SecretRef"] | null;
+            /** Zone Id */
+            zone_id?: string | null;
+            /** Zone Name */
+            zone_name: string;
+        };
+        /** CloudflareRouteEdgeData */
+        CloudflareRouteEdgeData: {
+            /** Hostname */
+            hostname: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "cloudflare_route";
+            /** Proxied */
+            proxied?: boolean | null;
+            /**
+             * Record Type
+             * @default A
+             * @enum {string}
+             */
+            record_type: "A" | "AAAA" | "CNAME";
+            /** Target */
+            target: string;
         };
         /** CreateDraftInput */
         CreateDraftInput: {
@@ -1653,7 +1690,7 @@ export interface components {
              * Node Kind
              * @enum {string}
              */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment";
+            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge";
             /** Sockets */
             sockets: components["schemas"]["SocketSpec"][];
             /**
@@ -1898,7 +1935,7 @@ export interface components {
         FleetNode: {
             canvas_pos?: components["schemas"]["CanvasPosition"];
             /** Config */
-            config: components["schemas"]["GatewayConfig"] | components["schemas"]["UniFiSwitchConfig"] | components["schemas"]["LinuxHostConfig"] | components["schemas"]["TrueNasBladeConfig"] | components["schemas"]["IpmiBmcConfig"] | components["schemas"]["PiholeDnsConfig"] | components["schemas"]["CaddyProxyConfig"] | components["schemas"]["AutheliaAuthConfig"] | components["schemas"]["WireGuardVpnConfig"] | components["schemas"]["DockerStackConfig"] | components["schemas"]["AppServiceConfig"] | components["schemas"]["T3EnvironmentConfig"];
+            config: components["schemas"]["GatewayConfig"] | components["schemas"]["UniFiSwitchConfig"] | components["schemas"]["LinuxHostConfig"] | components["schemas"]["TrueNasBladeConfig"] | components["schemas"]["IpmiBmcConfig"] | components["schemas"]["PiholeDnsConfig"] | components["schemas"]["CaddyProxyConfig"] | components["schemas"]["AutheliaAuthConfig"] | components["schemas"]["WireGuardVpnConfig"] | components["schemas"]["DockerStackConfig"] | components["schemas"]["AppServiceConfig"] | components["schemas"]["T3EnvironmentConfig"] | components["schemas"]["CloudflareEdgeConfig"];
             /**
              * Control Plane Role
              * @default workload
@@ -1975,7 +2012,7 @@ export interface components {
          */
         HardwareMixin: {
             /** Applies To */
-            applies_to: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment")[];
+            applies_to: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge")[];
             /**
              * Description
              * @default
@@ -2313,7 +2350,7 @@ export interface components {
              * Node Kind
              * @enum {string}
              */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment";
+            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge";
             /** Title */
             title: string;
             /** Values */
@@ -2355,7 +2392,7 @@ export interface components {
             /** Node Id */
             node_id: string;
             /** Node Kind */
-            node_kind: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment") | "rack";
+            node_kind: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge") | "rack";
             /**
              * Operation
              * @enum {string}
@@ -2547,7 +2584,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment";
+            kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge";
             /** Label */
             label: string;
             /**
@@ -2611,7 +2648,7 @@ export interface components {
              * Node Kind
              * @enum {string}
              */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment";
+            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge";
             /** Profile Id */
             profile_id: string;
             /** Provenance */
@@ -2735,6 +2772,8 @@ export interface components {
             node_id: string;
             /** Port */
             port: number | null;
+            /** Public Url */
+            public_url: string | null;
             /**
              * Runtime
              * @default service
@@ -2862,7 +2901,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "ethernet" | "manages_bmc" | "dns_record" | "http_upstream" | "auth_policy" | "wireguard_peer" | "hosts_workload" | "depends_on";
+            kind: "ethernet" | "manages_bmc" | "dns_record" | "http_upstream" | "auth_policy" | "wireguard_peer" | "hosts_workload" | "depends_on" | "cloudflare_route";
             /** Label */
             label: string;
             /**
@@ -3057,7 +3096,7 @@ export interface components {
          */
         TopologyEdge: {
             /** Data */
-            data: components["schemas"]["EthernetEdgeData"] | components["schemas"]["ManagesBmcEdgeData"] | components["schemas"]["DnsRecordEdgeData"] | components["schemas"]["HttpUpstreamEdgeData"] | components["schemas"]["AuthPolicyEdgeData"] | components["schemas"]["WireGuardPeerEdgeData"] | components["schemas"]["HostsWorkloadEdgeData"] | components["schemas"]["DependsOnEdgeData"];
+            data: components["schemas"]["EthernetEdgeData"] | components["schemas"]["ManagesBmcEdgeData"] | components["schemas"]["DnsRecordEdgeData"] | components["schemas"]["HttpUpstreamEdgeData"] | components["schemas"]["AuthPolicyEdgeData"] | components["schemas"]["WireGuardPeerEdgeData"] | components["schemas"]["HostsWorkloadEdgeData"] | components["schemas"]["DependsOnEdgeData"] | components["schemas"]["CloudflareRouteEdgeData"];
             /** Id */
             id: string;
             /** Source Node */
@@ -3125,6 +3164,8 @@ export interface components {
             kind: "truenas_blade";
             /** Management Ip */
             management_ip: string;
+            /** Public Url */
+            public_url?: string | null;
             /** Zfs Pools */
             zfs_pools?: string[];
         };

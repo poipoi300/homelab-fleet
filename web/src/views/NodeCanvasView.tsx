@@ -22,6 +22,7 @@ const EDGE_KINDS: readonly EdgeKind[] = [
   "wireguard_peer",
   "hosts_workload",
   "depends_on",
+  "cloudflare_route",
 ];
 
 const EDGE_LAYER: Record<EdgeKind, Exclude<LayerFilter, "all">> = {
@@ -29,6 +30,7 @@ const EDGE_LAYER: Record<EdgeKind, Exclude<LayerFilter, "all">> = {
   manages_bmc: "physical",
   dns_record: "network",
   wireguard_peer: "network",
+  cloudflare_route: "network",
   http_upstream: "apps",
   auth_policy: "apps",
   hosts_workload: "apps",
@@ -63,6 +65,13 @@ const DEFAULT_EDGE_DATA: Record<EdgeKind, Record<string, unknown>> = {
   wireguard_peer: { kind: "wireguard_peer", allowed_ips: ["10.8.0.10/32"], keepalive_s: 25 },
   hosts_workload: { kind: "hosts_workload", isolation: "native" },
   depends_on: { kind: "depends_on", hard: true },
+  cloudflare_route: {
+    kind: "cloudflare_route",
+    hostname: "app.example.com",
+    record_type: "A",
+    target: "93.184.216.34",
+    proxied: null,
+  },
 };
 
 const FALLBACK_EDGE_SCHEMAS: Record<EdgeKind, JsonSchema> = {
@@ -159,6 +168,16 @@ const FALLBACK_EDGE_SCHEMAS: Record<EdgeKind, JsonSchema> = {
       hard: { type: "boolean", default: true },
     },
   },
+  cloudflare_route: {
+    type: "object",
+    properties: {
+      kind: { const: "cloudflare_route", type: "string" },
+      hostname: { type: "string" },
+      record_type: { type: "string", enum: ["A", "AAAA", "CNAME"], default: "A" },
+      target: { type: "string" },
+      proxied: { anyOf: [{ type: "boolean" }, { type: "null" }], default: null },
+    },
+  },
 };
 
 const TRUENAS_OVERRIDE_SYNC_FIELDS = new Set([
@@ -166,6 +185,7 @@ const TRUENAS_OVERRIDE_SYNC_FIELDS = new Set([
   "custom_hostname",
   "management_ip",
   "api_url",
+  "public_url",
   "bmc_node_id",
   "zfs_pools",
 ]);
@@ -452,6 +472,7 @@ export function NodeCanvasView({
       wireguard_peer: ["peers", "wg-client"],
       hosts_workload: ["workloads", "hosted-on"],
       depends_on: ["depends", "dep-in"],
+      cloudflare_route: ["routes", "cloudflare-in"],
     };
     const [defaultSrc, defaultDst] = fallbackSockets[edgeKind];
     const source_socket = srcSocket ?? defaultSrc;
@@ -647,6 +668,9 @@ export function NodeCanvasView({
       if (data.kind === "hosts_workload") return `hosts:${data.isolation}`;
       if (data.kind === "manages_bmc") return `bmc:${data.channel}`;
       if (data.kind === "wireguard_peer") return data.allowed_ips[0] ?? "wireguard";
+      if (data.kind === "cloudflare_route") {
+        return `${data.record_type} ${data.hostname}${data.proxied ? " (CF)" : ""}`;
+      }
       return data.hard ? "depends:hard" : "depends:soft";
     };
     const pairBuckets = new Map<string, TopologyEdge[]>();

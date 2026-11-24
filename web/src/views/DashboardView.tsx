@@ -211,6 +211,11 @@ export function DashboardView({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((card) => {
             const safeHref = safeHttpUrl(card.launch_url);
+            const safePublicHref = card.public_url ? safeHttpUrl(card.public_url) : null;
+            const primaryHref = safeHref ?? safePublicHref;
+            const showDualLinks = Boolean(
+              safeHref && safePublicHref && safeHref !== safePublicHref,
+            );
             const cap = capabilitiesByNode.get(card.node_id);
             const isExpanded = expandedNodeId === card.node_id;
             const isBusyState = card.status === "starting" || card.status === "stopping";
@@ -249,9 +254,9 @@ export function DashboardView({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    {safeHref ? (
+                    {primaryHref ? (
                       <a
-                        href={safeHref}
+                        href={primaryHref}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)] hover:text-[var(--fleet-accent)]"
@@ -461,7 +466,28 @@ export function DashboardView({
                         </button>
                       )
                     ) : null}
-                    {safeHref ? (
+                    {showDualLinks && safeHref && safePublicHref ? (
+                      <>
+                        <a
+                          href={safeHref}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={`Open local address (${safeHref})`}
+                          className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-bg)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+                        >
+                          Local
+                        </a>
+                        <a
+                          href={safePublicHref}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={`Open public address (${safePublicHref})`}
+                          className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
+                        >
+                          Public
+                        </a>
+                      </>
+                    ) : safeHref ? (
                       <a
                         href={safeHref}
                         target="_blank"
@@ -469,6 +495,16 @@ export function DashboardView({
                         className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
                       >
                         Open
+                      </a>
+                    ) : safePublicHref ? (
+                      <a
+                        href={safePublicHref}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={`Open public address (${safePublicHref})`}
+                        className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700"
+                      >
+                        Public
                       </a>
                     ) : (
                       <span className="rounded-md border border-[var(--fleet-border)] px-2.5 py-1 text-xs text-[var(--fleet-muted)]">
