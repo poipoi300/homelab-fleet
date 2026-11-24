@@ -33602,6 +33602,236 @@
       {
         "confirm": false,
         "danger": false,
+        "description": "Return SQL-downsampled numeric telemetry series from metrics.sqlite without bloating Service.State.",
+        "id": "query-metrics",
+        "input_schema": {
+          "additionalProperties": false,
+          "description": "Query parameters for `inventory.query-metrics`.",
+          "properties": {
+            "max_points": {
+              "default": 120,
+              "maximum": 360,
+              "minimum": 10,
+              "title": "Max Points",
+              "type": "integer"
+            },
+            "metric": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Metric",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Node Id",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "window": {
+              "default": "1h",
+              "enum": [
+                "15m",
+                "1h",
+                "6h",
+                "24h"
+              ],
+              "title": "Window",
+              "type": "string",
+              "x-ui": {
+                "widget": "select"
+              }
+            }
+          },
+          "title": "MetricsQueryInput",
+          "type": "object"
+        },
+        "interactive_only": false,
+        "min_tier": "read_only",
+        "output_schema": {
+          "$defs": {
+            "MetricPoint": {
+              "additionalProperties": false,
+              "description": "One time-bucketed sample point returned to telemetry charts.",
+              "properties": {
+                "max_value": {
+                  "title": "Max Value",
+                  "type": "number"
+                },
+                "min_value": {
+                  "title": "Min Value",
+                  "type": "number"
+                },
+                "ts": {
+                  "title": "Ts",
+                  "type": "number"
+                },
+                "value": {
+                  "title": "Value",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "ts",
+                "value",
+                "min_value",
+                "max_value"
+              ],
+              "title": "MetricPoint",
+              "type": "object"
+            },
+            "MetricSeries": {
+              "additionalProperties": false,
+              "description": "Downsampled time-series with summary statistics and explicit gauge/counter metadata.",
+              "properties": {
+                "avg": {
+                  "title": "Avg",
+                  "type": "number"
+                },
+                "kind": {
+                  "enum": [
+                    "gauge",
+                    "counter"
+                  ],
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "label": {
+                  "title": "Label",
+                  "type": "string"
+                },
+                "last": {
+                  "title": "Last",
+                  "type": "number"
+                },
+                "max": {
+                  "title": "Max",
+                  "type": "number"
+                },
+                "metric": {
+                  "title": "Metric",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "min": {
+                  "title": "Min",
+                  "type": "number"
+                },
+                "node_id": {
+                  "title": "Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "points": {
+                  "items": {
+                    "$ref": "#/$defs/MetricPoint"
+                  },
+                  "title": "Points",
+                  "type": "array"
+                },
+                "sample_count": {
+                  "title": "Sample Count",
+                  "type": "integer"
+                },
+                "unit": {
+                  "title": "Unit",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node_id",
+                "metric",
+                "label",
+                "kind",
+                "unit",
+                "last",
+                "avg",
+                "min",
+                "max",
+                "sample_count"
+              ],
+              "title": "MetricSeries",
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Downsampled metrics payload returned by `inventory.query-metrics` (never stored in WS Service.State).",
+          "properties": {
+            "available_metrics": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Available Metrics",
+              "type": "array"
+            },
+            "available_nodes": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Available Nodes",
+              "type": "array"
+            },
+            "bucket_seconds": {
+              "title": "Bucket Seconds",
+              "type": "number"
+            },
+            "generated_at": {
+              "title": "Generated At",
+              "type": "number"
+            },
+            "series": {
+              "items": {
+                "$ref": "#/$defs/MetricSeries"
+              },
+              "title": "Series",
+              "type": "array"
+            },
+            "window": {
+              "enum": [
+                "15m",
+                "1h",
+                "6h",
+                "24h"
+              ],
+              "title": "Window",
+              "type": "string"
+            }
+          },
+          "required": [
+            "window",
+            "generated_at",
+            "bucket_seconds"
+          ],
+          "title": "MetricsQueryResult",
+          "type": "object"
+        },
+        "query": true,
+        "title": "Query time-series metrics"
+      },
+      {
+        "confirm": false,
+        "danger": false,
         "description": "Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots.",
         "id": "scan",
         "input_schema": {
@@ -33820,6 +34050,15 @@
     "config_schema": {
       "additionalProperties": false,
       "properties": {
+        "enable_background_polling": {
+          "default": true,
+          "title": "Enable Background Polling",
+          "type": "boolean",
+          "x-ui": {
+            "help": "Periodically sample live host and driver telemetry into metrics.sqlite while serving.",
+            "widget": "toggle"
+          }
+        },
         "enable_remote_probes": {
           "default": false,
           "title": "Enable Remote Probes",
@@ -33847,6 +34086,17 @@
           "x-ui": {
             "format": "code",
             "help": "Topology node ID representing this local machine."
+          }
+        },
+        "poll_interval_s": {
+          "default": 30,
+          "maximum": 3600,
+          "minimum": 10,
+          "title": "Poll Interval S",
+          "type": "integer",
+          "x-ui": {
+            "help": "Base sampling interval for local host, apps, and Pi-hole (TrueNAS/IPMI poll at 2x, Cloudflare at 10x).",
+            "unit": "s"
           }
         }
       },

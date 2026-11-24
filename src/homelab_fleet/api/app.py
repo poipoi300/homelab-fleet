@@ -16,7 +16,7 @@ import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, create_model
 from pydantic.json_schema import models_json_schema
@@ -30,9 +30,11 @@ from homelab_fleet.api.access import (
 )
 from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
+from homelab_fleet.core.metrics_db import DEFAULT_RETENTION_S, format_prometheus_text
 from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, Service
 from homelab_fleet.domain.secrets import scrub_loc_segment, scrub_secrets_in_text
+from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.profiles import EnrollmentRedeemResult, ProfilesService, RedeemEnrollmentInput
 
 _MAX_ENROLL_BODY_BYTES = 16 * 1024
@@ -480,7 +482,7 @@ def create_app(
                         outcome="denied:429",
                     )
                 return JSONResponse(status_code=429, content={"detail": "too many enrollment attempts; retry later"})
-        if path == "/api/services" or path.startswith("/api/services/"):
+        if path in {"/api/services", "/metrics"} or path.startswith("/api/services/"):
             client_host = request.client.host if request.client else None
             try:
                 resolve_http_identity(
@@ -515,6 +517,22 @@ def create_app(
         if not ready.is_set():
             raise HTTPException(status_code=503, detail="starting")
         return Health(services=len(runtime.services))
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics(http_request: Request) -> PlainTextResponse:
+        client_host = http_request.client.host if http_request.client else None
+        resolve_http_identity(http_request.headers, client_host, proxy_set, allow_local_operator=allow_local_operator)
+        if not ready.is_set():
+            raise HTTPException(status_code=503, detail="starting")
+        inv = runtime.services.get("inventory")
+        slowest_s = max(300.0, float(inv.config.poll_interval_s) * 10.0) if isinstance(inv, InventoryService) else 300.0
+        max_age_s = min(DEFAULT_RETENTION_S, max(600.0, 3.0 * slowest_s))
+        samples = await runtime.metrics_db.latest_samples(max_age_s=max_age_s)
+        return PlainTextResponse(
+            format_prometheus_text(samples),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/enroll", response_model=EnrollmentRedeemResult, operation_id="enroll_node", tags=["profiles"])
     async def enroll_node(http_request: Request, request: RedeemEnrollmentInput) -> EnrollmentRedeemResult:

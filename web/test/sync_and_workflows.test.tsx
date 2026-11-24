@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  waitForElementToBeRemoved,
+} from "@testing-library/react";
 import { App } from "@/App";
 import {
   callServiceAction,
@@ -1205,9 +1213,11 @@ describe("WebSocket sync, concurrent saves, and workflow resilience", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create Draft" }));
     await waitFor(() => expect(screen.getByText("Draft ghost-draft")).toBeTruthy());
     // Bounded reconciliation fetch confirms server lacks ghost-draft -> disappears cleanly!
-    await waitFor(() => expect(screen.queryByText("Draft ghost-draft")).toBeNull(), {
-      timeout: 1500,
-    });
+    if (screen.queryByText("Draft ghost-draft")) {
+      await waitForElementToBeRemoved(() => screen.queryByText("Draft ghost-draft"), {
+        timeout: 1500,
+      });
+    }
 
     // Simulate keep-draft, mint approval, switch to Node Canvas and back -> approval receipt persists!
     fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));

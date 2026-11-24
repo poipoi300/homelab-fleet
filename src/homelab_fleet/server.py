@@ -29,6 +29,7 @@ def build_runtime(
     *,
     driver_registry: LiveDriverRegistry | None = None,
     driver_context: DriverContext | None = None,
+    enable_background_sampler: bool = False,
 ) -> Runtime:
     """Assemble the full set of self-describing services without opening I/O yet."""
     runtime = Runtime(paths or DataPaths.default())
@@ -36,7 +37,13 @@ def build_runtime(
     ctx = driver_context if driver_context is not None else DriverContext()
     topology = TopologyService(runtime)
     rack = RackService(runtime, topology)
-    inventory = InventoryService(runtime, topology, driver_registry=registry, driver_context=ctx)
+    inventory = InventoryService(
+        runtime,
+        topology,
+        driver_registry=registry,
+        driver_context=ctx,
+        enable_background_sampler=enable_background_sampler,
+    )
     profiles = ProfilesService(runtime, topology)
     planner = PlannerService(
         runtime,
@@ -72,9 +79,10 @@ def build_app(
     allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
     trusted_proxies: Iterable[str] = (),
     allow_local_operator: bool = True,
+    enable_background_sampler: bool = False,
 ) -> FastAPI:
     """Construct the FastAPI app ready for uvicorn or OpenAPI export."""
-    runtime = build_runtime(paths)
+    runtime = build_runtime(paths, enable_background_sampler=enable_background_sampler)
     return create_app(
         runtime,
         static_dir=static_dir if static_dir is not None else default_static_dir(),

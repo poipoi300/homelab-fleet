@@ -35,6 +35,10 @@ export type CloneBladeResult = components["schemas"]["CloneBladeResult"];
 export type Done = components["schemas"]["Done"];
 export type InventoryState = components["schemas"]["InventoryState"];
 export type NodeObservation = components["schemas"]["NodeObservation"];
+export type MetricPoint = components["schemas"]["MetricPoint"];
+export type MetricSeries = components["schemas"]["MetricSeries"];
+export type MetricsQueryResult = components["schemas"]["MetricsQueryResult"];
+export type MetricWindow = MetricsQueryResult["window"];
 export type AuditEntry = components["schemas"]["AuditEntry"];
 export type AuditState = components["schemas"]["AuditState"];
 

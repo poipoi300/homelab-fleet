@@ -151,7 +151,7 @@ The palette is restrained and dual-theme first, pairing near-black zinc surfaces
 **Character:** Familiar, disciplined, zero-latency system typography sized on a tight fixed rem scale so dense infrastructure tables, rack slots, and field diffs stay calm and scannable at desktop and mobile DPIs.
 
 ### Hierarchy
-- **Headline** (600, 1.25rem / 20px, 1.4 line-height, -0.015em tracking): Top-of-view page titles (`Services`, `Physical Rack Map`, `Node Canvas`, `Plan & Apply`, `Profiles, Mixins & USB Provisioning`).
+- **Headline** (600, 1.25rem / 20px, 1.4 line-height, -0.015em tracking): Top-of-view page titles (`Services`, `Metrics`, `Physical Rack Map`, `Node Canvas`, `Plan & Apply`, `Profiles, Mixins & USB Provisioning`).
 - **Title** (600, 1rem / 16px, 1.4 line-height): Rack container headings and primary card titles.
 - **Section Heading** (600, 0.875rem / 14px, 1.4 line-height): Inspector titles, staged draft lists, and panel headers.
 - **Body** (400, 0.875rem / 14px, 1.5 line-height, `text-wrap: pretty`): Short operational subtitles, help text, and empty-state guidance constrained to readable prose widths (`max-w-prose`).
@@ -214,9 +214,10 @@ Every interactive component ships complete default, hover, `:focus-visible`, act
 ### Navigation
 - **Style:** Top utility bar with Menu toggle (`[` shortcut), workspace slug, live/reconnecting pill, and theme switcher; collapsible left navigation rail highlighting active view with `aria-current="page"` and neutral tinted active pill.
 
-### Node Canvas & Rack Faceplate
-- **Node Canvas:** Zoomable (`Fit`, `75%`, `100%`) topology stage with layer lenses (`all`, `physical`, `network`, `apps`), collision-avoiding cubic Bezier edge labels, 20px grid-snapped drag-and-drop node repositioning on active drafts, and interactive socket-to-socket click-to-wire pills (`out:*` -> highlighted compatible `in:*`) paired with a schema-driven edge inspector.
-- **Rack Faceplate:** Semantic ARIA lists (`role="list"`) for U-units, blade chassis grids (`truenas-r{row}-c{col}` with dashed borders for planned bays and emerald borders for live blades), and responsive 24-port UniFi switch port grids.
+### Node Canvas, Rack Faceplate & Telemetry
+- **Node Canvas:** Zoomable (`Fit`, `75%`, `100%`) topology stage with layer lenses (`all`, `physical`, `network`, `apps`), collision-avoiding cubic Bezier edge labels, 20px grid-snapped drag-and-drop node repositioning on active drafts, and interactive socket-to-socket click-to-wire pills (`out:*` -> highlighted compatible `in:*`) paired with a schema-driven edge inspector (including `cloudflare_route` public DNS edges).
+- **Rack Faceplate:** Semantic ARIA lists (`role="list"`) for U-units, blade chassis grids (`truenas-r{row}-c{col}` with dashed borders for planned bays and emerald borders for live blades), and responsive 24-port UniFi switch port grids annotating shared host+BMC NC-SI links (`+ BMC (shared)` / `+ BMC (failover)`).
+- **Metrics & Sparklines:** Responsive `1 -> 2` column Grafana-style SVG panels in `MetricsView` (`15m`/`1h`/`6h`/`24h` windows, node and metric filters, dashed horizontal gridlines, Y-axis units, hover crosshair readout, and `.figures` `Last / Avg / Min / Max` summary strip backed by `metrics.sqlite` and `GET /metrics`), plus restrained inline sparklines, dual `Local` / `Public` launch buttons, and an expandable inline `Capabilities` drawer on `DashboardView` service cards.
 
 ## Do's and Don'ts
 

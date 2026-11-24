@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import platform
 import re
 import socket
+import threading
 import time
 import tomllib
 from collections.abc import Iterable
@@ -223,10 +225,61 @@ def driver_catalog() -> list[DriverDescriptor]:
     return catalog
 
 
+_CPU_LOCK = threading.Lock()
+_LAST_CPU_TIMES: Any = None
+_LAST_CPU_MONOTONIC: float = 0.0
+_LAST_CPU_PCT: float = 0.0
+_CPU_MIN_DELTA_S = 0.05
+_CPU_MAX_AGE_S = 120.0
+
+
+def _cpu_total(times: Any) -> float:
+    total = sum(float(v) for v in times)
+    # On Linux psutil, user/nice already include guest/guest_nice; subtract to avoid double-counting KVM guests.
+    total -= float(getattr(times, "guest", 0.0))
+    total -= float(getattr(times, "guest_nice", 0.0))
+    return total
+
+
+def _compute_cpu_percent(t0: Any, t1: Any) -> float | None:
+    total = _cpu_total(t1) - _cpu_total(t0)
+    if total <= 0.0:
+        return None
+    idle0 = float(getattr(t0, "idle", 0.0)) + float(getattr(t0, "iowait", 0.0))
+    idle1 = float(getattr(t1, "idle", 0.0)) + float(getattr(t1, "iowait", 0.0))
+    busy = max(0.0, total - max(0.0, idle1 - idle0))
+    return round(min(100.0, max(0.0, (busy / total) * 100.0)), 1)
+
+
+def _sample_cpu_percent() -> float:
+    """Thread-safe host CPU utilization computed from a shared `psutil.cpu_times()` baseline."""
+    global _LAST_CPU_TIMES, _LAST_CPU_MONOTONIC, _LAST_CPU_PCT
+    with _CPU_LOCK:
+        now = time.monotonic()
+        t_now = psutil.cpu_times()
+        if _LAST_CPU_TIMES is None or (now - _LAST_CPU_MONOTONIC) > _CPU_MAX_AGE_S:
+            time.sleep(_CPU_MIN_DELTA_S)
+            t_after = psutil.cpu_times()
+            pct = _compute_cpu_percent(t_now, t_after)
+            _LAST_CPU_TIMES = t_after
+            _LAST_CPU_MONOTONIC = time.monotonic()
+            if pct is not None:
+                _LAST_CPU_PCT = pct
+            return _LAST_CPU_PCT
+        if (now - _LAST_CPU_MONOTONIC) < _CPU_MIN_DELTA_S:
+            return _LAST_CPU_PCT
+        pct = _compute_cpu_percent(_LAST_CPU_TIMES, t_now)
+        _LAST_CPU_TIMES = t_now
+        _LAST_CPU_MONOTONIC = now
+        if pct is not None:
+            _LAST_CPU_PCT = pct
+        return _LAST_CPU_PCT
+
+
 def observe_local_host(node_id: str) -> NodeObservation:
-    """Sample live local CPU, memory, and OS metadata via psutil (cross-platform, read-only)."""
+    """Sample live local CPU, memory, disk, load, and OS metadata via psutil (cross-platform, read-only)."""
     mem = psutil.virtual_memory()
-    cpu_pct = psutil.cpu_percent(interval=None)
+    cpu_pct = _sample_cpu_percent()
     metrics: dict[str, JsonValue] = {
         "hostname": socket.gethostname(),
         "os": platform.system(),
@@ -236,6 +289,12 @@ def observe_local_host(node_id: str) -> NodeObservation:
         "ram_total_bytes": int(mem.total),
         "ram_percent": round(mem.percent, 1),
     }
+    with contextlib.suppress(OSError):
+        metrics["disk_percent"] = round(psutil.disk_usage("/").percent, 1)
+    getloadavg = getattr(os, "getloadavg", None)
+    if callable(getloadavg):
+        with contextlib.suppress(OSError):
+            metrics["load_1m"] = round(float(getloadavg()[0]), 2)
     listening: set[int] = set()
     try:
         for conn in psutil.net_connections(kind="inet"):

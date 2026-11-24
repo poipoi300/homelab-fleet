@@ -28,6 +28,10 @@ class DataPaths:
         return self.root / "fleet.sqlite"
 
     @property
+    def metrics_database(self) -> Path:
+        return self.root / "metrics.sqlite"
+
+    @property
     def bundles_dir(self) -> Path:
         return self.root / "bundles"
 

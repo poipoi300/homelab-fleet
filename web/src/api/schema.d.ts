@@ -398,6 +398,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/inventory/actions/query-metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query time-series metrics
+         * @description Return SQL-downsampled numeric telemetry series from metrics.sqlite without bloating Service.State.
+         */
+        post: operations["inventory_query_metrics"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/inventory/actions/scan": {
         parameters: {
             query?: never;
@@ -2103,6 +2123,11 @@ export interface components {
         /** InventoryConfig */
         InventoryConfig: {
             /**
+             * Enable Background Polling
+             * @default true
+             */
+            enable_background_polling: boolean;
+            /**
              * Enable Remote Probes
              * @default false
              */
@@ -2114,6 +2139,11 @@ export interface components {
              * @default workstation-1
              */
             local_host_node_id: string;
+            /**
+             * Poll Interval S
+             * @default 30
+             */
+            poll_interval_s: number;
         };
         /** InventoryState */
         InventoryState: {
@@ -2291,6 +2321,93 @@ export interface components {
              * @enum {string}
              */
             kind: "manages_bmc";
+        };
+        /**
+         * MetricPoint
+         * @description One time-bucketed sample point returned to telemetry charts.
+         */
+        MetricPoint: {
+            /** Max Value */
+            max_value: number;
+            /** Min Value */
+            min_value: number;
+            /** Ts */
+            ts: number;
+            /** Value */
+            value: number;
+        };
+        /**
+         * MetricSeries
+         * @description Downsampled time-series with summary statistics and explicit gauge/counter metadata.
+         */
+        MetricSeries: {
+            /** Avg */
+            avg: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "gauge" | "counter";
+            /** Label */
+            label: string;
+            /** Last */
+            last: number;
+            /** Max */
+            max: number;
+            /** Metric */
+            metric: string;
+            /** Min */
+            min: number;
+            /** Node Id */
+            node_id: string;
+            /** Points */
+            points: components["schemas"]["MetricPoint"][];
+            /** Sample Count */
+            sample_count: number;
+            /** Unit */
+            unit: string;
+        };
+        /**
+         * MetricsQueryInput
+         * @description Query parameters for `inventory.query-metrics`.
+         */
+        MetricsQueryInput: {
+            /**
+             * Max Points
+             * @default 120
+             */
+            max_points: number;
+            /** Metric */
+            metric?: string | null;
+            /** Node Id */
+            node_id?: string | null;
+            /**
+             * Window
+             * @default 1h
+             * @enum {string}
+             */
+            window: "15m" | "1h" | "6h" | "24h";
+        };
+        /**
+         * MetricsQueryResult
+         * @description Downsampled metrics payload returned by `inventory.query-metrics` (never stored in WS Service.State).
+         */
+        MetricsQueryResult: {
+            /** Available Metrics */
+            available_metrics: string[];
+            /** Available Nodes */
+            available_nodes: string[];
+            /** Bucket Seconds */
+            bucket_seconds: number;
+            /** Generated At */
+            generated_at: number;
+            /** Series */
+            series: components["schemas"]["MetricSeries"][];
+            /**
+             * Window
+             * @enum {string}
+             */
+            window: "15m" | "1h" | "6h" | "24h";
         };
         /** MintApprovalInput */
         MintApprovalInput: {
@@ -4008,6 +4125,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InventoryState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    inventory_query_metrics: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MetricsQueryInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetricsQueryResult"];
                 };
             };
             /** @description Validation Error */

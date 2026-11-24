@@ -1,4 +1,5 @@
 import {
+  Activity,
   GitBranch,
   Layers,
   LayoutGrid,
@@ -11,7 +12,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type ApplyResult,
   type ApprovalReceipt,
@@ -33,6 +34,8 @@ import {
   fetchServiceConfig,
   fetchServiceState,
   type HardwareMixin,
+  type MetricsQueryResult,
+  type MetricWindow,
   type NodeProfile,
   type ProvisioningBundle,
   type ResolvedProfile,
@@ -46,16 +49,26 @@ import {
 import type { JsonSchema } from "./schema/schema";
 import { AuditView } from "./views/AuditView";
 import { DashboardView } from "./views/DashboardView";
+import { MetricsView } from "./views/MetricsView";
 import { NodeCanvasView } from "./views/NodeCanvasView";
 import { PlanView } from "./views/PlanView";
 import { ProfilesView } from "./views/ProfilesView";
 import { RackMapView } from "./views/RackMapView";
 import { SettingsView } from "./views/SettingsView";
 
-export type ViewId = "dashboard" | "rack" | "canvas" | "plan" | "profiles" | "audit" | "settings";
+export type ViewId =
+  | "dashboard"
+  | "metrics"
+  | "rack"
+  | "canvas"
+  | "plan"
+  | "profiles"
+  | "audit"
+  | "settings";
 
 const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutGrid }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutGrid },
+  { id: "metrics", label: "Metrics", icon: Activity },
   { id: "rack", label: "Rack Map", icon: Server },
   { id: "canvas", label: "Node Canvas", icon: Network },
   { id: "plan", label: "Plan & Apply", icon: GitBranch },
@@ -142,6 +155,15 @@ export function App({
   const descriptorsRef = useRef<ServiceDescriptor[]>(initialDescriptors);
   const [configs, setConfigs] = useState<Record<string, Record<string, unknown>>>(initialConfigs);
   const [error, setError] = useState<string | null>(null);
+  const queryMetrics = useCallback(
+    async (params: {
+      window: MetricWindow;
+      node_id?: string;
+      metric?: string;
+      max_points?: number;
+    }) => await callServiceAction<MetricsQueryResult>("inventory", "query-metrics", params),
+    [],
+  );
 
   useEffect(() => {
     descriptorsRef.current = descriptors;
@@ -640,6 +662,7 @@ export function App({
               cards={dashboardState.cards ?? []}
               categories={dashboardState.categories ?? []}
               capabilities={capabilitiesState.services ?? []}
+              onQueryMetrics={disableLiveFetch ? undefined : queryMetrics}
               onToggle={(nodeId, enabled) => {
                 setError(null);
                 void callServiceAction("dashboard", "toggle-service", {
@@ -685,6 +708,7 @@ export function App({
               onOpenPlan={() => setActiveView("plan")}
             />
           ) : null}
+          {activeView === "metrics" ? <MetricsView onQueryMetrics={queryMetrics} /> : null}
           {activeView === "rack" ? (
             <RackMapView
               snapshot={rackState}

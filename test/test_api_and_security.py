@@ -519,6 +519,7 @@ def test_api_origin_guard_422_redaction_wg_uniqueness_and_decommission_revoke(tm
         )
         assert b_c2.status_code == 200
         tok_c2 = json.loads(b_c2.json()["files"]["enrollment.json"])["one_time_token"]
+        assert tok_c2.startswith("enr_tok_") and len(tok_c2.removeprefix("enr_tok_")) == 64
 
         b_r2c1 = client.post(
             "/api/services/profiles/actions/build-usb-bundle",

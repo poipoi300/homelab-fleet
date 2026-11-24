@@ -669,7 +669,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
                 )
         now = time.time()
         token_id = f"enr-{secrets.token_hex(8)}"
-        raw_token = f"enr_tok_{secrets.token_urlsafe(32)}"
+        raw_token = f"enr_tok_{secrets.token_hex(32)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         expires_at = now + self.config.enrollment_ttl_s
         try:

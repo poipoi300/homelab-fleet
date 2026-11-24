@@ -363,6 +363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             allowed_hosts=allowed,
             trusted_proxies=args.trusted_proxy,
             allow_local_operator=not args.no_local_operator,
+            enable_background_sampler=True,
         )
         # Preserve the real TCP peer address so fail-closed trusted_proxies / OriginGuard cannot be bypassed.
         uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)

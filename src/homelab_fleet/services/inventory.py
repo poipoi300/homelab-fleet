@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from homelab_fleet.core.metrics_db import (
+    MetricsQueryInput,
+    MetricsQueryResult,
+    extract_numeric_metrics,
+)
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error
 from homelab_fleet.domain.topology import (
@@ -55,6 +60,24 @@ class InventoryConfig(BaseModel):
         json_schema_extra=ui(
             widget="toggle",
             help="Probe live remote nodes (TrueNAS, Pi-hole, UniFi, IPMI, Caddy, WireGuard, apps) during scans.",
+        ),
+    )
+    enable_background_polling: bool = Field(
+        default=True,
+        json_schema_extra=ui(
+            widget="toggle",
+            help="Periodically sample live host and driver telemetry into metrics.sqlite while serving.",
+        ),
+    )
+    poll_interval_s: int = Field(
+        default=30,
+        ge=10,
+        le=3600,
+        json_schema_extra=ui(
+            unit="s",
+            help=(
+                "Base sampling interval for local host, apps, and Pi-hole (TrueNAS/IPMI poll at 2x, Cloudflare at 10x)."
+            ),
         ),
     )
 
@@ -116,12 +139,17 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         *,
         driver_registry: LiveDriverRegistry | None = None,
         driver_context: DriverContext | None = None,
+        enable_background_sampler: bool = False,
     ) -> None:
         super().__init__(runtime)
         self._topology = topology
         self._drivers = driver_registry
         self._driver_ctx = driver_context or DriverContext()
+        self._enable_background_sampler = enable_background_sampler
         self._listeners: list[ObservationListener] = []
+        self._sampler_task: asyncio.Task[None] | None = None
+        self._last_node_poll: dict[str, float] = {}
+        self._last_prune_at: float = 0.0
 
     def listen(self, callback: ObservationListener) -> None:
         self._listeners.append(callback)
@@ -130,12 +158,37 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         for callback in self._listeners:
             callback(obs)
 
-    async def _probe_live_nodes(self) -> tuple[dict[str, NodeObservation], list[str], set[str]]:
+    def _interval_for_kind(self, node_kind: str) -> float:
+        base = float(self.config.poll_interval_s)
+        if node_kind == "cloudflare_edge":
+            return max(300.0, base * 10.0)
+        if node_kind in {"truenas_blade", "ipmi_bmc", "unifi_switch"}:
+            return max(60.0, base * 2.0)
+        return base
+
+    async def _record_observations(self, observations: Iterable[NodeObservation]) -> None:
+        rows: list[tuple[str, str, float, float]] = []
+        for obs in observations:
+            for metric_name, value in extract_numeric_metrics(obs.metrics, status=obs.status):
+                rows.append((obs.node_id, metric_name, obs.observed_at, value))
+        if rows:
+            try:
+                await self.runtime.metrics_db.record_batch(rows)
+            except Exception:
+                self.runtime.log.exception("failed to persist telemetry samples to metrics.sqlite")
+
+    async def _probe_live_nodes(
+        self,
+        *,
+        due_only: bool = False,
+        mono_now: float | None = None,
+    ) -> tuple[dict[str, NodeObservation], list[str], set[str]]:
         if self._drivers is None:
             return {}, [], set()
         await self._topology.reload_from_db()
         graph = self._topology.committed
         valid_ids = {node.id for node in graph.nodes}
+        current_mono = time.monotonic() if mono_now is None else mono_now
         targets: list[tuple[str, asyncio.Task[NodeObservation]]] = []
         for node in graph.nodes:
             if node.lifecycle != "live" or node.id == self.config.local_host_node_id:
@@ -143,6 +196,11 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             driver = self._drivers.get(node.kind)
             if driver is None:
                 continue
+            if due_only:
+                last_polled = self._last_node_poll.get(node.id)
+                if last_polled is not None and (current_mono - last_polled) < self._interval_for_kind(node.kind):
+                    continue
+            self._last_node_poll[node.id] = current_mono
             targets.append((node.id, asyncio.create_task(driver.observe(node, graph, self._driver_ctx))))
         if not targets:
             return {}, [], valid_ids
@@ -157,9 +215,76 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 warnings.append(f"probe failed for {node_id}: {type(item).__name__}")
         return observed, warnings, valid_ids
 
+    async def _sample_once(self) -> None:
+        """One background sampling tick calling internal observers directly (no audit spam)."""
+        now = time.time()
+        mono_now = time.monotonic()
+        obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+        batch: list[NodeObservation] = [obs]
+        remote_obs: dict[str, NodeObservation] = {}
+        valid_ids: set[str] = set()
+        if self.config.enable_remote_probes:
+            remote_obs, _warnings, valid_ids = await self._probe_live_nodes(due_only=True, mono_now=mono_now)
+            batch.extend(remote_obs.values())
+        await self._record_observations(batch)
+        # Snapshot state AFTER awaits so concurrent scan()/probe_fleet() observations are preserved.
+        merged: dict[str, NodeObservation] = dict(self.state.node_observations)
+        if valid_ids:
+            merged = {k: v for k, v in merged.items() if k in valid_ids or k == obs.node_id}
+        merged[obs.node_id] = obs
+        merged.update(remote_obs)
+        self.set_state(
+            self.state.model_copy(
+                update={
+                    "local_observation": obs,
+                    "node_observations": merged,
+                    "last_scanned_at": now,
+                }
+            )
+        )
+        self._notify(obs)
+        if mono_now - self._last_prune_at >= 600.0:
+            try:
+                await self.runtime.metrics_db.prune(now)
+                self._last_prune_at = mono_now
+            except Exception:
+                self.runtime.log.exception("failed to prune metrics.sqlite")
+
+    async def _sampler_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(float(self.config.poll_interval_s))
+                try:
+                    await self._sample_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.runtime.log.exception("background telemetry sampling tick failed")
+        except asyncio.CancelledError:
+            return
+
+    def _start_sampler_if_enabled(self) -> None:
+        if self._enable_background_sampler and self.config.enable_background_polling and self._sampler_task is None:
+            self._sampler_task = asyncio.create_task(self._sampler_loop())
+
+    async def _stop_sampler(self) -> None:
+        task = self._sampler_task
+        self._sampler_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+
     @override
     async def start(self) -> None:
         obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+        if self._enable_background_sampler:
+            await self._record_observations([obs])
+        self._last_prune_at = time.monotonic()
         self.set_state(
             InventoryState(
                 local_observation=obs,
@@ -169,11 +294,18 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             )
         )
         self._notify(obs)
+        self._start_sampler_if_enabled()
+
+    @override
+    async def stop(self) -> None:
+        await self._stop_sampler()
 
     @override
     async def on_config_changed(self, previous: InventoryConfig) -> None:
         if previous.local_host_node_id != self.config.local_host_node_id:
             obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+            if self._enable_background_sampler:
+                await self._record_observations([obs])
             merged = {k: v for k, v in self.state.node_observations.items() if k != previous.local_host_node_id}
             merged[obs.node_id] = obs
             self.set_state(
@@ -182,6 +314,12 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 )
             )
             self._notify(obs)
+        if (
+            previous.enable_background_polling != self.config.enable_background_polling
+            or previous.poll_interval_s != self.config.poll_interval_s
+        ):
+            await self._stop_sampler()
+            self._start_sampler_if_enabled()
 
     @action(title="Scan local host & forge projects", min_tier="plan_only")
     async def scan(self, _request: NoInput) -> InventoryState:
@@ -199,11 +337,14 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         )
         observations: dict[str, NodeObservation] = dict(self.state.node_observations)
         observations[obs.node_id] = obs
+        recorded: list[NodeObservation] = [obs]
         if self.config.enable_remote_probes:
             remote_obs, probe_warnings, valid_ids = await self._probe_live_nodes()
             observations = {k: v for k, v in observations.items() if k in valid_ids or k == obs.node_id}
             observations.update(remote_obs)
+            recorded.extend(remote_obs.values())
             scan_warnings.extend(probe_warnings)
+        await self._record_observations(recorded)
         state = InventoryState(
             local_observation=obs,
             node_observations=observations,
@@ -219,6 +360,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     async def probe_fleet(self, _request: NoInput) -> InventoryState:
         """Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps)."""
         remote, probe_warnings, valid_ids = await self._probe_live_nodes()
+        await self._record_observations(remote.values())
         merged = {
             k: v
             for k, v in self.state.node_observations.items()
@@ -234,6 +376,15 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         )
         self.set_state(state)
         return state
+
+    @action(
+        title="Query time-series metrics",
+        query=True,
+        min_tier="read_only",
+    )
+    async def query_metrics(self, request: MetricsQueryInput) -> MetricsQueryResult:
+        """Return SQL-downsampled numeric telemetry series from metrics.sqlite without bloating Service.State."""
+        return await self.runtime.metrics_db.query_series(request)
 
     @action(title="Import discovered services into draft", min_tier="plan_only")
     async def import_to_draft(self, request: ImportDiscoveredInput) -> Draft:

@@ -1,8 +1,11 @@
 import { ExternalLink, Power, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   type Draft,
   type ManagedServiceCapabilities,
+  type MetricSeries,
+  type MetricsQueryResult,
+  type MetricWindow,
   type ServiceCard,
   type StepOutcome,
   safeHttpUrl,
@@ -10,6 +13,19 @@ import {
 import { SchemaForm } from "@/schema/SchemaForm";
 import { StatusBadge } from "@/schema/SchemaView";
 import type { JsonSchema, Tone } from "@/schema/schema";
+import { MetricSparkline } from "@/views/MetricsView";
+
+const SPARKLINE_PRIORITY = [
+  "dns_latency_ms",
+  "latency_ms",
+  "cpu_percent",
+  "ram_percent",
+  "max_temp_c",
+  "power_watts",
+  "pools_online",
+  "drift_count",
+  "up",
+];
 
 const STATUS_TONE = {
   online: "good",
@@ -34,6 +50,8 @@ export function DashboardView({
   cards,
   categories,
   capabilities = [],
+  metricSeries,
+  onQueryMetrics,
   onToggle,
   onProbeFleet,
   onStagePin,
@@ -44,6 +62,11 @@ export function DashboardView({
   cards: ServiceCard[];
   categories: string[];
   capabilities?: ManagedServiceCapabilities[];
+  metricSeries?: MetricSeries[];
+  onQueryMetrics?: (params: {
+    window: MetricWindow;
+    max_points?: number;
+  }) => Promise<MetricsQueryResult>;
   onToggle: (nodeId: string, enabled: boolean) => void;
   onProbeFleet?: () => Promise<void>;
   onStagePin?: (nodeId: string, contractId: string) => Promise<Draft>;
@@ -59,11 +82,60 @@ export function DashboardView({
   const [probing, setProbing] = useState(false);
   const [probeStatus, setProbeStatus] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [fetchedSeries, setFetchedSeries] = useState<MetricSeries[]>([]);
+  const [fetchedBucketSeconds, setFetchedBucketSeconds] = useState<number>(60);
   const [expandedNodeId, setExpandedNodeId] = useState<string | null>(null);
   const [exposureValues, setExposureValues] = useState<Record<string, Record<string, unknown>>>({});
   const [capBusy, setCapBusy] = useState<string | null>(null);
   const [capStatus, setCapStatus] = useState<{ message: string; hasDraft?: boolean } | null>(null);
   const [capError, setCapError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (metricSeries !== undefined || !onQueryMetrics) return;
+    let cancelled = false;
+    const refreshSparklines = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void onQueryMetrics({ window: "1h", max_points: 36 })
+        .then((res) => {
+          if (!cancelled) {
+            setFetchedSeries(res.series ?? []);
+            if (typeof res.bucket_seconds === "number") {
+              setFetchedBucketSeconds(res.bucket_seconds);
+            }
+          }
+        })
+        .catch(() => {
+          // Sparklines are optional enhancements; ignore transient metric fetch failures.
+        });
+    };
+    refreshSparklines();
+    const timer = setInterval(refreshSparklines, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [metricSeries, onQueryMetrics]);
+
+  const sparklineByNode = useMemo(() => {
+    const items = metricSeries ?? fetchedSeries;
+    const byNode = new Map<string, MetricSeries[]>();
+    for (const item of items) {
+      if (item.points.length === 0) continue;
+      const list = byNode.get(item.node_id) ?? [];
+      list.push(item);
+      byNode.set(item.node_id, list);
+    }
+    const chosen = new Map<string, MetricSeries>();
+    for (const [nodeId, list] of byNode.entries()) {
+      list.sort((a, b) => {
+        const ra = SPARKLINE_PRIORITY.indexOf(a.metric);
+        const rb = SPARKLINE_PRIORITY.indexOf(b.metric);
+        return (ra === -1 ? 99 : ra) - (rb === -1 ? 99 : rb);
+      });
+      if (list[0]) chosen.set(nodeId, list[0]);
+    }
+    return chosen;
+  }, [fetchedSeries, metricSeries]);
 
   const capabilitiesByNode = useMemo(() => {
     const map = new Map<string, ManagedServiceCapabilities>();
@@ -123,7 +195,19 @@ export function DashboardView({
                 setProbeStatus(null);
                 setProbing(true);
                 void onProbeFleet()
-                  .then(() => setProbeStatus("Live fleet observations refreshed."))
+                  .then(() => {
+                    setProbeStatus("Live fleet observations refreshed.");
+                    if (metricSeries === undefined && onQueryMetrics) {
+                      void onQueryMetrics({ window: "1h", max_points: 36 })
+                        .then((res) => {
+                          setFetchedSeries(res.series ?? []);
+                          if (typeof res.bucket_seconds === "number") {
+                            setFetchedBucketSeconds(res.bucket_seconds);
+                          }
+                        })
+                        .catch(() => {});
+                    }
+                  })
                   .catch((err: unknown) => setProbeError(String(err)))
                   .finally(() => setProbing(false));
               }}
@@ -217,6 +301,7 @@ export function DashboardView({
               safeHref && safePublicHref && safeHref !== safePublicHref,
             );
             const cap = capabilitiesByNode.get(card.node_id);
+            const sparkline = sparklineByNode.get(card.node_id);
             const isExpanded = expandedNodeId === card.node_id;
             const isBusyState = card.status === "starting" || card.status === "stopping";
             const isOnDemand = card.lifecycle_policy === "on_demand";
@@ -282,6 +367,10 @@ export function DashboardView({
                     <span className="text-xs text-[var(--fleet-muted)]">{card.status_source}</span>
                   </div>
                 </div>
+
+                {sparkline ? (
+                  <MetricSparkline series={sparkline} bucketSeconds={fetchedBucketSeconds} />
+                ) : null}
 
                 {isExpanded && cap ? (
                   <div className="flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">

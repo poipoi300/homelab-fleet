@@ -16,6 +16,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from homelab_fleet.core.db import AuditEntry, Database
 from homelab_fleet.core.events import Event, EventBus, EventEnvelope, Severity
+from homelab_fleet.core.metrics_db import MetricsDatabase
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, CapabilityTier, Service
 from homelab_fleet.domain.secrets import format_validation_error, redact_sensitive, scrub_secrets_in_text
@@ -136,6 +137,7 @@ class Runtime:
     def __init__(self, paths: DataPaths) -> None:
         self.paths = paths
         self._db: Database | None = None
+        self._metrics_db: MetricsDatabase | None = None
         self.bus = EventBus()
         self.states = StateHub()
         self.log = logging.getLogger("homelab_fleet")
@@ -151,9 +153,21 @@ class Runtime:
             raise RuntimeError("database is opened at startup; call runtime.open() or runtime.start() first")
         return self._db
 
+    @property
+    def metrics_db(self) -> MetricsDatabase:
+        if self._metrics_db is None:
+            raise RuntimeError("metrics database is opened at startup; call runtime.open() or runtime.start() first")
+        return self._metrics_db
+
     async def open(self) -> None:
         self.paths.ensure()
         self._db = await Database.open(self.paths.database)
+        try:
+            self._metrics_db = await MetricsDatabase.open(self.paths.metrics_database)
+        except BaseException:
+            await self._db.close()
+            self._db = None
+            raise
 
     async def sync_external_changes(self) -> bool:
         """Reload DB-backed services and persisted configs whenever another process (CLI/MCP) commits to SQLite."""
@@ -210,9 +224,14 @@ class Runtime:
                 await service.stop()
             except Exception:
                 self.log.exception("service %s failed to stop", service.id)
-        if self._db is not None:
-            await self._db.close()
-            self._db = None
+        try:
+            if self._metrics_db is not None:
+                await self._metrics_db.close()
+                self._metrics_db = None
+        finally:
+            if self._db is not None:
+                await self._db.close()
+                self._db = None
 
     def register(self, services: Iterable[Service[Any, Any]]) -> None:
         for service in services:

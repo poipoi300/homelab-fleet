@@ -8,6 +8,7 @@ import { SchemaView } from "@/schema/SchemaView";
 import type { JsonSchema } from "@/schema/schema";
 import { AuditView } from "@/views/AuditView";
 import { DashboardView } from "@/views/DashboardView";
+import { computeDomain, formatMetricValue, MetricsView } from "@/views/MetricsView";
 import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
@@ -2651,5 +2652,272 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.getByRole("link", { name: "Public" }).getAttribute("href")).toBe(
       "https://auth.homelab.example/",
     );
+  });
+
+  test("MetricsView renders Grafana-style SVG panels, hover crosshair, filters, and DashboardView sparklines", async () => {
+    expect(formatMetricValue(42.5, "%")).toBe("42.5%");
+    expect(formatMetricValue(4.2, "ms")).toBe("4.2 ms");
+    expect(formatMetricValue(18.6, "ms")).toBe("19 ms");
+    expect(formatMetricValue(62.3, "W")).toBe("62.3 W");
+    expect(formatMetricValue(48.4, "°C")).toBe("48.4 °C");
+    expect(formatMetricValue(1, "status")).toBe("online");
+    expect(formatMetricValue(0, "status")).toBe("down");
+    expect(formatMetricValue(1.23, "load")).toBe("1.23");
+    expect(formatMetricValue(2 * 1024 ** 3, "bytes")).toBe("2.0 GiB");
+    expect(formatMetricValue(512 * 1024 ** 2, "bytes")).toBe("512.0 MiB");
+    expect(formatMetricValue(4096, "bytes")).toBe("4.0 KiB");
+    expect(formatMetricValue(512, "bytes")).toBe("512 B");
+    expect(formatMetricValue(1400, "RPM")).toBe("1400 RPM");
+    expect(formatMetricValue(420, "queries")).toBe("420");
+    expect(formatMetricValue(3.25, "ops")).toBe("3.25 ops");
+    expect(formatMetricValue(Number.NaN, "%")).toBe("—");
+
+    // Negative domain values stay non-inverted (R9)
+    const [negMin, negMax] = computeDomain({
+      node_id: "sensor-1",
+      metric: "rssi_dbm",
+      label: "RSSI",
+      kind: "gauge",
+      unit: "dBm",
+      last: -65,
+      avg: -62,
+      min: -70,
+      max: -55,
+      sample_count: 2,
+      points: [
+        { ts: 1_799_999_940, value: -70, min_value: -70, max_value: -70 },
+        { ts: 1_800_000_000, value: -55, min_value: -55, max_value: -55 },
+      ],
+    });
+    expect(negMin).toBeLessThan(-70);
+    expect(negMax).toBeGreaterThan(-55);
+    const [flatNegMin, flatNegMax] = computeDomain({
+      node_id: "sensor-1",
+      metric: "temp_c",
+      label: "Freezer",
+      kind: "gauge",
+      unit: "°C",
+      last: -18,
+      avg: -18,
+      min: -18,
+      max: -18,
+      sample_count: 1,
+      points: [{ ts: 1_800_000_000, value: -18, min_value: -18, max_value: -18 }],
+    });
+    expect(flatNegMin).toBeLessThan(-18);
+    expect(flatNegMax).toBeGreaterThan(-18);
+
+    const sampleResult = {
+      window: "1h" as const,
+      generated_at: 1_800_000_000,
+      bucket_seconds: 30,
+      available_nodes: ["pihole-1", "workstation-1"],
+      available_metrics: ["cpu_percent", "dns_latency_ms", "up"],
+      series: [
+        {
+          node_id: "workstation-1",
+          metric: "cpu_percent",
+          label: "CPU Usage",
+          kind: "gauge" as const,
+          unit: "%",
+          last: 34.2,
+          avg: 28.5,
+          min: 18.0,
+          max: 42.0,
+          sample_count: 4,
+          points: [
+            { ts: 1_799_999_400, value: 18.0, min_value: 18.0, max_value: 18.0 },
+            // Gap > 2.5*bucket_seconds breaks polyline cleanly (R5)
+            { ts: 1_799_999_940, value: 42.0, min_value: 42.0, max_value: 42.0 },
+            { ts: 1_799_999_970, value: 36.0, min_value: 36.0, max_value: 36.0 },
+            { ts: 1_800_000_000, value: 34.2, min_value: 34.2, max_value: 34.2 },
+          ],
+        },
+        {
+          node_id: "cf-edge",
+          metric: "records_observed",
+          label: "Cloudflare Records",
+          kind: "gauge" as const,
+          unit: "records",
+          last: 8,
+          avg: 8,
+          min: 8,
+          max: 8,
+          sample_count: 4,
+          // N1: 300s low-cadence points in a 30s-bucket 1h window stay connected via cadence-aware threshold!
+          points: [
+            { ts: 1_799_999_100, value: 8, min_value: 8, max_value: 8 },
+            { ts: 1_799_999_400, value: 8, min_value: 8, max_value: 8 },
+            { ts: 1_799_999_700, value: 8, min_value: 8, max_value: 8 },
+            { ts: 1_800_000_000, value: 8, min_value: 8, max_value: 8 },
+          ],
+        },
+        {
+          node_id: "pihole-1",
+          metric: "dns_latency_ms",
+          label: "DNS Latency",
+          kind: "gauge" as const,
+          unit: "ms",
+          last: 3.4,
+          avg: 3.4,
+          min: 3.4,
+          max: 3.4,
+          sample_count: 1,
+          points: [{ ts: 1_800_000_000, value: 3.4, min_value: 3.4, max_value: 3.4 }],
+        },
+        {
+          node_id: "pihole-1",
+          metric: "up",
+          label: "Availability",
+          kind: "gauge" as const,
+          unit: "status",
+          last: 1,
+          avg: 1,
+          min: 1,
+          max: 1,
+          sample_count: 2,
+          points: [
+            { ts: 1_799_999_970, value: 1, min_value: 1, max_value: 1 },
+            { ts: 1_800_000_000, value: 1, min_value: 1, max_value: 1 },
+          ],
+        },
+      ],
+    };
+
+    const queries: Array<Record<string, unknown>> = [];
+    let shouldFail = false;
+    const onQuery = async (params: { window: "15m" | "1h" | "6h" | "24h"; node_id?: string }) => {
+      queries.push(params);
+      if (shouldFail) throw new Error("metrics unavailable");
+      const nodes = params.window === "15m" ? ["workstation-1"] : sampleResult.available_nodes;
+      const series =
+        params.window === "15m"
+          ? sampleResult.series.filter((s) => s.node_id === "workstation-1")
+          : sampleResult.series;
+      return { ...sampleResult, window: params.window, available_nodes: nodes, series };
+    };
+
+    render(<MetricsView onQueryMetrics={onQuery} />);
+    await waitFor(() => expect(screen.getByText("CPU Usage")).toBeTruthy());
+    expect(screen.getByRole("figure", { name: "CPU Usage on workstation-1" })).toBeTruthy();
+    expect(screen.getByRole("figure", { name: "DNS Latency on pihole-1" })).toBeTruthy();
+    // N1: 300s Cloudflare series in 30s-bucket 1h window renders a connected polyline, not isolated dots
+    const cfFigure = screen.getByRole("figure", { name: "Cloudflare Records on cf-edge" });
+    expect(cfFigure.querySelector("polyline")).toBeTruthy();
+
+    // Pointer + keyboard slider inspection exposed in accessibility tree (R6 + R11)
+    const overlay = screen.getByRole("slider", { name: "Inspect CPU Usage samples on workstation-1" });
+    expect(overlay.getAttribute("aria-valuetext")).toContain("34.2%");
+    fireEvent.pointerDown(overlay, { clientX: 0 });
+    fireEvent.pointerMove(overlay, { clientX: 0 });
+    fireEvent.keyDown(overlay, { key: "Home" });
+    fireEvent.keyDown(overlay, { key: "End" });
+    fireEvent.keyDown(overlay, { key: "ArrowLeft" });
+    fireEvent.keyDown(overlay, { key: "ArrowRight" });
+    fireEvent.pointerLeave(overlay);
+    fireEvent.blur(overlay);
+
+    // Window switching + node filter + R7 missing-node preservation + search filter + empty state
+    fireEvent.click(screen.getByRole("button", { name: "24h" }));
+    await waitFor(() => expect(queries.some((q) => q.window === "24h")).toBe(true));
+    fireEvent.change(screen.getByLabelText("Filter metrics by node"), {
+      target: { value: "pihole-1" },
+    });
+    await waitFor(() => expect(queries.some((q) => q.node_id === "pihole-1")).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "15m" }));
+    await waitFor(() => expect(screen.getByText("pihole-1 (no samples in 15m)")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("Filter metrics"), {
+      target: { value: "no-such-metric" },
+    });
+    expect(screen.getByText(/No metric samples recorded in the last 15m/)).toBeTruthy();
+
+    // Refresh failure renders alert and hides empty-state box (R11)
+    shouldFail = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("metrics unavailable"),
+    );
+    expect(screen.queryByText(/No metric samples recorded/)).toBeNull();
+
+    cleanup();
+
+    // DashboardView renders compact sparklines for cards with matching node metrics
+    render(
+      <DashboardView
+        cards={[
+          {
+            node_id: "pihole-1",
+            title: "Pi-hole",
+            category: "Infrastructure",
+            host_label: "192.168.2.3",
+            launch_url: "http://192.168.2.3:8080/admin",
+            public_url: null,
+            status: "online",
+            status_source: "observed",
+            drift: false,
+            controllable: false,
+            enabled: true,
+            lifecycle_policy: "desired_state",
+            has_capabilities: false,
+            port: 8080,
+            runtime: "external",
+            tags: [],
+          },
+          {
+            node_id: "workstation-1",
+            title: "Workstation",
+            category: "Hosts",
+            host_label: "workstation-1.home.arpa",
+            launch_url: "http://192.168.2.10:8780",
+            public_url: null,
+            status: "online",
+            status_source: "observed",
+            drift: false,
+            controllable: false,
+            enabled: true,
+            lifecycle_policy: "desired_state",
+            has_capabilities: false,
+            port: 8780,
+            runtime: "systemd",
+            tags: [],
+          },
+        ]}
+        categories={["Infrastructure", "Hosts"]}
+        onQueryMetrics={async () => sampleResult}
+        onProbeFleet={async () => {}}
+        onToggle={() => {}}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText("DNS Latency")).toBeTruthy());
+    expect(screen.getByText("3.4 ms")).toBeTruthy();
+    expect(screen.getByText("34.2%")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Probe fleet" }));
+    await waitFor(() => expect(screen.getByRole("status")).toBeTruthy());
+    cleanup();
+
+    // App shell navigates to Metrics view and wires inventory.query-metrics
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/inventory/actions/query-metrics")) {
+        return new Response(JSON.stringify(sampleResult), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+    try {
+      render(
+        <App
+          initialStates={SAMPLE_STATES}
+          initialDescriptors={SAMPLE_DESCRIPTORS}
+          disableLiveFetch
+        />,
+      );
+      fireEvent.click(screen.getByLabelText("Toggle operator sidebar"));
+      fireEvent.click(screen.getByRole("button", { name: "Metrics" }));
+      await waitFor(() => expect(screen.getByRole("heading", { name: "Metrics" })).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("CPU Usage")).toBeTruthy());
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
