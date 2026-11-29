@@ -124,7 +124,7 @@ class BundleRequest(BaseModel):
     dns_ip: str = "192.168.2.3"
     prefix_length: int = Field(default=24, ge=8, le=30)
     ssh_authorized_keys: list[str] = Field(min_length=1)
-    arcus_version: str = Field(default="v0.4.0")
+    arcus_version: str = Field(default="v0.14.0")
     arcus_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     dotfiles_repo_url: str = "https://github.com/poipoi300/dotfiles.git"
 
@@ -141,7 +141,7 @@ class BundleRequest(BaseModel):
     @classmethod
     def _check_version(cls, value: str) -> str:
         if not _SEMVER_TAG_RE.fullmatch(value):
-            raise ValueError("arcus_version must be a pinned semver tag like 'v0.4.0' (never 'latest')")
+            raise ValueError("arcus_version must be a pinned semver tag like 'v0.14.0' (never 'latest')")
         return value
 
     @field_validator("dotfiles_repo_url")
@@ -655,10 +655,13 @@ def build_usb_bundle(
             '  SSH_HOME="/home/${SSH_USER}"\n'
             "fi\n"
             'su - "$SSH_USER" -s /bin/bash -c '
-            "'mkdir -p ~/.local/share/arcus ~/.config/systemd/user/timers.target.wants'\n"
+            "'mkdir -p ~/.config ~/.local/state/arcus ~/.config/systemd/user/timers.target.wants'\n"
             'su - "$SSH_USER" -s /bin/bash -c '
             '\'test -d ~/.dotfiles || git clone --depth=1 -- "$1" ~/.dotfiles\' _ "$DOTFILES_URL"\n'
-            'su - "$SSH_USER" -s /bin/bash -c \'arcus profile select -- "$1" || true\' _ "$ARCUS_PROFILE"\n'
+            'su - "$SSH_USER" -s /bin/bash -c '
+            "'if [ -d ~/.config/arcus ] && [ ! -L ~/.config/arcus ]; then rm -rf ~/.config/arcus; fi; "
+            "ln -sfn ~/.dotfiles ~/.config/arcus'\n"
+            'su - "$SSH_USER" -s /bin/bash -c \'arcus on -y -- "$1" < /dev/null\' _ "$ARCUS_PROFILE"\n'
             "cat <<'UNIT' > \"${SSH_HOME}/.config/systemd/user/agents-sync.service\"\n"
             "[Unit]\n"
             "Description=Sync ~/.agents configuration from dotfiles repo\n"

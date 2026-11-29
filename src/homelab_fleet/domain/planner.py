@@ -83,7 +83,10 @@ _CREATE_STAGE_ORDER: dict[StepKind, tuple[int, str]] = {
     "authelia_auth": (6, "ingress-auth"),
     "caddy_proxy": (6, "ingress-auth"),
     "cloudflare_edge": (7, "public-edge"),
+    "client_device": (8, "clients"),
 }
+
+_NON_UNDERLAY_KINDS: frozenset[NodeKind] = frozenset({"cloudflare_edge", "client_device"})
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _PRIVATE_CNAME_SUFFIXES = (
@@ -317,9 +320,17 @@ def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[st
                 adjacency[node.id].add(switch_id)
                 adjacency[switch_id].add(node.id)
 
-    roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "hub")
+    roots = sorted(
+        node.id
+        for node in graph.nodes
+        if node.id in live_ids and node.kind not in _NON_UNDERLAY_KINDS and node.control_plane_role == "hub"
+    )
     if not roots:
-        roots = sorted(node.id for node in graph.nodes if node.id in live_ids and node.control_plane_role == "operator")
+        roots = sorted(
+            node.id
+            for node in graph.nodes
+            if node.id in live_ids and node.kind not in _NON_UNDERLAY_KINDS and node.control_plane_role == "operator"
+        )
     return live_ids, adjacency, roots
 
 
@@ -559,7 +570,12 @@ def _preflight(
                     )
 
     dhcp_ranges = gateway_dhcp_ranges(graph)
-    independent_ip_kinds: frozenset[NodeKind] = HOST_NODE_KINDS | {"gateway", "unifi_switch", "ipmi_bmc"}
+    independent_ip_kinds: frozenset[NodeKind] = HOST_NODE_KINDS | {
+        "gateway",
+        "unifi_switch",
+        "ipmi_bmc",
+        "client_device",
+    }
     for ip_text, owners in sorted(ip_owners.items()):
         independent: list[str] = []
         for owner_id in sorted(set(owners)):
@@ -1045,8 +1061,16 @@ def _preflight(
             )
 
     # 5. Physical underlay control-plane reachability: every live LAN node must be reachable from a live hub
-    current_hubs = {node.id for node in current.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
-    draft_hubs = {node.id for node in graph.nodes if node.lifecycle == "live" and node.control_plane_role == "hub"}
+    current_hubs = {
+        node.id
+        for node in current.nodes
+        if node.lifecycle == "live" and node.kind not in _NON_UNDERLAY_KINDS and node.control_plane_role == "hub"
+    }
+    draft_hubs = {
+        node.id
+        for node in graph.nodes
+        if node.lifecycle == "live" and node.kind not in _NON_UNDERLAY_KINDS and node.control_plane_role == "hub"
+    }
     if current_hubs and not draft_hubs:
         diagnostics.append(
             PreflightDiagnostic(
@@ -1058,7 +1082,9 @@ def _preflight(
         )
 
     after_reachable = reachable_live_nodes(graph)
-    draft_live_ids = {node.id for node in graph.nodes if node.lifecycle == "live" and node.kind != "cloudflare_edge"}
+    draft_live_ids = {
+        node.id for node in graph.nodes if node.lifecycle == "live" and node.kind not in _NON_UNDERLAY_KINDS
+    }
     stranded = sorted(draft_live_ids - after_reachable)
     if stranded:
         diagnostics.append(

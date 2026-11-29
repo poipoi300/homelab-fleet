@@ -523,6 +523,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -819,6 +933,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -871,6 +986,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -2680,6 +2798,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -3029,6 +3261,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -3081,6 +3314,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -4859,6 +5095,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -5155,6 +5505,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -5207,6 +5558,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -7034,6 +7388,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -7330,6 +7798,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -7382,6 +7851,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -9179,6 +9651,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -9475,6 +10061,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -9527,6 +10114,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -11281,6 +11871,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -11577,6 +12281,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -11629,6 +12334,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -13872,6 +14580,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -14168,6 +14990,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -14220,6 +15043,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -15958,6 +16784,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -16085,6 +17025,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -16137,6 +17078,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -17585,6 +18529,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -17881,6 +18939,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -17933,6 +18992,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -19771,6 +20833,120 @@
           "title": "CanvasPosition",
           "type": "object"
         },
+        "ClientDeviceConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "access_routes": {
+              "items": {
+                "enum": [
+                  "lan_wifi",
+                  "wireguard",
+                  "t3_connect",
+                  "cloudflare_public"
+                ],
+                "type": "string"
+              },
+              "title": "Access Routes",
+              "type": "array",
+              "x-ui": {
+                "group": "Connectivity",
+                "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                "widget": "tags"
+              }
+            },
+            "device_class": {
+              "default": "phone",
+              "enum": [
+                "phone",
+                "tablet",
+                "laptop",
+                "handheld"
+              ],
+              "title": "Device Class",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "handheld": "Handheld",
+                  "laptop": "Laptop",
+                  "phone": "Phone",
+                  "tablet": "Tablet"
+                },
+                "group": "Device",
+                "widget": "select"
+              }
+            },
+            "device_name": {
+              "maxLength": 120,
+              "minLength": 1,
+              "title": "Device Name",
+              "type": "string",
+              "x-ui": {
+                "group": "Device"
+              }
+            },
+            "kind": {
+              "const": "client_device",
+              "default": "client_device",
+              "title": "Kind",
+              "type": "string"
+            },
+            "management_ip": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Management Ip",
+              "x-ui": {
+                "format": "code",
+                "group": "Network",
+                "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+              }
+            },
+            "os_family": {
+              "default": "android",
+              "enum": [
+                "android",
+                "ios",
+                "linux",
+                "macos",
+                "windows"
+              ],
+              "title": "Os Family",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "android": "Android",
+                  "ios": "iOS",
+                  "linux": "Linux",
+                  "macos": "macOS",
+                  "windows": "Windows"
+                },
+                "group": "Device",
+                "widget": "select"
+              }
+            },
+            "t3_client": {
+              "default": true,
+              "title": "T3 Client",
+              "type": "boolean",
+              "x-ui": {
+                "group": "T3 Code",
+                "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                "widget": "toggle"
+              }
+            }
+          },
+          "required": [
+            "device_name"
+          ],
+          "title": "ClientDeviceConfig",
+          "type": "object"
+        },
         "CloudflareEdgeConfig": {
           "additionalProperties": false,
           "properties": {
@@ -20120,6 +21296,7 @@
                   "app_service": "#/$defs/AppServiceConfig",
                   "authelia_auth": "#/$defs/AutheliaAuthConfig",
                   "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                  "client_device": "#/$defs/ClientDeviceConfig",
                   "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                   "docker_stack": "#/$defs/DockerStackConfig",
                   "gateway": "#/$defs/GatewayConfig",
@@ -20172,6 +21349,9 @@
                 },
                 {
                   "$ref": "#/$defs/CloudflareEdgeConfig"
+                },
+                {
+                  "$ref": "#/$defs/ClientDeviceConfig"
                 }
               ],
               "title": "Config"
@@ -21666,7 +22846,8 @@
                     "docker_stack",
                     "app_service",
                     "t3_environment",
-                    "cloudflare_edge"
+                    "cloudflare_edge",
+                    "client_device"
                   ],
                   "title": "Kind",
                   "type": "string"
@@ -22095,7 +23276,8 @@
                 "docker_stack",
                 "app_service",
                 "t3_environment",
-                "cloudflare_edge"
+                "cloudflare_edge",
+                "client_device"
               ],
               "title": "Kind",
               "type": "string"
@@ -24034,6 +25216,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -24330,6 +25626,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -24382,6 +25679,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -26206,6 +27506,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -26502,6 +27916,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -26554,6 +27969,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -28367,7 +29785,7 @@
                   "type": "string"
                 },
                 "arcus_version": {
-                  "default": "v0.4.0",
+                  "default": "v0.14.0",
                   "title": "Arcus Version",
                   "type": "string"
                 },
@@ -28608,7 +30026,7 @@
                   "type": "string"
                 },
                 "arcus_version": {
-                  "default": "v0.4.0",
+                  "default": "v0.14.0",
                   "title": "Arcus Version",
                   "type": "string"
                 },
@@ -28907,7 +30325,8 @@
                 "docker_stack",
                 "app_service",
                 "t3_environment",
-                "cloudflare_edge"
+                "cloudflare_edge",
+                "client_device"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -29022,7 +30441,8 @@
                       "docker_stack",
                       "app_service",
                       "t3_environment",
-                      "cloudflare_edge"
+                      "cloudflare_edge",
+                      "client_device"
                     ],
                     "type": "string"
                   },
@@ -29099,7 +30519,8 @@
                   "docker_stack",
                   "app_service",
                   "t3_environment",
-                  "cloudflare_edge"
+                  "cloudflare_edge",
+                  "client_device"
                 ],
                 "type": "string"
               },
@@ -29188,7 +30609,8 @@
                     "docker_stack",
                     "app_service",
                     "t3_environment",
-                    "cloudflare_edge"
+                    "cloudflare_edge",
+                    "client_device"
                   ],
                   "title": "Node Kind",
                   "type": "string"
@@ -29272,7 +30694,8 @@
                 "docker_stack",
                 "app_service",
                 "t3_environment",
-                "cloudflare_edge"
+                "cloudflare_edge",
+                "client_device"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -29364,7 +30787,8 @@
                   "docker_stack",
                   "app_service",
                   "t3_environment",
-                  "cloudflare_edge"
+                  "cloudflare_edge",
+                  "client_device"
                 ],
                 "type": "string"
               },
@@ -29443,7 +30867,8 @@
                 "docker_stack",
                 "app_service",
                 "t3_environment",
-                "cloudflare_edge"
+                "cloudflare_edge",
+                "client_device"
               ],
               "title": "Node Kind",
               "type": "string"
@@ -30159,7 +31584,8 @@
                         "docker_stack",
                         "app_service",
                         "t3_environment",
-                        "cloudflare_edge"
+                        "cloudflare_edge",
+                        "client_device"
                       ],
                       "type": "string"
                     },
@@ -30912,7 +32338,8 @@
                     "docker_stack",
                     "app_service",
                     "t3_environment",
-                    "cloudflare_edge"
+                    "cloudflare_edge",
+                    "client_device"
                   ],
                   "type": "string"
                 },
@@ -31727,6 +33154,120 @@
               "title": "CanvasPosition",
               "type": "object"
             },
+            "ClientDeviceConfig": {
+              "additionalProperties": false,
+              "properties": {
+                "access_routes": {
+                  "items": {
+                    "enum": [
+                      "lan_wifi",
+                      "wireguard",
+                      "t3_connect",
+                      "cloudflare_public"
+                    ],
+                    "type": "string"
+                  },
+                  "title": "Access Routes",
+                  "type": "array",
+                  "x-ui": {
+                    "group": "Connectivity",
+                    "help": "Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+                    "widget": "tags"
+                  }
+                },
+                "device_class": {
+                  "default": "phone",
+                  "enum": [
+                    "phone",
+                    "tablet",
+                    "laptop",
+                    "handheld"
+                  ],
+                  "title": "Device Class",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "handheld": "Handheld",
+                      "laptop": "Laptop",
+                      "phone": "Phone",
+                      "tablet": "Tablet"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "device_name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "title": "Device Name",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Device"
+                  }
+                },
+                "kind": {
+                  "const": "client_device",
+                  "default": "client_device",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "management_ip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Management Ip",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Network",
+                    "help": "Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices."
+                  }
+                },
+                "os_family": {
+                  "default": "android",
+                  "enum": [
+                    "android",
+                    "ios",
+                    "linux",
+                    "macos",
+                    "windows"
+                  ],
+                  "title": "Os Family",
+                  "type": "string",
+                  "x-ui": {
+                    "enum_labels": {
+                      "android": "Android",
+                      "ios": "iOS",
+                      "linux": "Linux",
+                      "macos": "macOS",
+                      "windows": "Windows"
+                    },
+                    "group": "Device",
+                    "widget": "select"
+                  }
+                },
+                "t3_client": {
+                  "default": true,
+                  "title": "T3 Client",
+                  "type": "boolean",
+                  "x-ui": {
+                    "group": "T3 Code",
+                    "help": "Device runs the T3 Code mobile, web, or desktop client.",
+                    "widget": "toggle"
+                  }
+                }
+              },
+              "required": [
+                "device_name"
+              ],
+              "title": "ClientDeviceConfig",
+              "type": "object"
+            },
             "CloudflareEdgeConfig": {
               "additionalProperties": false,
               "properties": {
@@ -32023,6 +33564,7 @@
                       "app_service": "#/$defs/AppServiceConfig",
                       "authelia_auth": "#/$defs/AutheliaAuthConfig",
                       "caddy_proxy": "#/$defs/CaddyProxyConfig",
+                      "client_device": "#/$defs/ClientDeviceConfig",
                       "cloudflare_edge": "#/$defs/CloudflareEdgeConfig",
                       "docker_stack": "#/$defs/DockerStackConfig",
                       "gateway": "#/$defs/GatewayConfig",
@@ -32075,6 +33617,9 @@
                     },
                     {
                       "$ref": "#/$defs/CloudflareEdgeConfig"
+                    },
+                    {
+                      "$ref": "#/$defs/ClientDeviceConfig"
                     }
                   ],
                   "title": "Config"
@@ -34514,7 +36059,8 @@
                     "docker_stack",
                     "app_service",
                     "t3_environment",
-                    "cloudflare_edge"
+                    "cloudflare_edge",
+                    "client_device"
                   ],
                   "title": "Node Kind",
                   "type": "string"
@@ -34709,7 +36255,8 @@
                 "docker_stack",
                 "app_service",
                 "t3_environment",
-                "cloudflare_edge"
+                "cloudflare_edge",
+                "client_device"
               ],
               "title": "Node Kind",
               "type": "string"

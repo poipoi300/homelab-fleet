@@ -97,7 +97,7 @@ export function ProfilesView({
   );
   const [hubUrl, setHubUrl] = useState("http://192.168.2.2:8780");
   const [hubCertSha256, setHubCertSha256] = useState("");
-  const [arcusVersion, setArcusVersion] = useState("0.2.0");
+  const [arcusVersion, setArcusVersion] = useState("v0.14.0");
   const [arcusSha256, setArcusSha256] = useState("");
   const [revokeTokenId, setRevokeTokenId] = useState("");
   const profileNodes = nodes.filter((node) => node.profile_id !== null);

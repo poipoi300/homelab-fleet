@@ -34,6 +34,7 @@ NodeKind = Literal[
     "app_service",
     "t3_environment",
     "cloudflare_edge",
+    "client_device",
 ]
 
 HOST_NODE_KINDS: frozenset[NodeKind] = frozenset({"linux_host", "truenas_blade"})
@@ -713,6 +714,99 @@ class CloudflareEdgeConfig(BaseModel):
         return validate_hostname(cleaned, "zone_name")
 
 
+ClientAccessRoute = Literal["lan_wifi", "wireguard", "t3_connect", "cloudflare_public"]
+
+
+def _default_client_access_routes() -> list[ClientAccessRoute]:
+    return ["lan_wifi", "wireguard", "t3_connect", "cloudflare_public"]
+
+
+class ClientDeviceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["client_device"] = "client_device"
+    device_class: Literal["phone", "tablet", "laptop", "handheld"] = Field(
+        default="phone",
+        json_schema_extra=ui(
+            widget="select",
+            group="Device",
+            enum_labels={
+                "phone": "Phone",
+                "tablet": "Tablet",
+                "laptop": "Laptop",
+                "handheld": "Handheld",
+            },
+        ),
+    )
+    os_family: Literal["android", "ios", "linux", "macos", "windows"] = Field(
+        default="android",
+        json_schema_extra=ui(
+            widget="select",
+            group="Device",
+            enum_labels={
+                "android": "Android",
+                "ios": "iOS",
+                "linux": "Linux",
+                "macos": "macOS",
+                "windows": "Windows",
+            },
+        ),
+    )
+    device_name: str = Field(
+        min_length=1,
+        max_length=120,
+        json_schema_extra=ui(group="Device"),
+    )
+    management_ip: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="code",
+            group="Network",
+            help="Optional static LAN IP or DHCP reservation; omit for roaming DHCP devices.",
+        ),
+    )
+    access_routes: list[ClientAccessRoute] = Field(
+        default_factory=_default_client_access_routes,
+        json_schema_extra=ui(
+            widget="tags",
+            group="Connectivity",
+            help="Paths used to reach the homelab (lan_wifi, wireguard, t3_connect, cloudflare_public).",
+        ),
+    )
+    t3_client: bool = Field(
+        default=True,
+        json_schema_extra=ui(
+            widget="toggle",
+            group="T3 Code",
+            help="Device runs the T3 Code mobile, web, or desktop client.",
+        ),
+    )
+
+    @field_validator("device_name")
+    @classmethod
+    def _check_device_name(cls, value: str) -> str:
+        cleaned = validate_no_control_chars(value, "device_name").strip()
+        if not cleaned:
+            raise ValueError("device_name must not be blank")
+        assert_no_inline_secrets(cleaned, "client_device.device_name")
+        return cleaned
+
+    @field_validator("management_ip", mode="before")
+    @classmethod
+    def _check_optional_ip(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return None if not stripped else validate_ip(stripped)
+        raise ValueError("management_ip must be a valid IPv4 or IPv6 address")
+
+    @field_validator("access_routes")
+    @classmethod
+    def _dedup_routes(cls, values: list[ClientAccessRoute]) -> list[ClientAccessRoute]:
+        return list(dict.fromkeys(values))
+
+
 NodeConfig = Annotated[
     GatewayConfig
     | UniFiSwitchConfig
@@ -726,7 +820,8 @@ NodeConfig = Annotated[
     | DockerStackConfig
     | AppServiceConfig
     | T3EnvironmentConfig
-    | CloudflareEdgeConfig,
+    | CloudflareEdgeConfig
+    | ClientDeviceConfig,
     Field(discriminator="kind"),
 ]
 
@@ -744,6 +839,7 @@ NODE_CONFIG_MODELS: dict[NodeKind, type[BaseModel]] = {
     "app_service": AppServiceConfig,
     "t3_environment": T3EnvironmentConfig,
     "cloudflare_edge": CloudflareEdgeConfig,
+    "client_device": ClientDeviceConfig,
 }
 
 
@@ -1210,6 +1306,12 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
     "cloudflare_edge": (
         SocketSpec(id="routes", label="Public DNS routes", kind="cloudflare_route", direction="out", layer="network"),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="network"),
+    ),
+    "client_device": (
+        SocketSpec(id="wg-client", label="WireGuard peer", kind="wireguard_peer", direction="in", layer="network"),
+        SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(id="depends", label="Connects to", kind="depends_on", direction="out", layer="apps"),
+        SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
     ),
 }
 

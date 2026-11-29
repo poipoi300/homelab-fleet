@@ -10,6 +10,8 @@ from homelab_fleet.domain.topology import (
     BladeBayPlacement,
     CaddyProxyConfig,
     CanvasPosition,
+    ClientDeviceConfig,
+    DependsOnEdgeData,
     DnsRecordEdgeData,
     DockerStackConfig,
     EthernetEdgeData,
@@ -452,6 +454,19 @@ def default_topology() -> TopologyGraph:
             canvas_pos=CanvasPosition(x=1540, y=920),
             tags=["t3", "agents"],
         ),
+        FleetNode(
+            id="operator-phone",
+            label="Android Phone",
+            config=ClientDeviceConfig(
+                device_class="phone",
+                os_family="android",
+                device_name="Android Phone",
+                access_routes=["lan_wifi", "wireguard", "t3_connect", "cloudflare_public"],
+                t3_client=True,
+            ),
+            canvas_pos=CanvasPosition(x=1240, y=920),
+            tags=["client", "mobile", "android", "t3"],
+        ),
     ]
 
     edges: list[TopologyEdge] = [
@@ -614,6 +629,30 @@ def default_topology() -> TopologyGraph:
             target_node="workstation-1",
             target_socket="wg-client",
             data=WireGuardPeerEdgeData(allowed_ips=["10.8.0.2/32"]),
+        ),
+        TopologyEdge(
+            id="wg-peer-phone",
+            source_node="wireguard-1",
+            source_socket="peers",
+            target_node="operator-phone",
+            target_socket="wg-client",
+            data=WireGuardPeerEdgeData(allowed_ips=["10.8.0.3/32"]),
+        ),
+        TopologyEdge(
+            id="dep-phone-t3-desktop",
+            source_node="operator-phone",
+            source_socket="depends",
+            target_node="t3-desktop",
+            target_socket="dep-in",
+            data=DependsOnEdgeData(hard=False),
+        ),
+        TopologyEdge(
+            id="dep-phone-bitwarden",
+            source_node="operator-phone",
+            source_socket="depends",
+            target_node="bitwarden-app",
+            target_socket="dep-in",
+            data=DependsOnEdgeData(hard=False),
         ),
         TopologyEdge(
             id="auth-home-arpa",

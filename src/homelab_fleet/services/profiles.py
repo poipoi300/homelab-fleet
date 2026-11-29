@@ -348,6 +348,7 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
         typed_sync_fields = (
             "management_ip",
             "hostname",
+            "host_node_id",
             "ssh_user",
             "ssh_port",
             "os_family",
@@ -355,6 +356,10 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
             "keep_lightweight",
             "api_url",
             "zfs_pools",
+            "device_class",
+            "device_name",
+            "access_routes",
+            "t3_client",
         )
         affected_critical: list[str] = []
         config_mismatches: list[str] = []

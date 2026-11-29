@@ -27,6 +27,7 @@ from homelab_fleet.domain.topology import (
     AutheliaAuthConfig,
     AuthPolicyEdgeData,
     CaddyProxyConfig,
+    ClientDeviceConfig,
     CloudflareEdgeConfig,
     CloudflareRouteEdgeData,
     DependsOnEdgeData,
@@ -181,6 +182,15 @@ _DRIVER_SPECS: tuple[
         "Cloudflare v4 HTTPS API (Read-Only)",
         False,
     ),
+    (
+        "client_device",
+        "Client Device (Phone / Tablet / Laptop)",
+        "Personal mobile or roaming client connecting via LAN Wi-Fi, WireGuard VPN, T3 Connect, or Cloudflare.",
+        "network",
+        ClientDeviceConfig,
+        "WireGuard peer / T3 client (Observe-Only)",
+        False,
+    ),
 )
 
 
@@ -198,7 +208,7 @@ _EDGE_MODELS: dict[SocketKind, type[BaseModel]] = {
 
 
 def edge_schema_catalog() -> dict[SocketKind, dict[str, JsonValue]]:
-    """Export JSON Schemas for all 8 typed topology edge kinds so UI edge editors stay schema-driven."""
+    """Export JSON Schemas for all 9 typed topology edge kinds so UI edge editors stay schema-driven."""
     schemas: dict[SocketKind, dict[str, JsonValue]] = {}
     for edge_kind, model in _EDGE_MODELS.items():
         schema: dict[str, Any] = model.model_json_schema(mode="validation")

@@ -65,6 +65,8 @@ Each `FleetNode` carries common identity and placement fields (`id`, `label`, `k
 | `docker_stack` | `host_node_id`, compose project name, compose file path, published ports |
 | `app_service` | `host_node_id`, category, runtime (`forge_project | systemd | docker | truenas_app | external`), bind host, port, protocol (`tcp | udp`), launch URL, health check path, controllable flag, enabled flag, optional `forge_project_id` |
 | `t3_environment` | `host_node_id`, environment label, transport (`lan | tailscale | connect`), port, load-balance weight (`prefer | normal | less_often | manual_only`) |
+| `cloudflare_edge` | Read-only Cloudflare zone (`zone_name`, optional `zone_id`, `observer_api_secret`) |
+| `client_device` | Personal/roaming client (`device_class: phone | tablet | laptop | handheld`, `os_family`, `device_name`, optional static `management_ip`, `access_routes`, `t3_client`); excluded from Ethernet underlay stranding |
 
 `TopologyGraph` validates every `host_node_id`, `bmc_node_id`, and `target_node_id` reference, rejects `host_node_id` self-hosting or cycles, enforces strict one-to-one bidirectional `bmc_node_id <-> target_node_id` symmetry, and requires every `hosts_workload` edge to match a non-null `host_node_id` on its target.
 
@@ -79,7 +81,7 @@ Every node kind declares its allowed input and output `SocketSpec`s. A `Topology
 | `dns_record` | `pihole_dns` -> `caddy_proxy` / host / app | `fqdn: str`, `record_type: "A" | "AAAA" | "CNAME"`, `target_ip: str | None` |
 | `http_upstream` | `caddy_proxy` -> `app_service` / `docker_stack` / `truenas_blade` / `pihole_dns` / `authelia_auth` / `t3_environment` | `hostname: str`, `upstream_port: int`, `tls_upstream: bool`, `websocket: bool`, `auth_required: bool` |
 | `auth_policy` | `authelia_auth` -> `caddy_proxy` | `domain_pattern: str`, `policy: "bypass" | "one_factor" | "two_factor" | "deny"`, `justification: str | None` |
-| `wireguard_peer` | `wireguard_vpn` -> `linux_host` | `allowed_ips: list[str]`, `keepalive_s: int | None` |
+| `wireguard_peer` | `wireguard_vpn` -> `linux_host` / `client_device` | `allowed_ips: list[str]`, `keepalive_s: int | None` |
 | `hosts_workload` | `linux_host` / `truenas_blade` -> workload node or `linux_host` VM (`hosted-on`) | `isolation: "native" | "docker" | "vm" | "lxc"` |
 | `depends_on` | Any workload -> Any workload/infra service | `hard: bool` |
 
@@ -157,7 +159,7 @@ The backend reuses `forge-dashboard`'s `Service[ConfigT, StateT]` framework with
 | `profiles` | Layered profiles with Layer 0 defaults and provenance, USB bundle compiler, enrollment revoke and reinstall reset (redemption mounted at `POST /api/enroll`) |
 | `planner` | `fleet plan` preflight simulator, underlay reachability and cut-vertex analyzer, Kahn toposort DAG, atomic gated apply |
 | `inventory` | Read-only live local observation, `forge.project.toml` discovery with `scan_warnings` diagnostics, staged draft import |
-| `drivers` | Self-describing catalog of all 12 node drivers and declared sockets |
+| `drivers` | Self-describing catalog of all 14 node drivers and declared sockets |
 | `audit` | Live-updating append-only audit log of UI, API, CLI, enroll, and MCP operations |
 
 ### 7.3 MCP server and agent capability tiers

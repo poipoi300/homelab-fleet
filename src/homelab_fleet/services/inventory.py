@@ -189,6 +189,8 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         base = float(self.config.poll_interval_s)
         if node_kind == "cloudflare_edge":
             return max(300.0, base * 10.0)
+        if node_kind == "client_device":
+            return max(120.0, base * 4.0)
         if node_kind in {"truenas_blade", "ipmi_bmc", "unifi_switch"}:
             return max(60.0, base * 2.0)
         return base
