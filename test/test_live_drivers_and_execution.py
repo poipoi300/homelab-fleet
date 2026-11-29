@@ -685,6 +685,105 @@ async def test_truenas_websocket_jsonrpc_driver_observe_apply_and_rollback() -> 
         assert bad_obs.status == "offline" and "ZZZZ" not in bad_obs.detail
 
 
+async def test_truenas_unauthenticated_ui_reachability_fallback() -> None:
+    """When api_secret is unavailable, TrueNasDriver probes the Web UI instead of falsely reporting offline."""
+    import ssl
+
+    graph = default_topology()
+    blade = graph.node_map()["truenas-r1-c1"]
+    assert isinstance(blade.config, TrueNasBladeConfig)
+    drv = TrueNasDriver()
+
+    # 1. Reachable TrueNAS UI (HTTP 302 -> /ui/) with unresolvable vs unconfigured secret reports online + latency_ms
+    ok_ctx = DriverContext(
+        secrets=DictSecretResolver({}),
+        http_client_factory=_mock_client_factory(lambda _r: httpx.Response(302, headers={"Location": "/ui/"})),
+    )
+    ok_obs = await drv.observe(blade, graph, ok_ctx)
+    assert ok_obs.status == "online"
+    assert "API token unavailable" in ok_obs.detail
+    assert ok_obs.listening_ports == [443]
+    assert isinstance(ok_obs.metrics.get("latency_ms"), float)
+
+    nosec_blade = blade.model_copy(update={"config": blade.config.model_copy(update={"api_secret": None})})
+    nosec_obs = await drv.observe(nosec_blade, graph, ok_ctx)
+    assert nosec_obs.status == "online"
+    assert "API token not configured" in nosec_obs.detail
+
+    # 2. LAN self-signed certificate falls back strictly for zero-secret UI probe on private LAN hosts
+    verify_calls: list[bool] = []
+
+    def _self_signed_factory(timeout_s: float, verify_tls: bool) -> httpx.AsyncClient:
+        verify_calls.append(verify_tls)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            assert "authorization" not in {k.lower() for k in req.headers}
+            if verify_tls:
+                err = httpx.ConnectError("certificate verify failed")
+                err.__cause__ = ssl.SSLCertVerificationError(1, "self-signed certificate")
+                raise err
+            return httpx.Response(302, headers={"Location": "https://192.168.2.4/ui/"})
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(_handler), timeout=timeout_s, follow_redirects=False)
+
+    lan_ssl_ctx = DriverContext(secrets=DictSecretResolver({}), http_client_factory=_self_signed_factory)
+    lan_obs = await drv.observe(blade, graph, lan_ssl_ctx)
+    assert lan_obs.status == "online"
+    assert "self-signed TLS" in lan_obs.detail
+    assert verify_calls == [True, False]
+
+    # 3. Public, IPv4-mapped public IPv6, unspecified, and single-label numeric hosts NEVER bypass TLS verification
+    for public_url in (
+        "https://nas.example.com",
+        "https://[::ffff:8.8.8.8]",
+        "https://0.0.0.0",
+        "https://134744072",
+        "https://0x08080808",
+    ):
+        pub_calls: list[bool] = []
+
+        def _pub_ssl_factory(timeout_s: float, verify_tls: bool, calls: list[bool] = pub_calls) -> httpx.AsyncClient:
+            calls.append(verify_tls)
+
+            def _handler(_req: httpx.Request) -> httpx.Response:
+                err = httpx.ConnectError("certificate verify failed")
+                err.__cause__ = ssl.SSLCertVerificationError(1, "bad cert")
+                raise err
+
+            return httpx.AsyncClient(transport=httpx.MockTransport(_handler), timeout=timeout_s, follow_redirects=False)
+
+        pub_blade = blade.model_copy(update={"config": blade.config.model_copy(update={"api_url": public_url})})
+        pub_ctx = DriverContext(secrets=DictSecretResolver({}), http_client_factory=_pub_ssl_factory)
+        pub_obs = await drv.observe(pub_blade, graph, pub_ctx)
+        assert pub_obs.status == "offline"
+        assert pub_calls == [True]
+
+    # 4. Unreachable TrueNAS UI and non-verification TLS errors (SSLEOFError) stay offline without verify_tls=False
+    for err_factory in (
+        lambda: httpx.ConnectError("refused"),
+        lambda: httpx.ConnectError("eof", request=None),
+    ):
+        down_calls: list[bool] = []
+
+        def _err_factory(
+            timeout_s: float, verify_tls: bool, calls: list[bool] = down_calls, make_err: Any = err_factory
+        ) -> httpx.AsyncClient:
+            calls.append(verify_tls)
+
+            def _raise(_r: httpx.Request) -> httpx.Response:
+                exc = make_err()
+                if "eof" in str(exc):
+                    exc.__cause__ = ssl.SSLEOFError("unexpected eof")
+                raise exc
+
+            return httpx.AsyncClient(transport=httpx.MockTransport(_raise), timeout=timeout_s, follow_redirects=False)
+
+        down_ctx = DriverContext(secrets=DictSecretResolver({}), http_client_factory=_err_factory)
+        down_obs = await drv.observe(blade, graph, down_ctx)
+        assert down_obs.status == "offline"
+        assert down_calls == [True]
+
+
 class _StubLiveDriver:
     """Controllable in-memory driver for exercising PlannerService live execution & dead-man rollback."""
 
@@ -1374,10 +1473,14 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
             _step("s", sys_node.id, "app_service", "start"), sys_graph, sys_graph, local_fail_cmd_ctx
         )
 
-    # 6. TrueNAS error paths (missing secret, wrong kind, wss SSL context, planned skip)
+    # 6. TrueNAS error paths (missing secret UI fallback, wrong kind, wss SSL context, planned skip)
     tn_drv = TrueNasDriver()
     tn_node = nodes["truenas-r1-c1"]
-    assert (await tn_drv.observe(tn_node, graph, err_ctx)).status == "offline"
+    assert isinstance(tn_node.config, TrueNasBladeConfig)
+    assert (await tn_drv.observe(tn_node, graph, err_ctx)).status == "degraded"
+    assert (await tn_drv.observe(tn_node, graph, net_ctx)).status == "offline"
+    tn_nosec = tn_node.model_copy(update={"config": tn_node.config.model_copy(update={"api_secret": None})})
+    assert (await tn_drv.observe(tn_nosec, graph, net_ctx)).status == "offline"
     with pytest.raises(DriverError):
         await tn_drv.observe(wrong_node, graph, err_ctx)
     with pytest.raises(DriverError):

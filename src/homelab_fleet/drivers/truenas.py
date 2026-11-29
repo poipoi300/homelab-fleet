@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import ssl
 import time
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 import websockets
 from pydantic import JsonValue
 
@@ -33,6 +35,38 @@ def truenas_ws_url(api_url: str) -> str:
     return f"{scheme}://{parts.netloc}{path}"
 
 
+def _is_private_lan_host(host: str | None) -> bool:
+    """Return True only for private/loopback/link-local LAN IPs or local DNS names."""
+    if not host:
+        return False
+    cleaned = host.strip().strip("[]").rstrip(".").lower()
+    if not cleaned:
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        if "." not in cleaned:
+            return not cleaned.isdigit() and not cleaned.startswith(("0x", "0o"))
+        return cleaned.endswith((".home.arpa", ".local", ".lan", ".internal"))
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified or ip.is_multicast:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def _is_tls_verification_error(error: BaseException) -> bool:
+    """Walk the exception chain to detect TLS certificate verification failures only."""
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
 async def _rpc_call(ws: Any, call_id: int, method: str, params: list[Any]) -> Any:
     await ws.send(json.dumps({"jsonrpc": "2.0", "id": call_id, "method": method, "params": params}))
     for _ in range(64):
@@ -49,6 +83,10 @@ async def _rpc_call(ws: Any, call_id: int, method: str, params: list[Any]) -> An
             raise DriverError(f"TrueNAS JSON-RPC {method} failed: {msg}")
         return payload.get("result")
     raise DriverError(f"TrueNAS JSON-RPC {method} received no response matching id {call_id}")
+
+
+class _MissingApiSecretError(DriverError):
+    """Raised internally when a TrueNAS blade has no configured `api_secret` SecretRef."""
 
 
 class TrueNasDriver:
@@ -74,7 +112,7 @@ class TrueNasDriver:
         calls: list[tuple[str, list[Any]]],
     ) -> list[Any]:
         if cfg.api_secret is None:
-            raise DriverError(f"TrueNAS node {cfg.hostname!r} missing api_secret SecretRef")
+            raise _MissingApiSecretError(f"TrueNAS node {cfg.hostname!r} missing api_secret SecretRef")
         secret = await ctx.secrets.resolve(cfg.api_secret)
         ws_url = truenas_ws_url(cfg.api_url)
         ssl_ctx = self._ssl_context(ws_url, ctx)
@@ -100,6 +138,67 @@ class TrueNasDriver:
                 retryable=True,
             ) from error
 
+    async def _probe_web_ui(
+        self,
+        node: FleetNode,
+        cfg: TrueNasBladeConfig,
+        ctx: DriverContext,
+        *,
+        now: float,
+        token_reason: str,
+    ) -> NodeObservation:
+        """Zero-secret HTTP(S) reachability probe used when `api_secret` is missing or unresolvable."""
+        parts = urlsplit(cfg.api_url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        started = time.perf_counter()
+        self_signed = False
+        try:
+            try:
+                async with ctx.http_client() as client:
+                    resp = await client.get(cfg.api_url)
+            except (httpx.ConnectError, ssl.SSLCertVerificationError) as err:
+                if (
+                    parts.scheme == "https"
+                    and ctx.verify_tls
+                    and _is_tls_verification_error(err)
+                    and _is_private_lan_host(parts.hostname)
+                ):
+                    self_signed = True
+                    async with ctx.http_client(verify_tls=False) as client:
+                        resp = await client.get(cfg.api_url)
+                else:
+                    raise
+        except (httpx.HTTPError, OSError) as err:
+            return NodeObservation(
+                node_id=node.id,
+                status="offline",
+                observed_at=now,
+                detail=f"TrueNAS unreachable: {type(err).__name__} ({token_reason})",
+            )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        tls_note = "self-signed TLS, " if self_signed else ""
+        metrics: dict[str, JsonValue] = {
+            "latency_ms": latency_ms,
+            "spec_unavailable": ["version", "zfs_pools", "vms"],
+        }
+        if 200 <= resp.status_code < 400 or resp.status_code in {401, 403}:
+            return NodeObservation(
+                node_id=node.id,
+                status="online",
+                observed_at=now,
+                detail=f"TrueNAS UI reachable ({tls_note}{token_reason})",
+                listening_ports=[port],
+                metrics=metrics,
+            )
+        return NodeObservation(
+            node_id=node.id,
+            status="degraded",
+            observed_at=now,
+            detail=f"TrueNAS UI returned HTTP {resp.status_code} ({tls_note}{token_reason})",
+            listening_ports=[port],
+            metrics=metrics,
+        )
+
     async def observe(self, node: FleetNode, _graph: TopologyGraph, ctx: DriverContext) -> NodeObservation:
         if not isinstance(node.config, TrueNasBladeConfig):
             raise DriverError(f"TrueNasDriver cannot observe node kind {node.kind!r}")
@@ -110,13 +209,16 @@ class TrueNasDriver:
                 ctx,
                 [("system.info", []), ("pool.query", []), ("vm.query", [])],
             )
-        except (DriverError, SecretResolutionError) as error:
-            detail = error.message if isinstance(error, DriverError) else str(error)
+        except _MissingApiSecretError:
+            return await self._probe_web_ui(node, node.config, ctx, now=now, token_reason="API token not configured")
+        except SecretResolutionError:
+            return await self._probe_web_ui(node, node.config, ctx, now=now, token_reason="API token unavailable")
+        except DriverError as error:
             return NodeObservation(
                 node_id=node.id,
                 status="offline",
                 observed_at=now,
-                detail=detail,
+                detail=error.message,
             )
         unavailable: list[JsonValue] = []
         raw_version = info.get("version") if isinstance(info, dict) else None
