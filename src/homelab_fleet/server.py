@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -67,9 +68,20 @@ def build_runtime(
     return runtime
 
 
+STATIC_DIR_ENV = "HOMELAB_FLEET_STATIC_DIR"
+
+
 def default_static_dir() -> Path | None:
-    candidate = Path(__file__).resolve().parents[2] / "web" / "dist"
-    return candidate if (candidate / "index.html").is_file() else None
+    """Locate the built WebUI dist directory via `HOMELAB_FLEET_STATIC_DIR`, repo checkout, or CWD."""
+    override = os.environ.get(STATIC_DIR_ENV)
+    if override:
+        candidate = Path(override).expanduser().resolve()
+        return candidate if (candidate / "index.html").is_file() else None
+    for base in (Path(__file__).resolve().parents[2], Path.cwd()):
+        candidate = base / "web" / "dist"
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
 
 
 def build_app(

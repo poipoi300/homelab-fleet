@@ -1302,3 +1302,66 @@ async def test_mcp_never_leaks_multiword_or_htpasswd_secrets_into_audit_or_respo
             assert raw_marker not in db_bytes
     finally:
         await rt.stop()
+
+
+def test_static_dir_resolution_and_cli_serve_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`default_static_dir` honors `HOMELAB_FLEET_STATIC_DIR` and CWD fallback, and `serve --static-dir` passes it."""
+    import uvicorn
+
+    from homelab_fleet import cli as cli_mod
+    from homelab_fleet import server as server_mod
+
+    env_dist = tmp_path / "env-dist"
+    env_dist.mkdir()
+    (env_dist / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
+
+    monkeypatch.setenv(server_mod.STATIC_DIR_ENV, str(env_dist))
+    assert server_mod.default_static_dir() == env_dist.resolve()
+
+    empty_dir = tmp_path / "empty-dist"
+    empty_dir.mkdir()
+    monkeypatch.setenv(server_mod.STATIC_DIR_ENV, str(empty_dir))
+    assert server_mod.default_static_dir() is None
+
+    monkeypatch.delenv(server_mod.STATIC_DIR_ENV, raising=False)
+    fake_pkg = tmp_path / "site-packages" / "homelab_fleet" / "server.py"
+    fake_pkg.parent.mkdir(parents=True)
+    fake_pkg.write_text("", encoding="utf-8")
+    monkeypatch.setattr(server_mod, "__file__", str(fake_pkg))
+
+    cwd_root = tmp_path / "app-cwd"
+    cwd_dist = cwd_root / "web" / "dist"
+    cwd_dist.mkdir(parents=True)
+    monkeypatch.chdir(cwd_root)
+    assert server_mod.default_static_dir() is None
+    (cwd_dist / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
+    assert server_mod.default_static_dir() == cwd_dist.resolve()
+
+    captured: dict[str, object] = {}
+
+    def _fake_build_app(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(cli_mod, "build_app", _fake_build_app)
+    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_kw: None)
+    cli_dist = tmp_path / "cli-dist"
+    cli_dist.mkdir()
+    rc = cli_main(
+        [
+            "--data-dir",
+            str(tmp_path / "serve-data"),
+            "serve",
+            "--static-dir",
+            str(cli_dist),
+            "--allow-host",
+            "brain-1.home.arpa",
+            "--trusted-proxy",
+            "172.29.0.2",
+            "--no-local-operator",
+        ]
+    )
+    assert rc == 0
+    assert captured["static_dir"] == cli_dist.resolve()
+    assert captured["allow_local_operator"] is False
+    assert captured["trusted_proxies"] == ["172.29.0.2"]

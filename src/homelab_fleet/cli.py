@@ -272,6 +272,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve_cmd.add_argument("--allow-host", action="append", default=[], help="Additional allowed Host/Origin names.")
     serve_cmd.add_argument("--trusted-proxy", action="append", default=[], help="Trusted reverse-proxy IP for SSO.")
     serve_cmd.add_argument(
+        "--static-dir",
+        type=Path,
+        default=None,
+        help="Override built WebUI static directory (defaults to HOMELAB_FLEET_STATIC_DIR or ./web/dist).",
+    )
+    serve_cmd.add_argument(
         "--no-local-operator",
         action="store_true",
         help="Disable direct unauthenticated loopback operator access (recommended on shared Docker hosts).",
@@ -360,6 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         allowed = [*LOOPBACK_HOSTS, *args.allow_host]
         app = build_app(
             paths=paths,
+            static_dir=args.static_dir.expanduser().resolve() if args.static_dir else None,
             allowed_hosts=allowed,
             trusted_proxies=args.trusted_proxy,
             allow_local_operator=not args.no_local_operator,
