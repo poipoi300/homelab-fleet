@@ -33602,7 +33602,7 @@
       {
         "confirm": false,
         "danger": false,
-        "description": "Return SQL-downsampled numeric telemetry series from metrics.sqlite without bloating Service.State.",
+        "description": "Return SQL-downsampled dynamic telemetry series and versioned node specs from metrics.sqlite.",
         "id": "query-metrics",
         "input_schema": {
           "additionalProperties": false,
@@ -33773,10 +33773,151 @@
               ],
               "title": "MetricSeries",
               "type": "object"
+            },
+            "NodeSpecsCard": {
+              "additionalProperties": false,
+              "description": "Neofetch-style current specs plus dated version history for one fleet node.",
+              "properties": {
+                "history": {
+                  "items": {
+                    "$ref": "#/$defs/SpecRevisionEntry"
+                  },
+                  "title": "History",
+                  "type": "array"
+                },
+                "live": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Live",
+                  "type": "object"
+                },
+                "node_id": {
+                  "title": "Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "recorded_at": {
+                  "title": "Recorded At",
+                  "type": "number"
+                },
+                "revision": {
+                  "title": "Revision",
+                  "type": "integer"
+                },
+                "spec_hash": {
+                  "title": "Spec Hash",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "specs": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Specs",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "node_id",
+                "revision",
+                "recorded_at",
+                "spec_hash"
+              ],
+              "title": "NodeSpecsCard",
+              "type": "object"
+            },
+            "SpecFieldChange": {
+              "additionalProperties": false,
+              "description": "Single hardware or OS spec field diff between consecutive spec revisions.",
+              "properties": {
+                "after": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "After"
+                },
+                "before": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Before"
+                },
+                "field": {
+                  "title": "Field",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "field"
+              ],
+              "title": "SpecFieldChange",
+              "type": "object"
+            },
+            "SpecRevisionEntry": {
+              "additionalProperties": false,
+              "description": "One dated, content-hashed hardware/OS spec snapshot in a node's changelog.",
+              "properties": {
+                "changes": {
+                  "items": {
+                    "$ref": "#/$defs/SpecFieldChange"
+                  },
+                  "title": "Changes",
+                  "type": "array"
+                },
+                "recorded_at": {
+                  "title": "Recorded At",
+                  "type": "number"
+                },
+                "revision": {
+                  "title": "Revision",
+                  "type": "integer"
+                },
+                "spec_hash": {
+                  "title": "Spec Hash",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "specs": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Specs",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "revision",
+                "recorded_at",
+                "spec_hash"
+              ],
+              "title": "SpecRevisionEntry",
+              "type": "object"
             }
           },
           "additionalProperties": false,
-          "description": "Downsampled metrics payload returned by `inventory.query-metrics` (never stored in WS Service.State).",
+          "description": "Downsampled metrics and versioned node specs returned by `inventory.query-metrics`.",
           "properties": {
             "available_metrics": {
               "items": {
@@ -33799,6 +33940,13 @@
             "generated_at": {
               "title": "Generated At",
               "type": "number"
+            },
+            "node_specs": {
+              "items": {
+                "$ref": "#/$defs/NodeSpecsCard"
+              },
+              "title": "Node Specs",
+              "type": "array"
             },
             "series": {
               "items": {

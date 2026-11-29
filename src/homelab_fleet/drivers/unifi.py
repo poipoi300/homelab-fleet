@@ -134,8 +134,9 @@ class UniFiSwitchDriver:
                 else f"UniFi unreachable: {type(error).__name__}"
             )
             return NodeObservation(node_id=node.id, status="offline", observed_at=now, detail=detail)
-        ports = dev.get("port_table", [])
-        port_list = ports if isinstance(ports, list) else []
+        ports = dev.get("port_table")
+        has_ports = isinstance(ports, list)
+        port_list: list[Any] = ports if isinstance(ports, list) else []
         up_ports = sum(1 for p in port_list if isinstance(p, dict) and p.get("up") is True)
         poe_watts = round(
             sum(
@@ -147,13 +148,18 @@ class UniFiSwitchDriver:
             ),
             1,
         )
+        metrics: dict[str, JsonValue] = {"ports_up": up_ports, "poe_watts": poe_watts}
+        if has_ports:
+            metrics["ports_total"] = len(port_list)
+        else:
+            metrics["spec_unavailable"] = ["switch_ports"]
         return NodeObservation(
             node_id=node.id,
             status="online" if dev.get("state", 1) == 1 else "degraded",
             observed_at=now,
             detail=f"UniFi switch online ({up_ports}/{len(port_list) or node.config.port_count} ports up)",
             listening_ports=[443],
-            metrics={"ports_up": up_ports, "ports_total": len(port_list), "poe_watts": poe_watts},
+            metrics=metrics,
         )
 
     async def snapshot(self, node: FleetNode, _graph: TopologyGraph, ctx: DriverContext) -> ApplySnapshot:

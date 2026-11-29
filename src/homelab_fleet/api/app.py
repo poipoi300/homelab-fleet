@@ -30,12 +30,18 @@ from homelab_fleet.api.access import (
 )
 from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
-from homelab_fleet.core.metrics_db import DEFAULT_RETENTION_S, format_prometheus_text
+from homelab_fleet.core.metrics_db import (
+    DEFAULT_RETENTION_S,
+    STATIC_SPEC_METRICS,
+    format_prometheus_text,
+    merge_latest_samples,
+)
 from homelab_fleet.core.runtime import Runtime, StatePatch, StateSnapshot
 from homelab_fleet.core.service import TIER_ORDER, ActionError, BoundAction, Service
 from homelab_fleet.domain.secrets import scrub_loc_segment, scrub_secrets_in_text
 from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.profiles import EnrollmentRedeemResult, ProfilesService, RedeemEnrollmentInput
+from homelab_fleet.services.topology import TopologyService
 
 _MAX_ENROLL_BODY_BYTES = 16 * 1024
 _MAX_API_BODY_BYTES = 2 * 1024 * 1024
@@ -525,9 +531,25 @@ def create_app(
         if not ready.is_set():
             raise HTTPException(status_code=503, detail="starting")
         inv = runtime.services.get("inventory")
+        topo = runtime.services.get("topology")
+        active_node_ids: set[str] | None = None
+        if isinstance(topo, TopologyService):
+            await topo.reload_from_db()
+            active_node_ids = {node.id for node in topo.committed.nodes}
+            if isinstance(inv, InventoryService):
+                active_node_ids.add(inv.config.local_host_node_id)
         slowest_s = max(300.0, float(inv.config.poll_interval_s) * 10.0) if isinstance(inv, InventoryService) else 300.0
         max_age_s = min(DEFAULT_RETENTION_S, max(600.0, 3.0 * slowest_s))
-        samples = await runtime.metrics_db.latest_samples(max_age_s=max_age_s)
+        db_samples = await runtime.metrics_db.latest_samples(max_age_s=max_age_s)
+        db_static = await runtime.metrics_db.latest_static_gauges(max_age_s=max_age_s)
+        mem_static = (
+            inv.fresh_static_prometheus_samples(max_age_s=max_age_s) if isinstance(inv, InventoryService) else []
+        )
+        if active_node_ids is not None:
+            db_samples = [s for s in db_samples if s.metric not in STATIC_SPEC_METRICS or s.node_id in active_node_ids]
+            db_static = [s for s in db_static if s.node_id in active_node_ids]
+            mem_static = [s for s in mem_static if s.node_id in active_node_ids]
+        samples = merge_latest_samples(db_samples, db_static, mem_static)
         return PlainTextResponse(
             format_prometheus_text(samples),
             media_type="text/plain; version=0.0.4; charset=utf-8",

@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from homelab_fleet.core.metrics_db import (
+    DEFAULT_RETENTION_S,
+    LatestSample,
+    LiveSpecSnapshot,
     MetricsQueryInput,
     MetricsQueryResult,
+    SpecSnapshotInput,
+    extract_live_spec_summary,
+    extract_node_specs_bundle,
     extract_numeric_metrics,
+    extract_static_prometheus_samples,
 )
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error
@@ -39,6 +48,21 @@ if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
 ObservationListener = Callable[[NodeObservation], None]
+
+
+def _node_probe_fingerprint(node: FleetNode) -> str:
+    """Deterministic fingerprint of a probe target's lifecycle, kind, and typed configuration."""
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "lifecycle": node.lifecycle,
+                "kind": node.kind,
+                "config": node.config.model_dump(mode="json"),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 class InventoryConfig(BaseModel):
@@ -149,6 +173,9 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         self._listeners: list[ObservationListener] = []
         self._sampler_task: asyncio.Task[None] | None = None
         self._last_node_poll: dict[str, float] = {}
+        self._last_static_samples: dict[tuple[str, str], LatestSample] = {}
+        self._obs_fingerprints: dict[str, str] = {}
+        self._obs_commit_lock = asyncio.Lock()
         self._last_prune_at: float = 0.0
 
     def listen(self, callback: ObservationListener) -> None:
@@ -166,30 +193,140 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             return max(60.0, base * 2.0)
         return base
 
-    async def _record_observations(self, observations: Iterable[NodeObservation]) -> None:
+    @staticmethod
+    def _merge_observation_map(
+        base: dict[str, NodeObservation],
+        incoming: Iterable[NodeObservation],
+    ) -> dict[str, NodeObservation]:
+        merged = dict(base)
+        for obs in incoming:
+            existing = merged.get(obs.node_id)
+            if existing is None or obs.observed_at >= existing.observed_at:
+                merged[obs.node_id] = obs
+        return merged
+
+    def _cache_static_samples(
+        self,
+        observations: Iterable[NodeObservation],
+        *,
+        valid_ids: set[str] | None = None,
+        target_fingerprints: Mapping[str, str] | None = None,
+    ) -> None:
+        now = time.time()
+        if target_fingerprints:
+            changed_nodes = {
+                nid
+                for nid, fp in target_fingerprints.items()
+                if nid in self._obs_fingerprints and self._obs_fingerprints[nid] != fp
+            }
+            for nid in changed_nodes:
+                self._last_static_samples = {k: v for k, v in self._last_static_samples.items() if k[0] != nid}
+            for nid, fp in target_fingerprints.items():
+                self._obs_fingerprints[nid] = fp
+        fresh = extract_static_prometheus_samples(
+            ((obs.node_id, obs.observed_at, obs.metrics) for obs in observations),
+            max_age_s=DEFAULT_RETENTION_S,
+            now=now,
+        )
+        for sample in fresh:
+            key = (sample.node_id, sample.metric)
+            prev = self._last_static_samples.get(key)
+            if prev is None or sample.ts >= prev.ts:
+                self._last_static_samples[key] = sample
+        cutoff = now - DEFAULT_RETENTION_S
+        stale = [
+            key
+            for key, sample in self._last_static_samples.items()
+            if sample.ts < cutoff
+            or (valid_ids is not None and key[0] not in valid_ids and key[0] != self.config.local_host_node_id)
+        ]
+        for key in stale:
+            self._last_static_samples.pop(key, None)
+        if valid_ids is not None:
+            for nid in list(self._obs_fingerprints):
+                if nid not in valid_ids and nid != self.config.local_host_node_id:
+                    self._obs_fingerprints.pop(nid, None)
+
+    def fresh_static_prometheus_samples(self, *, max_age_s: float, now: float | None = None) -> list[LatestSample]:
+        """Return latest valid static capacity gauges within `max_age_s` across recent observations."""
+        ref_now = time.time() if now is None else now
+        since = ref_now - max_age_s
+        from_state = extract_static_prometheus_samples(
+            ((obs.node_id, obs.observed_at, obs.metrics) for obs in self.state.node_observations.values()),
+            max_age_s=max_age_s,
+            now=ref_now,
+        )
+        merged: dict[tuple[str, str], LatestSample] = {
+            key: sample for key, sample in self._last_static_samples.items() if sample.ts >= since
+        }
+        for sample in from_state:
+            key = (sample.node_id, sample.metric)
+            prev = merged.get(key)
+            if prev is None or sample.ts >= prev.ts:
+                merged[key] = sample
+        return list(merged.values())
+
+    async def _record_observations(
+        self,
+        observations: Iterable[NodeObservation],
+        *,
+        valid_ids: set[str] | None = None,
+        topology_revision: int | None = None,
+        target_fingerprints: Mapping[str, str] | None = None,
+    ) -> bool:
+        obs_list = list(observations)
         rows: list[tuple[str, str, float, float]] = []
-        for obs in observations:
+        spec_inputs: list[SpecSnapshotInput] = []
+        for obs in obs_list:
             for metric_name, value in extract_numeric_metrics(obs.metrics, status=obs.status):
                 rows.append((obs.node_id, metric_name, obs.observed_at, value))
-        if rows:
-            try:
-                await self.runtime.metrics_db.record_batch(rows)
-            except Exception:
-                self.runtime.log.exception("failed to persist telemetry samples to metrics.sqlite")
+            bundle = extract_node_specs_bundle(obs.metrics)
+            spec_inputs.append(
+                SpecSnapshotInput(
+                    node_id=obs.node_id,
+                    display=bundle.display,
+                    canonical=bundle.canonical,
+                    unavailable=bundle.unavailable,
+                    preserve_missing=obs.status != "online",
+                    recorded_at=obs.observed_at,
+                )
+            )
+        static_samples = extract_static_prometheus_samples(
+            ((obs.node_id, obs.observed_at, obs.metrics) for obs in obs_list),
+            max_age_s=DEFAULT_RETENTION_S,
+        )
+        keep_ids = (valid_ids | {self.config.local_host_node_id}) if valid_ids is not None else None
+        try:
+            accepted = await self.runtime.metrics_db.commit_observation_batch(
+                metric_rows=rows,
+                static_samples=static_samples,
+                spec_snapshots=spec_inputs,
+                topology_revision=topology_revision,
+                keep_node_ids=keep_ids,
+                target_fingerprints=target_fingerprints,
+            )
+        except Exception:
+            self.runtime.log.exception("failed to commit telemetry batch to metrics.sqlite")
+            accepted = True
+        if not accepted:
+            return False
+        self._cache_static_samples(obs_list, valid_ids=valid_ids, target_fingerprints=target_fingerprints)
+        return True
 
     async def _probe_live_nodes(
         self,
         *,
         due_only: bool = False,
         mono_now: float | None = None,
-    ) -> tuple[dict[str, NodeObservation], list[str], set[str]]:
+    ) -> tuple[dict[str, NodeObservation], list[str], set[str] | None, dict[str, str]]:
         if self._drivers is None:
-            return {}, [], set()
+            return {}, [], None, {}
         await self._topology.reload_from_db()
         graph = self._topology.committed
         valid_ids = {node.id for node in graph.nodes}
         current_mono = time.monotonic() if mono_now is None else mono_now
         targets: list[tuple[str, asyncio.Task[NodeObservation]]] = []
+        probed_fingerprints: dict[str, str] = {}
         for node in graph.nodes:
             if node.lifecycle != "live" or node.id == self.config.local_host_node_id:
                 continue
@@ -201,48 +338,151 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 if last_polled is not None and (current_mono - last_polled) < self._interval_for_kind(node.kind):
                     continue
             self._last_node_poll[node.id] = current_mono
+            probed_fingerprints[node.id] = _node_probe_fingerprint(node)
             targets.append((node.id, asyncio.create_task(driver.observe(node, graph, self._driver_ctx))))
         if not targets:
-            return {}, [], valid_ids
+            return {}, [], valid_ids, probed_fingerprints
         results = await asyncio.gather(*(task for _, task in targets), return_exceptions=True)
         observed: dict[str, NodeObservation] = {}
         warnings: list[str] = []
         for (node_id, _task), item in zip(targets, results, strict=True):
             if isinstance(item, NodeObservation):
                 observed[item.node_id] = item
-                self._notify(item)
             elif isinstance(item, BaseException):
                 warnings.append(f"probe failed for {node_id}: {type(item).__name__}")
-        return observed, warnings, valid_ids
+        return observed, warnings, valid_ids, probed_fingerprints
+
+    async def _commit_probe_results(
+        self,
+        *,
+        local_obs: NodeObservation | None,
+        remote_obs: dict[str, NodeObservation],
+        probed_remote: bool,
+        probed_fingerprints: Mapping[str, str],
+        last_scanned_at: float,
+        discovered_services: list[DiscoveredService] | None = None,
+        scan_warnings: list[str] | None = None,
+    ) -> InventoryState:
+        """Atomically serialize DB writes, target-config checks, pruning, and state publication."""
+        async with self._obs_commit_lock:
+            valid_ids: set[str] | None = None
+            current_fps: dict[str, str] = {}
+            committed_rev: int | None = None
+            batch: list[NodeObservation] = []
+            for _attempt in range(3):
+                valid_ids = None
+                committed_rev = None
+                current_fps = {}
+                surviving_remote = remote_obs
+                if probed_remote:
+                    await self._topology.reload_from_db()
+                    committed = self._topology.committed
+                    committed_rev = committed.revision
+                    committed_map = committed.node_map()
+                    valid_ids = set(committed_map)
+                    current_fps = {nid: _node_probe_fingerprint(node) for nid, node in committed_map.items()}
+                    surviving_remote = {
+                        nid: item
+                        for nid, item in remote_obs.items()
+                        if (node := committed_map.get(nid)) is not None
+                        and node.lifecycle == "live"
+                        and current_fps[nid] == probed_fingerprints.get(nid)
+                    }
+                batch = []
+                if local_obs is not None:
+                    batch.append(local_obs)
+                batch.extend(surviving_remote.values())
+                accepted = await self._record_observations(
+                    batch,
+                    valid_ids=valid_ids,
+                    topology_revision=committed_rev,
+                    target_fingerprints=current_fps if probed_remote else None,
+                )
+                if accepted:
+                    break
+            else:
+                # Another runtime kept advancing topology faster than retries; refresh without stale writes.
+                if probed_remote:
+                    await self._topology.reload_from_db()
+                    committed = self._topology.committed
+                    committed_rev = committed.revision
+                    committed_map = committed.node_map()
+                    valid_ids = set(committed_map)
+                    current_fps = {nid: _node_probe_fingerprint(node) for nid, node in committed_map.items()}
+                batch = [local_obs] if local_obs is not None else []
+
+            # Re-verify committed topology right before state publication so a post-commit topology swap
+            # in another runtime cannot publish a removed or re-targeted node into InventoryState.
+            if probed_remote:
+                await self._topology.reload_from_db()
+                latest_committed = self._topology.committed
+                if latest_committed.revision != committed_rev:
+                    latest_map = latest_committed.node_map()
+                    valid_ids = set(latest_map)
+                    latest_fps = {nid: _node_probe_fingerprint(node) for nid, node in latest_map.items()}
+                    batch = [
+                        item
+                        for item in batch
+                        if item.node_id == self.config.local_host_node_id
+                        or (
+                            (node := latest_map.get(item.node_id)) is not None
+                            and node.lifecycle == "live"
+                            and latest_fps[item.node_id] == probed_fingerprints.get(item.node_id)
+                        )
+                    ]
+                    self._cache_static_samples(batch, valid_ids=valid_ids, target_fingerprints=latest_fps)
+                    current_fps = latest_fps
+
+            merged: dict[str, NodeObservation] = dict(self.state.node_observations)
+            if valid_ids is not None:
+                merged = {
+                    k: v
+                    for k, v in merged.items()
+                    if k == self.config.local_host_node_id
+                    or (k in valid_ids and (k not in current_fps or self._obs_fingerprints.get(k) == current_fps[k]))
+                }
+            merged = self._merge_observation_map(merged, batch)
+            prev_local = self.state.local_observation
+            next_local = (
+                local_obs
+                if local_obs is not None and (prev_local is None or local_obs.observed_at >= prev_local.observed_at)
+                else prev_local
+            )
+            updates: dict[str, object] = {
+                "local_observation": next_local,
+                "node_observations": merged,
+                "last_scanned_at": last_scanned_at,
+            }
+            if discovered_services is not None:
+                updates["discovered_services"] = discovered_services
+            if scan_warnings is not None:
+                updates["scan_warnings"] = scan_warnings
+            state = self.state.model_copy(update=updates)
+            self.set_state(state)
+        for item in batch:
+            self._notify(item)
+        return state
 
     async def _sample_once(self) -> None:
         """One background sampling tick calling internal observers directly (no audit spam)."""
         now = time.time()
         mono_now = time.monotonic()
         obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
-        batch: list[NodeObservation] = [obs]
         remote_obs: dict[str, NodeObservation] = {}
-        valid_ids: set[str] = set()
-        if self.config.enable_remote_probes:
-            remote_obs, _warnings, valid_ids = await self._probe_live_nodes(due_only=True, mono_now=mono_now)
-            batch.extend(remote_obs.values())
-        await self._record_observations(batch)
-        # Snapshot state AFTER awaits so concurrent scan()/probe_fleet() observations are preserved.
-        merged: dict[str, NodeObservation] = dict(self.state.node_observations)
-        if valid_ids:
-            merged = {k: v for k, v in merged.items() if k in valid_ids or k == obs.node_id}
-        merged[obs.node_id] = obs
-        merged.update(remote_obs)
-        self.set_state(
-            self.state.model_copy(
-                update={
-                    "local_observation": obs,
-                    "node_observations": merged,
-                    "last_scanned_at": now,
-                }
+        probed_fps: dict[str, str] = {}
+        probed_remote = False
+        if self.config.enable_remote_probes and self._drivers is not None:
+            remote_obs, _warnings, valid_ids, probed_fps = await self._probe_live_nodes(
+                due_only=True, mono_now=mono_now
             )
+            probed_remote = valid_ids is not None
+        await self._commit_probe_results(
+            local_obs=obs,
+            remote_obs=remote_obs,
+            probed_remote=probed_remote,
+            probed_fingerprints=probed_fps,
+            last_scanned_at=now,
         )
-        self._notify(obs)
         if mono_now - self._last_prune_at >= 600.0:
             try:
                 await self.runtime.metrics_db.prune(now)
@@ -282,6 +522,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     @override
     async def start(self) -> None:
         obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+        self._cache_static_samples([obs])
         if self._enable_background_sampler:
             await self._record_observations([obs])
         self._last_prune_at = time.monotonic()
@@ -304,6 +545,10 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     async def on_config_changed(self, previous: InventoryConfig) -> None:
         if previous.local_host_node_id != self.config.local_host_node_id:
             obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+            self._last_static_samples = {
+                k: v for k, v in self._last_static_samples.items() if k[0] != previous.local_host_node_id
+            }
+            self._cache_static_samples([obs])
             if self._enable_background_sampler:
                 await self._record_observations([obs])
             merged = {k: v for k, v in self.state.node_observations.items() if k != previous.local_host_node_id}
@@ -335,47 +580,35 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 warnings=scan_warnings,
             ),
         )
-        observations: dict[str, NodeObservation] = dict(self.state.node_observations)
-        observations[obs.node_id] = obs
-        recorded: list[NodeObservation] = [obs]
+        probed_remote = False
+        remote_obs: dict[str, NodeObservation] = {}
+        probed_fps: dict[str, str] = {}
         if self.config.enable_remote_probes:
-            remote_obs, probe_warnings, valid_ids = await self._probe_live_nodes()
-            observations = {k: v for k, v in observations.items() if k in valid_ids or k == obs.node_id}
-            observations.update(remote_obs)
-            recorded.extend(remote_obs.values())
+            remote_obs, probe_warnings, valid_ids, probed_fps = await self._probe_live_nodes()
+            probed_remote = valid_ids is not None
             scan_warnings.extend(probe_warnings)
-        await self._record_observations(recorded)
-        state = InventoryState(
-            local_observation=obs,
-            node_observations=observations,
+        return await self._commit_probe_results(
+            local_obs=obs,
+            remote_obs=remote_obs,
+            probed_remote=probed_remote,
+            probed_fingerprints=probed_fps,
+            last_scanned_at=time.time(),
             discovered_services=found,
             scan_warnings=scan_warnings,
-            last_scanned_at=time.time(),
         )
-        self.set_state(state)
-        self._notify(obs)
-        return state
 
     @action(title="Probe live fleet drivers", min_tier="plan_only")
     async def probe_fleet(self, _request: NoInput) -> InventoryState:
         """Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps)."""
-        remote, probe_warnings, valid_ids = await self._probe_live_nodes()
-        await self._record_observations(remote.values())
-        merged = {
-            k: v
-            for k, v in self.state.node_observations.items()
-            if not valid_ids or k in valid_ids or k == self.config.local_host_node_id
-        }
-        merged.update(remote)
-        state = self.state.model_copy(
-            update={
-                "node_observations": merged,
-                "scan_warnings": probe_warnings,
-                "last_scanned_at": time.time(),
-            }
+        remote, probe_warnings, valid_ids, probed_fps = await self._probe_live_nodes()
+        return await self._commit_probe_results(
+            local_obs=None,
+            remote_obs=remote,
+            probed_remote=valid_ids is not None,
+            probed_fingerprints=probed_fps,
+            last_scanned_at=time.time(),
+            scan_warnings=probe_warnings,
         )
-        self.set_state(state)
-        return state
 
     @action(
         title="Query time-series metrics",
@@ -383,8 +616,19 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         min_tier="read_only",
     )
     async def query_metrics(self, request: MetricsQueryInput) -> MetricsQueryResult:
-        """Return SQL-downsampled numeric telemetry series from metrics.sqlite without bloating Service.State."""
-        return await self.runtime.metrics_db.query_series(request)
+        """Return SQL-downsampled dynamic telemetry series and versioned node specs from metrics.sqlite."""
+        live_by_node: dict[str, LiveSpecSnapshot] = {}
+        for nid, obs in self.state.node_observations.items():
+            live = extract_live_spec_summary(obs.metrics)
+            if live:
+                bundle = extract_node_specs_bundle(obs.metrics)
+                live_by_node[nid] = LiveSpecSnapshot(
+                    observed_at=obs.observed_at,
+                    canonical=bundle.canonical,
+                    values=live,
+                    unavailable=bundle.unavailable,
+                )
+        return await self.runtime.metrics_db.query_series(request, live_by_node=live_by_node)
 
     @action(title="Import discovered services into draft", min_tier="plan_only")
     async def import_to_draft(self, request: ImportDiscoveredInput) -> Draft:

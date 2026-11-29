@@ -7,7 +7,9 @@ import hashlib
 import os
 import platform
 import re
+import shutil
 import socket
+import subprocess
 import threading
 import time
 import tomllib
@@ -232,6 +234,141 @@ _LAST_CPU_PCT: float = 0.0
 _CPU_MIN_DELTA_S = 0.05
 _CPU_MAX_AGE_S = 120.0
 
+_SPEC_CACHE_LOCK = threading.Lock()
+_CACHED_GPU_SUMMARY: str | None = None
+_CACHED_GPU_OK = False
+_GPU_CACHE_AT: float = float("-inf")
+_GPU_CACHE_TTL_S = 300.0
+_LSPCI_QUOTED_RE = re.compile(r'"([^"]*)"')
+_BRACKET_MODEL_RE = re.compile(r"\[([^\]]+)\]")
+
+
+def _safe_spec_text(raw: str | None) -> str | None:
+    """Normalize optional host spec text and drop control chars or secret-like strings safely."""
+    if raw is None:
+        return None
+    stripped_ctrl = "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) or ch in "\t\n\r" else " " for ch in raw)
+    cleaned = " ".join(stripped_ctrl.strip().split())
+    if not cleaned or len(cleaned) > 200 or find_secret_violation(cleaned) is not None:
+        return None
+    return cleaned
+
+
+def _read_os_pretty_name() -> tuple[str | None, bool]:
+    """Read human-friendly OS name from `/etc/os-release` on Linux, falling back to `platform.system()`."""
+    os_release = Path("/etc/os-release")
+    if os_release.is_file():
+        try:
+            for line in os_release.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if raw:
+                        safe = _safe_spec_text(raw)
+                        return (safe, safe is not None)
+        except OSError:
+            return (None, False)
+    fallback = _safe_spec_text(platform.system() or "Unknown OS")
+    return (fallback, fallback is not None)
+
+
+def _read_cpu_model() -> tuple[str | None, bool]:
+    """Read host CPU marketing model name from `/proc/cpuinfo` (or `platform.processor()`)."""
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        try:
+            for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.lower().startswith("model name") and ":" in line:
+                    raw = line.split(":", 1)[1]
+                    if raw.strip():
+                        safe = _safe_spec_text(raw)
+                        return (safe, safe is not None)
+        except OSError:
+            return (None, False)
+    proc = _safe_spec_text(platform.processor())
+    return (proc, True)
+
+
+def _format_gpu_entry(vendor: str, device: str) -> str:
+    short_vendor = (
+        "NVIDIA"
+        if "nvidia" in vendor.lower()
+        else "AMD"
+        if "amd" in vendor.lower() or "advanced micro devices" in vendor.lower()
+        else "Intel"
+        if "intel" in vendor.lower()
+        else vendor.split()[0]
+        if vendor.strip()
+        else ""
+    )
+    bracket = _BRACKET_MODEL_RE.search(device)
+    model = bracket.group(1).strip() if bracket else device.strip()
+    if short_vendor and short_vendor.lower() not in model.lower():
+        return f"{short_vendor} {model}".strip()
+    return model
+
+
+def _parse_lspci_gpus(output: str) -> str | None:
+    counts: dict[str, int] = {}
+    for line in output.splitlines():
+        fields = _LSPCI_QUOTED_RE.findall(line)
+        if len(fields) < 3:
+            continue
+        cls_name, vendor, device = fields[0], fields[1], fields[2]
+        if not any(tag in cls_name.lower() for tag in ("vga", "3d controller", "display controller")):
+            continue
+        formatted = _format_gpu_entry(vendor, device)
+        if formatted:
+            counts[formatted] = counts.get(formatted, 0) + 1
+    if not counts:
+        return None
+    ordered = sorted(counts.items(), key=lambda kv: (kv[0].lower(), kv[0]))
+    return "; ".join(f"{cnt}x {name}" if cnt > 1 else name for name, cnt in ordered)
+
+
+def _read_gpu_summary(*, now_mono: float | None = None) -> tuple[str | None, bool]:
+    """Probe local GPU models read-only via `lspci -mm` with a bounded TTL cache (no shell)."""
+    global _CACHED_GPU_SUMMARY, _CACHED_GPU_OK, _GPU_CACHE_AT
+    now = time.monotonic() if now_mono is None else now_mono
+    with _SPEC_CACHE_LOCK:
+        if (now - _GPU_CACHE_AT) < _GPU_CACHE_TTL_S:
+            return _CACHED_GPU_SUMMARY, _CACHED_GPU_OK
+        lspci_bin = shutil.which("lspci")
+        if lspci_bin is None:
+            _CACHED_GPU_SUMMARY = None
+            _CACHED_GPU_OK = False
+            _GPU_CACHE_AT = now
+            return None, False
+        try:
+            proc = subprocess.run(
+                [lspci_bin, "-mm"],
+                check=False,
+                capture_output=True,
+                timeout=2.0,
+            )
+            if proc.returncode == 0:
+                decoded = proc.stdout.decode("utf-8", errors="replace")
+                parsed = _parse_lspci_gpus(decoded)
+                if parsed is None:
+                    _CACHED_GPU_SUMMARY = None
+                    _CACHED_GPU_OK = True
+                else:
+                    safe = _safe_spec_text(parsed)
+                    _CACHED_GPU_SUMMARY = safe
+                    _CACHED_GPU_OK = safe is not None
+                _GPU_CACHE_AT = now
+            else:
+                _CACHED_GPU_SUMMARY = None
+                _CACHED_GPU_OK = False
+                _GPU_CACHE_AT = now
+        except subprocess.TimeoutExpired:
+            # Leave uncached so a transient load spike retries on the next tick, and mark reading unavailable.
+            return None, False
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            _CACHED_GPU_SUMMARY = None
+            _CACHED_GPU_OK = False
+            _GPU_CACHE_AT = now
+        return _CACHED_GPU_SUMMARY, _CACHED_GPU_OK
+
 
 def _cpu_total(times: Any) -> float:
     total = sum(float(v) for v in times)
@@ -277,24 +414,76 @@ def _sample_cpu_percent() -> float:
 
 
 def observe_local_host(node_id: str) -> NodeObservation:
-    """Sample live local CPU, memory, disk, load, and OS metadata via psutil (cross-platform, read-only)."""
+    """Sample live local CPU, memory, disk, load, and neofetch-style host specs via psutil (read-only)."""
+    started_at = time.time()
     mem = psutil.virtual_memory()
     cpu_pct = _sample_cpu_percent()
+    unavailable: list[str] = []
+
+    safe_hostname = _safe_spec_text(socket.gethostname())
+    if safe_hostname is None:
+        unavailable.append("hostname")
+    safe_sys_name = _safe_spec_text(platform.system())
+    os_pretty, os_ok = _read_os_pretty_name()
+    if not os_ok:
+        unavailable.append("os")
+    raw_kernel = f"{platform.system()} {platform.release()}".strip() if platform.release() else platform.system()
+    safe_kernel = _safe_spec_text(raw_kernel)
+    if safe_kernel is None:
+        unavailable.append("kernel")
+    safe_arch = _safe_spec_text(platform.machine())
+    if safe_arch is None:
+        unavailable.append("arch")
+
     metrics: dict[str, JsonValue] = {
-        "hostname": socket.gethostname(),
-        "os": platform.system(),
         "cpu_count": psutil.cpu_count(logical=True) or 1,
         "cpu_percent": round(cpu_pct, 1),
         "ram_used_bytes": int(mem.used),
         "ram_total_bytes": int(mem.total),
         "ram_percent": round(mem.percent, 1),
     }
+    if safe_hostname is not None:
+        metrics["hostname"] = safe_hostname
+    if os_ok and safe_sys_name is not None:
+        metrics["os"] = safe_sys_name
+    if os_pretty is not None:
+        metrics["os_pretty"] = os_pretty
+    if safe_kernel is not None:
+        metrics["kernel"] = safe_kernel
+    if safe_arch is not None:
+        metrics["arch"] = safe_arch
+
+    physical_cores = psutil.cpu_count(logical=False)
+    if isinstance(physical_cores, int) and physical_cores > 0:
+        metrics["cpu_physical_cores"] = physical_cores
+    cpu_model, cpu_ok = _read_cpu_model()
+    if cpu_model is not None:
+        metrics["cpu_model"] = cpu_model
+    elif not cpu_ok:
+        unavailable.append("cpu")
+    gpu_summary, gpu_ok = _read_gpu_summary()
+    if gpu_summary is not None:
+        metrics["gpu"] = gpu_summary
+    elif not gpu_ok:
+        unavailable.append("gpu")
     with contextlib.suppress(OSError):
-        metrics["disk_percent"] = round(psutil.disk_usage("/").percent, 1)
+        boot_ts = psutil.boot_time()
+        uptime_s = max(0, int(time.time() - boot_ts))
+        metrics["uptime_s"] = uptime_s
+    try:
+        disk = psutil.disk_usage("/")
+        metrics["disk_percent"] = round(disk.percent, 1)
+        metrics["disk_total_bytes"] = int(disk.total)
+        metrics["disk_used_bytes"] = int(disk.used)
+    except OSError:
+        unavailable.append("disk")
     getloadavg = getattr(os, "getloadavg", None)
     if callable(getloadavg):
         with contextlib.suppress(OSError):
             metrics["load_1m"] = round(float(getloadavg()[0]), 2)
+    if unavailable:
+        unavail_list: list[JsonValue] = [*sorted(set(unavailable))]
+        metrics["spec_unavailable"] = unavail_list
     listening: set[int] = set()
     try:
         for conn in psutil.net_connections(kind="inet"):
@@ -302,11 +491,12 @@ def observe_local_host(node_id: str) -> NodeObservation:
                 listening.add(int(conn.laddr.port))
     except (psutil.AccessDenied, OSError):
         pass
+    display_host = safe_hostname or node_id
     return NodeObservation(
         node_id=node_id,
         status="online",
-        observed_at=time.time(),
-        detail=f"{metrics['hostname']} ({metrics['ram_percent']}% RAM)",
+        observed_at=started_at,
+        detail=f"{display_host} ({metrics['ram_percent']}% RAM)",
         listening_ports=sorted(listening),
         metrics=metrics,
     )

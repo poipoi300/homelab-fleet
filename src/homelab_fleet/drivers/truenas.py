@@ -118,31 +118,49 @@ class TrueNasDriver:
                 observed_at=now,
                 detail=detail,
             )
-        version = str(info.get("version", "unknown")) if isinstance(info, dict) else "unknown"
-        pool_list = pools if isinstance(pools, list) else []
-        vm_list = vms if isinstance(vms, list) else []
+        unavailable: list[JsonValue] = []
+        raw_version = info.get("version") if isinstance(info, dict) else None
+        version = str(raw_version).strip() if isinstance(raw_version, str) and raw_version.strip() else None
+        if version is None:
+            unavailable.append("version")
+        has_pools = isinstance(pools, list)
+        has_vms = isinstance(vms, list)
+        pool_list = pools if has_pools else []
+        vm_list = vms if has_vms else []
+        if not has_pools:
+            unavailable.append("zfs_pools")
+        if not has_vms:
+            unavailable.append("vms")
         healthy_pools = sum(1 for p in pool_list if isinstance(p, dict) and p.get("status") == "ONLINE")
         running_vms = sum(
             1
             for v in vm_list
             if isinstance(v, dict) and isinstance(v.get("status"), dict) and v["status"].get("state") == "RUNNING"
         )
-        degraded = len(pool_list) > 0 and healthy_pools < len(pool_list)
+        degraded = has_pools and len(pool_list) > 0 and healthy_pools < len(pool_list)
+        metrics: dict[str, JsonValue] = {
+            "pools_online": healthy_pools,
+            "vms_running": running_vms,
+        }
+        if version is not None:
+            metrics["version"] = version
+        if has_pools:
+            metrics["pools_total"] = len(pool_list)
+        if has_vms:
+            metrics["vms_total"] = len(vm_list)
+        if unavailable:
+            metrics["spec_unavailable"] = unavailable
+        display_version = version or "unknown"
         return NodeObservation(
             node_id=node.id,
             status="degraded" if degraded else "online",
             observed_at=now,
             detail=(
-                f"TrueNAS SCALE {version} ({healthy_pools}/{len(pool_list)} pools online, {running_vms} VMs running)"
+                f"TrueNAS SCALE {display_version} "
+                f"({healthy_pools}/{len(pool_list)} pools online, {running_vms} VMs running)"
             ),
             listening_ports=[443],
-            metrics={
-                "version": version,
-                "pools_total": len(pool_list),
-                "pools_online": healthy_pools,
-                "vms_total": len(vm_list),
-                "vms_running": running_vms,
-            },
+            metrics=metrics,
         )
 
     async def snapshot(self, node: FleetNode, _graph: TopologyGraph, ctx: DriverContext) -> ApplySnapshot:

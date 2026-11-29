@@ -1,6 +1,12 @@
-import { RefreshCw, Search } from "lucide-react";
+import { History, RefreshCw, Search, Server } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { MetricSeries, MetricsQueryResult, MetricWindow } from "@/api/client";
+import type {
+  MetricSeries,
+  MetricsQueryResult,
+  MetricWindow,
+  NodeSpecsCard,
+  SpecRevisionEntry,
+} from "@/api/client";
 
 const WINDOWS: { id: MetricWindow; label: string }[] = [
   { id: "15m", label: "15m" },
@@ -56,6 +62,323 @@ function formatAxisTime(ts: number, window: MetricWindow): string {
     return `${mon}-${day} ${hh}:${mm}`;
   }
   return `${hh}:${mm}`;
+}
+
+export function formatSpecDate(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "—";
+  const date = new Date(ts * 1000);
+  const yyyy = date.getFullYear();
+  const mon = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mon}-${day} ${hh}:${mm}`;
+}
+
+const SPEC_FIELD_ORDER = [
+  "os",
+  "kernel",
+  "hostname",
+  "arch",
+  "cpu",
+  "gpu",
+  "memory",
+  "disk",
+  "version",
+  "zfs_pools",
+  "vms",
+  "switch_ports",
+] as const;
+
+const SPEC_FIELD_LABELS: Record<string, string> = {
+  os: "OS",
+  kernel: "Kernel",
+  hostname: "Host",
+  arch: "Arch",
+  cpu: "CPU",
+  gpu: "GPU",
+  memory: "Memory",
+  disk: "Disk",
+  version: "Version",
+  zfs_pools: "ZFS Pools",
+  vms: "VMs",
+  switch_ports: "Switch Ports",
+  uptime: "Uptime",
+  load: "Load (1m)",
+};
+
+const MONO_SPEC_FIELDS = new Set([
+  "kernel",
+  "hostname",
+  "arch",
+  "memory",
+  "disk",
+  "uptime",
+  "load",
+]);
+
+function specFieldLabel(field: string): string {
+  return (
+    SPEC_FIELD_LABELS[field] ??
+    field
+      .replaceAll("_", " ")
+      .replaceAll("-", " ")
+      .replace(/\b\w/g, (ch) => ch.toUpperCase())
+  );
+}
+
+function NodeSpecsPanel({ card }: { card: NodeSpecsCard }) {
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [selectedRev, setSelectedRev] = useState<number | null>(null);
+  const historyToggleRef = useRef<HTMLButtonElement | null>(null);
+  const latestRevBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const fallbackEntry: SpecRevisionEntry = {
+    revision: card.revision,
+    recorded_at: card.recorded_at,
+    spec_hash: card.spec_hash,
+    specs: card.specs,
+    changes: [],
+  };
+  const activeEntry =
+    (selectedRev !== null
+      ? card.history.find((item) => item.revision === selectedRev)
+      : undefined) ??
+    card.history[0] ??
+    fallbackEntry;
+  const isLatest = activeEntry.revision === card.revision;
+
+  const orderedRows = useMemo(() => {
+    const specs = activeEntry.specs;
+    const rows: Array<{ key: string; label: string; value: string; mono: boolean }> = [];
+    const seen = new Set<string>();
+    for (const key of SPEC_FIELD_ORDER) {
+      let val = specs[key];
+      if (isLatest && key === "memory" && card.live.memory_used) {
+        val = card.live.memory_used;
+      } else if (isLatest && key === "disk" && card.live.disk_used) {
+        val = card.live.disk_used;
+      }
+      if (!val) continue;
+      seen.add(key);
+      rows.push({
+        key,
+        label: specFieldLabel(key),
+        value: val,
+        mono: MONO_SPEC_FIELDS.has(key),
+      });
+    }
+    for (const key of Object.keys(specs).sort()) {
+      if (seen.has(key)) continue;
+      const val = specs[key];
+      if (!val) continue;
+      rows.push({
+        key,
+        label: specFieldLabel(key),
+        value: val,
+        mono: MONO_SPEC_FIELDS.has(key),
+      });
+    }
+    if (isLatest && card.live.uptime) {
+      rows.push({ key: "uptime", label: "Uptime", value: card.live.uptime, mono: true });
+    }
+    if (isLatest && card.live.load) {
+      rows.push({ key: "load", label: "Load (1m)", value: card.live.load, mono: true });
+    }
+    return rows;
+  }, [
+    activeEntry.specs,
+    card.live.disk_used,
+    card.live.load,
+    card.live.memory_used,
+    card.live.uptime,
+    isLatest,
+  ]);
+
+  const title = activeEntry.specs.hostname ?? card.node_id;
+  const revBadgeClass = isLatest
+    ? "figures rounded-full border border-[var(--fleet-info-border)] bg-[var(--fleet-info-bg)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--fleet-info-text)]"
+    : "figures rounded-full border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--fleet-warn-text)]";
+
+  return (
+    <article
+      aria-label={`Hardware specs for ${card.node_id}`}
+      className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] text-[var(--fleet-muted)]">
+            <Server aria-hidden className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="truncate text-sm font-semibold text-[var(--fleet-text)]">{title}</h2>
+              {title !== card.node_id ? (
+                <code className="rounded border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fleet-muted)]">
+                  {card.node_id}
+                </code>
+              ) : null}
+              <span className={revBadgeClass}>v{activeEntry.revision}</span>
+            </div>
+            <p className="figures mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--fleet-muted)]">
+              <span>Recorded {formatSpecDate(activeEntry.recorded_at)}</span>
+              <span aria-hidden>·</span>
+              <code className="font-mono text-[11px]" title={activeEntry.spec_hash}>
+                {activeEntry.spec_hash.slice(0, 8)}
+              </code>
+            </p>
+          </div>
+        </div>
+
+        <button
+          ref={historyToggleRef}
+          type="button"
+          aria-expanded={historyOpen}
+          onClick={() => setHistoryOpen((open) => !open)}
+          className={
+            historyOpen
+              ? "inline-flex items-center gap-1.5 rounded-md border border-[var(--fleet-accent)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--fleet-text)] transition-colors duration-150"
+              : "inline-flex items-center gap-1.5 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--fleet-text)] transition-colors duration-150 hover:border-slate-400 dark:hover:border-zinc-500"
+          }
+        >
+          <History aria-hidden className="h-3.5 w-3.5 text-[var(--fleet-muted)]" />
+          <span className="figures">History ({card.history.length})</span>
+        </button>
+      </div>
+
+      {!isLatest ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-3 py-2 text-xs text-[var(--fleet-warn-text)]"
+        >
+          <span>
+            Viewing historical snapshot{" "}
+            <strong className="figures font-mono">v{activeEntry.revision}</strong> recorded{" "}
+            <span className="figures font-mono">{formatSpecDate(activeEntry.recorded_at)}</span>.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedRev(null);
+              const target = historyOpen ? latestRevBtnRef.current : historyToggleRef.current;
+              target?.focus();
+            }}
+            className="rounded border border-[var(--fleet-warn-border)] bg-[var(--fleet-surface)] px-2 py-0.5 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 dark:hover:border-zinc-500"
+          >
+            Return to latest (v{card.revision})
+          </button>
+        </div>
+      ) : null}
+
+      <dl className="m-0 grid min-w-0 grid-cols-1 gap-x-6 gap-y-2 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 sm:grid-cols-2">
+        {orderedRows.map((row) => (
+          <div key={row.key} className="flex min-w-0 items-baseline gap-3 text-xs">
+            <dt className="w-20 shrink-0 font-medium text-[var(--fleet-muted)] sm:w-24">
+              {row.label}
+            </dt>
+            <dd
+              className={
+                row.mono
+                  ? "figures m-0 min-w-0 max-w-full font-mono text-[var(--fleet-text)] [overflow-wrap:anywhere]"
+                  : "m-0 min-w-0 max-w-full text-[var(--fleet-text)] [overflow-wrap:anywhere]"
+              }
+            >
+              {row.value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      {historyOpen ? (
+        <div className="flex min-w-0 flex-col gap-2 border-t border-[var(--fleet-border)] pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-[var(--fleet-text)]">Revision History</h3>
+            <span className="text-[11px] text-[var(--fleet-muted)]">
+              New revision recorded only when hardware or OS specs change.
+            </span>
+          </div>
+          <ol className="m-0 flex min-w-0 list-none flex-col gap-2 p-0">
+            {card.history.map((entry) => {
+              const selected = entry.revision === activeEntry.revision;
+              const entryIsLatest = entry.revision === card.revision;
+              return (
+                <li key={entry.revision} className="min-w-0">
+                  <button
+                    ref={entryIsLatest ? latestRevBtnRef : undefined}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setSelectedRev(entryIsLatest ? null : entry.revision)}
+                    className={
+                      selected
+                        ? "flex w-full min-w-0 flex-col gap-1.5 overflow-hidden rounded-lg border border-[var(--fleet-accent)] bg-[var(--fleet-surface-subtle)] p-2.5 text-left transition-colors"
+                        : "flex w-full min-w-0 flex-col gap-1.5 overflow-hidden rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-2.5 text-left transition-colors hover:border-slate-400 dark:hover:border-zinc-600"
+                    }
+                  >
+                    <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="figures font-mono text-xs font-semibold text-[var(--fleet-text)]">
+                          v{entry.revision}
+                        </span>
+                        {entryIsLatest ? (
+                          <span className="rounded-full border border-[var(--fleet-good-border)] bg-[var(--fleet-good-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fleet-good-text)]">
+                            latest
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="figures flex items-center gap-2 font-mono text-[11px] text-[var(--fleet-muted)]">
+                        <span>{formatSpecDate(entry.recorded_at)}</span>
+                        <span>{entry.spec_hash.slice(0, 8)}</span>
+                      </div>
+                    </div>
+
+                    {entry.changes.length === 0 ? (
+                      <p className="m-0 text-xs text-[var(--fleet-muted)]">
+                        {entry.revision === 1 ? "Initial hardware baseline" : "Snapshot recorded"}
+                      </p>
+                    ) : (
+                      <ul className="m-0 flex w-full min-w-0 list-none flex-col gap-1 p-0 text-xs">
+                        {entry.changes.map((chg) => (
+                          <li
+                            key={chg.field}
+                            className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1.5 gap-y-0.5"
+                          >
+                            <span className="shrink-0 font-medium text-[var(--fleet-muted)]">
+                              {specFieldLabel(chg.field)}:
+                            </span>
+                            {chg.before !== null && chg.after !== null ? (
+                              <>
+                                <span className="min-w-0 max-w-full font-mono text-[var(--fleet-muted)] line-through [overflow-wrap:anywhere]">
+                                  {chg.before}
+                                </span>
+                                <span aria-hidden className="shrink-0 text-[var(--fleet-muted)]">
+                                  →
+                                </span>
+                                <span className="min-w-0 max-w-full font-mono text-[var(--fleet-text)] [overflow-wrap:anywhere]">
+                                  {chg.after}
+                                </span>
+                              </>
+                            ) : chg.after !== null ? (
+                              <span className="min-w-0 max-w-full font-mono text-[var(--fleet-good-text)] [overflow-wrap:anywhere]">
+                                + {chg.after}
+                              </span>
+                            ) : (
+                              <span className="min-w-0 max-w-full font-mono text-[var(--fleet-bad-text)] [overflow-wrap:anywhere]">
+                                - {chg.before ?? ""}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      ) : null}
+    </article>
+  );
 }
 
 export function computeDomain(series: MetricSeries): [number, number] {
@@ -605,6 +928,42 @@ export function MetricsView({
   const availableNodes = data?.available_nodes ?? [];
   const missingSelectedNode = selectedNode !== "all" && !availableNodes.includes(selectedNode);
 
+  const filteredSpecs = useMemo(() => {
+    const items = data?.node_specs ?? [];
+    const needle = query.trim().toLowerCase();
+    return items.filter((card) => {
+      if (selectedNode !== "all" && card.node_id !== selectedNode) return false;
+      if (!needle) return true;
+      if (card.node_id.toLowerCase().includes(needle)) return true;
+      for (const [k, v] of Object.entries(card.specs)) {
+        if (
+          k.toLowerCase().includes(needle) ||
+          specFieldLabel(k).toLowerCase().includes(needle) ||
+          v.toLowerCase().includes(needle)
+        ) {
+          return true;
+        }
+      }
+      for (const [k, v] of Object.entries(card.live)) {
+        if (k.toLowerCase().includes(needle) || v.toLowerCase().includes(needle)) {
+          return true;
+        }
+      }
+      for (const entry of card.history) {
+        for (const chg of entry.changes) {
+          if (
+            chg.field.toLowerCase().includes(needle) ||
+            (chg.before?.toLowerCase().includes(needle) ?? false) ||
+            (chg.after?.toLowerCase().includes(needle) ?? false)
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    });
+  }, [data, query, selectedNode]);
+
   const filteredSeries = useMemo(() => {
     const items = data?.series ?? [];
     const needle = query.trim().toLowerCase();
@@ -625,7 +984,7 @@ export function MetricsView({
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[var(--fleet-text)]">Metrics</h1>
           <p className="text-sm text-[var(--fleet-muted)]">
-            Live SQLite time-series telemetry sampled into{" "}
+            Versioned hardware specs and live SQLite telemetry sampled into{" "}
             <code className="font-mono text-xs text-[var(--fleet-text)]">metrics.sqlite</code> and
             exported at{" "}
             <code className="font-mono text-xs text-[var(--fleet-text)]">GET /metrics</code>.
@@ -725,7 +1084,21 @@ export function MetricsView({
         </div>
       ) : null}
 
-      {filteredSeries.length === 0 && !error ? (
+      {filteredSpecs.length > 0 ? (
+        <div
+          className={
+            filteredSpecs.length === 1
+              ? "grid grid-cols-1 gap-4"
+              : "grid grid-cols-1 gap-4 xl:grid-cols-2"
+          }
+        >
+          {filteredSpecs.map((card) => (
+            <NodeSpecsPanel key={card.node_id} card={card} />
+          ))}
+        </div>
+      ) : null}
+
+      {filteredSeries.length === 0 && filteredSpecs.length === 0 && !error ? (
         <div
           aria-live="polite"
           className="rounded-xl border border-dashed border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-8 text-center text-sm text-[var(--fleet-muted)]"

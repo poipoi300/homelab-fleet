@@ -409,7 +409,7 @@ export interface paths {
         put?: never;
         /**
          * Query time-series metrics
-         * @description Return SQL-downsampled numeric telemetry series from metrics.sqlite without bloating Service.State.
+         * @description Return SQL-downsampled dynamic telemetry series and versioned node specs from metrics.sqlite.
          */
         post: operations["inventory_query_metrics"];
         delete?: never;
@@ -2390,7 +2390,7 @@ export interface components {
         };
         /**
          * MetricsQueryResult
-         * @description Downsampled metrics payload returned by `inventory.query-metrics` (never stored in WS Service.State).
+         * @description Downsampled metrics and versioned node specs returned by `inventory.query-metrics`.
          */
         MetricsQueryResult: {
             /** Available Metrics */
@@ -2401,6 +2401,8 @@ export interface components {
             bucket_seconds: number;
             /** Generated At */
             generated_at: number;
+            /** Node Specs */
+            node_specs: components["schemas"]["NodeSpecsCard"][];
             /** Series */
             series: components["schemas"]["MetricSeries"][];
             /**
@@ -2473,6 +2475,30 @@ export interface components {
             /** Values */
             values?: {
                 [key: string]: components["schemas"]["JsonValue"];
+            };
+        };
+        /**
+         * NodeSpecsCard
+         * @description Neofetch-style current specs plus dated version history for one fleet node.
+         */
+        NodeSpecsCard: {
+            /** History */
+            history: components["schemas"]["SpecRevisionEntry"][];
+            /** Live */
+            live: {
+                [key: string]: string;
+            };
+            /** Node Id */
+            node_id: string;
+            /** Recorded At */
+            recorded_at: number;
+            /** Revision */
+            revision: number;
+            /** Spec Hash */
+            spec_hash: string;
+            /** Specs */
+            specs: {
+                [key: string]: string;
             };
         };
         /** PiholeDnsConfig */
@@ -3031,6 +3057,36 @@ export interface components {
              * @default true
              */
             multi: boolean;
+        };
+        /**
+         * SpecFieldChange
+         * @description Single hardware or OS spec field diff between consecutive spec revisions.
+         */
+        SpecFieldChange: {
+            /** After */
+            after: string | null;
+            /** Before */
+            before: string | null;
+            /** Field */
+            field: string;
+        };
+        /**
+         * SpecRevisionEntry
+         * @description One dated, content-hashed hardware/OS spec snapshot in a node's changelog.
+         */
+        SpecRevisionEntry: {
+            /** Changes */
+            changes: components["schemas"]["SpecFieldChange"][];
+            /** Recorded At */
+            recorded_at: number;
+            /** Revision */
+            revision: number;
+            /** Spec Hash */
+            spec_hash: string;
+            /** Specs */
+            specs: {
+                [key: string]: string;
+            };
         };
         /** StageExposureInput */
         StageExposureInput: {

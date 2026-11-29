@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "@/App";
-import type { FleetNode } from "@/api/client";
+import type { FleetNode, MetricsQueryResult } from "@/api/client";
 import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "@/api/devOrigin";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView } from "@/schema/SchemaView";
 import type { JsonSchema } from "@/schema/schema";
 import { AuditView } from "@/views/AuditView";
 import { DashboardView } from "@/views/DashboardView";
-import { computeDomain, formatMetricValue, MetricsView } from "@/views/MetricsView";
+import { computeDomain, formatMetricValue, formatSpecDate, MetricsView } from "@/views/MetricsView";
 import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
 import { PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
@@ -2671,6 +2671,9 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(formatMetricValue(420, "queries")).toBe("420");
     expect(formatMetricValue(3.25, "ops")).toBe("3.25 ops");
     expect(formatMetricValue(Number.NaN, "%")).toBe("—");
+    expect(formatSpecDate(0)).toBe("—");
+    expect(formatSpecDate(Number.NaN)).toBe("—");
+    expect(formatSpecDate(1_800_000_000)).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
 
     // Negative domain values stay non-inverted (R9)
     const [negMin, negMax] = computeDomain({
@@ -2707,12 +2710,82 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(flatNegMin).toBeLessThan(-18);
     expect(flatNegMax).toBeGreaterThan(-18);
 
-    const sampleResult = {
+    const sampleResult: MetricsQueryResult = {
       window: "1h" as const,
       generated_at: 1_800_000_000,
       bucket_seconds: 30,
       available_nodes: ["pihole-1", "workstation-1"],
       available_metrics: ["cpu_percent", "dns_latency_ms", "up"],
+      node_specs: [
+        {
+          node_id: "workstation-1",
+          revision: 2,
+          recorded_at: 1_799_999_000,
+          spec_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+          specs: {
+            os: "Arch Linux",
+            kernel: "Linux 7.3.4-zen2-2-zen",
+            hostname: "workstation-1.home.arpa",
+            arch: "x86_64",
+            cpu: "AMD Ryzen 9 workstation-cpu (16C / 32T)",
+            gpu: "NVIDIA GeForce RTX 5090; AMD Radeon 610M",
+            memory: "91.9 GiB",
+            disk: "308.6 GiB (/)",
+            bios_mode: "UEFI",
+          },
+          live: {
+            uptime: "2d 4h 12m",
+            memory_used: "24.0 GiB / 91.9 GiB (26.1%)",
+            disk_used: "172.1 GiB / 308.6 GiB (55.8%)",
+            load: "1.42",
+          },
+          history: [
+            {
+              revision: 2,
+              recorded_at: 1_799_999_000,
+              spec_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+              specs: {
+                os: "Arch Linux",
+                kernel: "Linux 7.3.4-zen2-2-zen",
+                hostname: "workstation-1.home.arpa",
+                arch: "x86_64",
+                cpu: "AMD Ryzen 9 workstation-cpu (16C / 32T)",
+                gpu: "NVIDIA GeForce RTX 5090; AMD Radeon 610M",
+                memory: "91.9 GiB",
+                disk: "308.6 GiB (/)",
+                bios_mode: "UEFI",
+              },
+              changes: [
+                {
+                  field: "gpu",
+                  before: "NVIDIA GeForce RTX 4090",
+                  after: "NVIDIA GeForce RTX 5090; AMD Radeon 610M",
+                },
+                { field: "memory", before: "64.0 GiB", after: "91.9 GiB" },
+                { field: "bios_mode", before: null, after: "UEFI" },
+                { field: "old_nic", before: "1GbE", after: null },
+              ],
+            },
+            {
+              revision: 1,
+              recorded_at: 1_799_000_000,
+              spec_hash: "11223344556677889900aabbccddeeff",
+              specs: {
+                os: "Arch Linux",
+                kernel: "Linux 7.3.4-zen2-2-zen",
+                hostname: "workstation-1.home.arpa",
+                arch: "x86_64",
+                cpu: "AMD Ryzen 9 workstation-cpu (16C / 32T)",
+                gpu: "NVIDIA GeForce RTX 4090",
+                memory: "64.0 GiB",
+                disk: "308.6 GiB (/)",
+                old_nic: "1GbE",
+              },
+              changes: [],
+            },
+          ],
+        },
+      ],
       series: [
         {
           node_id: "workstation-1",
@@ -2799,6 +2872,42 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
 
     render(<MetricsView onQueryMetrics={onQuery} />);
     await waitFor(() => expect(screen.getByText("CPU Usage")).toBeTruthy());
+    // Neofetch-style versioned specs card renders latest hardware + live readouts + expandable dated history
+    expect(screen.getByLabelText("Hardware specs for workstation-1")).toBeTruthy();
+    expect(screen.getByText("Arch Linux")).toBeTruthy();
+    expect(screen.getByText("NVIDIA GeForce RTX 5090; AMD Radeon 610M")).toBeTruthy();
+    expect(screen.getByText("24.0 GiB / 91.9 GiB (26.1%)")).toBeTruthy();
+    expect(screen.getByText("2d 4h 12m")).toBeTruthy();
+    expect(screen.getByText("v2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "History (2)" }));
+    expect(screen.getByText("Revision History")).toBeTruthy();
+    expect(screen.getByText("Initial hardware baseline")).toBeTruthy();
+    expect(screen.getByText("+ UEFI")).toBeTruthy();
+    expect(screen.getByText("- 1GbE")).toBeTruthy();
+    // Click v1 to inspect historical snapshot -> shows old GPU & static RAM, then return to latest (R8 focus moves off body)
+    const v1Btn = screen.getByRole("button", { name: /v1.*Initial hardware baseline/i });
+    fireEvent.click(v1Btn);
+    expect(screen.getByText(/Viewing historical snapshot/)).toBeTruthy();
+    expect(screen.queryByText("2d 4h 12m")).toBeNull();
+    const returnLatestBtn = screen.getByRole("button", { name: "Return to latest (v2)" });
+    returnLatestBtn.focus();
+    fireEvent.click(returnLatestBtn);
+    expect(screen.getByText("2d 4h 12m")).toBeTruthy();
+    expect(document.activeElement).not.toBe(document.body);
+    // Also verify focus returns to History toggle when History drawer is collapsed before clicking Return to latest
+    fireEvent.click(v1Btn);
+    fireEvent.click(screen.getByRole("button", { name: "History (2)" }));
+    const returnBtnClosed = screen.getByRole("button", { name: "Return to latest (v2)" });
+    returnBtnClosed.focus();
+    fireEvent.click(returnBtnClosed);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "History (2)" }));
+
+    // Search filters specs cards by hardware value too
+    fireEvent.change(screen.getByLabelText("Filter metrics"), { target: { value: "5090" } });
+    expect(screen.getByLabelText("Hardware specs for workstation-1")).toBeTruthy();
+    expect(screen.queryByRole("figure", { name: "CPU Usage on workstation-1" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Filter metrics"), { target: { value: "" } });
+
     expect(screen.getByRole("figure", { name: "CPU Usage on workstation-1" })).toBeTruthy();
     expect(screen.getByRole("figure", { name: "DNS Latency on pihole-1" })).toBeTruthy();
     // N1: 300s Cloudflare series in 30s-bucket 1h window renders a connected polyline, not isolated dots
