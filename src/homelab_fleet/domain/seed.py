@@ -63,6 +63,18 @@ def default_profiles() -> dict[str, NodeProfile]:
                 "ssh_port": 22,
                 "arcus_profile": "server-base",
                 "packages": ["ca-certificates", "curl", "git", "htop", "openssl", "tmux", "wireguard-tools"],
+                "vault_sync": {
+                    "server_url": "https://vault.homelab.example",
+                    "bindings": [
+                        {
+                            "id": "gh-cli",
+                            "item": "homelab/github/fleet-pat",
+                            "attribute": "password",
+                            "target": "gh",
+                            "optional": True,
+                        },
+                    ],
+                },
             },
         ),
         "ubuntu-t3-worker": NodeProfile(
@@ -74,6 +86,18 @@ def default_profiles() -> dict[str, NodeProfile]:
             values={
                 "arcus_profile": "server-worker",
                 "packages": {"$append": ["build-essential", "sccache", "podman"]},
+                "vault_sync": {
+                    "bindings": [
+                        {
+                            "id": "openrouter-env",
+                            "item": "homelab/ai/openrouter",
+                            "attribute": "password",
+                            "target": "env",
+                            "env_var": "OPENROUTER_API_KEY",
+                            "optional": True,
+                        },
+                    ],
+                },
             },
         ),
     }

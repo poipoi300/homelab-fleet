@@ -266,6 +266,7 @@ _SAFE_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
         "port_count",
         "gpu_passthrough",
         "slog_device",
+        "vault_sync",
     }
 )
 _SAFE_TRUENAS_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
@@ -288,6 +289,16 @@ _HW_NIC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _HW_PROV_PATH_RE = re.compile(
     r"^hardware(?:\.(?:fan_policy|nics(?:\[[A-Za-z0-9][A-Za-z0-9._-]{0,31}\](?:\.(?:id|speed_mbps))?)?))?$"
 )
+_VAULT_SYNC_PROV_PATH_RE = re.compile(
+    r"^vault_sync(?:\.(?:server_url|bindings(?:\[[a-z0-9][a-z0-9._-]{0,63}\]"
+    r"(?:\.(?:id|item|attribute|target|env_var|path|host|optional))?)?))?$"
+)
+_VAULT_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_VAULT_ITEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@ -]{0,127}$")
+_VAULT_CUSTOM_FIELD_RE = re.compile(r"^field:[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$")
+_VAULT_REL_PATH_RE = re.compile(r"^\.(?:config|local)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_VAULT_FQDN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
+_VAULT_FORBIDDEN_SUBDIRS: frozenset[str] = frozenset({"arcus", ".git"})
 _FAN_POLICIES: frozenset[str] = frozenset({"quiet", "balanced", "performance"})
 _OS_FAMILIES: frozenset[str] = frozenset({"arch", "ubuntu", "debian", "raspbian"})
 
@@ -330,6 +341,107 @@ def _sanitize_bundle_hardware(raw: object) -> dict[str, object]:
             safe_nics.append(nic_doc)
         safe["nics"] = safe_nics
     return safe
+
+
+def _validate_vault_dns_host(host: str) -> str | None:
+    """Validate a multi-label DNS FQDN (matching `fleet-secrets-sync`: rejects IPs, `127.1`, and single labels)."""
+    clean = host.strip().lower().rstrip(".")
+    if not clean or not _VAULT_FQDN_RE.fullmatch(clean):
+        return None
+    return clean
+
+
+def _validate_vault_server_url(url: str) -> str | None:
+    """Validate an HTTPS DNS Vaultwarden URL (rejecting raw IP literals, credentials, queries, and fragments)."""
+    trimmed = url.strip().rstrip("/")
+    try:
+        _scheme, host, port, path, query, fragment = parse_http_url(
+            trimmed, "vault_sync.server_url", allowed_schemes=frozenset({"https"})
+        )
+    except ValueError:
+        return None
+    if query or fragment or not _SAFE_URL_PATH_RE.fullmatch(path):
+        return None
+    clean_host = _validate_vault_dns_host(host)
+    if clean_host is None:
+        return None
+    port_part = f":{port}" if port is not None else ""
+    return f"https://{clean_host}{port_part}{path}"
+
+
+def _sanitize_vault_binding(entry: object) -> dict[str, object] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_id = entry.get("id")
+    raw_item = entry.get("item")
+    raw_attr = entry.get("attribute", "password")
+    raw_target = entry.get("target")
+    if not isinstance(raw_id, str) or not isinstance(raw_item, str) or not isinstance(raw_attr, str):
+        return None
+    try:
+        clean_id = validate_slug(raw_id, "vault_sync.binding.id")
+    except ValueError:
+        return None
+    item = raw_item.strip()
+    if not _VAULT_ITEM_RE.fullmatch(item) or find_secret_violation(item) is not None:
+        return None
+    if raw_attr not in {"password", "username", "notes"} and not _VAULT_CUSTOM_FIELD_RE.fullmatch(raw_attr):
+        return None
+
+    clean: dict[str, object] = {"id": clean_id, "item": item, "attribute": raw_attr}
+    if raw_target == "env":
+        env_var = entry.get("env_var")
+        if not isinstance(env_var, str) or not _VAULT_ENV_VAR_RE.fullmatch(env_var):
+            return None
+        clean["target"] = "env"
+        clean["env_var"] = env_var
+    elif raw_target == "file":
+        rel_path = entry.get("path")
+        if not isinstance(rel_path, str) or ".." in rel_path or not _VAULT_REL_PATH_RE.fullmatch(rel_path):
+            return None
+        top_subdir = rel_path.split("/", 2)[1]
+        if top_subdir in _VAULT_FORBIDDEN_SUBDIRS:
+            return None
+        clean["target"] = "file"
+        clean["path"] = rel_path
+    elif raw_target == "gh":
+        clean["target"] = "gh"
+        raw_host = entry.get("host")
+        if raw_host is not None:
+            if not isinstance(raw_host, str):
+                return None
+            clean_host = _validate_vault_dns_host(raw_host)
+            if clean_host is None:
+                return None
+            clean["host"] = clean_host
+    else:
+        return None
+
+    optional = entry.get("optional")
+    if isinstance(optional, bool):
+        clean["optional"] = optional
+    return clean
+
+
+def _sanitize_bundle_vault_sync(raw: object) -> dict[str, object] | None:
+    """Validate and narrow a profile's Vaultwarden DNS static-secret sync manifest."""
+    if not isinstance(raw, dict):
+        return None
+    raw_url = raw.get("server_url")
+    if not isinstance(raw_url, str):
+        return None
+    clean_url = _validate_vault_server_url(raw_url)
+    if clean_url is None:
+        return None
+    raw_bindings = raw.get("bindings", [])
+    if not isinstance(raw_bindings, list):
+        return None
+    safe_bindings: list[dict[str, object]] = []
+    for entry in raw_bindings:
+        clean_binding = _sanitize_vault_binding(entry)
+        if clean_binding is not None:
+            safe_bindings.append(clean_binding)
+    return {"server_url": clean_url, "bindings": safe_bindings}
 
 
 def _sanitize_bundle_profile_value(key: str, val: object) -> tuple[bool, object]:
@@ -377,6 +489,11 @@ def _sanitize_bundle_profile_value(key: str, val: object) -> tuple[bool, object]
             return True, val
         if key == "slog_device" and isinstance(val, str) and _DEV_PATH_RE.fullmatch(val) and ".." not in val:
             return True, val
+        if key == "vault_sync" and isinstance(val, dict):
+            clean_vault = _sanitize_bundle_vault_sync(val)
+            if clean_vault is not None:
+                return True, clean_vault
+            return False, None
     except ValueError:
         return False, None
     return False, None
@@ -388,6 +505,8 @@ def _is_allowed_provenance_path(path: str, safe_values: dict[str, object]) -> bo
         return False
     if top_key == "hardware":
         return _HW_PROV_PATH_RE.fullmatch(path) is not None
+    if top_key == "vault_sync":
+        return _VAULT_SYNC_PROV_PATH_RE.fullmatch(path) is not None
     return True
 
 
@@ -543,6 +662,9 @@ def _cidata_copy_script(target_prefix: str) -> str:
         f'cp "$SRC/bootstrap/homelab-fleet-bootstrap.service" '
         f"{target_prefix}/etc/systemd/system/homelab-fleet-bootstrap.service; "
         f"chmod 0644 {target_prefix}/etc/systemd/system/homelab-fleet-bootstrap.service; "
+        'if [ -f "$SRC/bootstrap/vault-sync-manifest.json" ]; then '
+        f'cp "$SRC/bootstrap/vault-sync-manifest.json" {target_prefix}/etc/homelab-fleet/vault-sync-manifest.json; '
+        f"chmod 0644 {target_prefix}/etc/homelab-fleet/vault-sync-manifest.json; fi; "
         'if [ "$SRC" = "$MNT" ]; then umount "$MNT" || true; rmdir "$MNT" || true; fi'
     )
 
@@ -606,24 +728,24 @@ def build_usb_bundle(
         packages = _validate_debian_packages(
             _resolved_str_list(resolved, "packages", list(_REQUIRED_BOOTSTRAP_PACKAGES))
         )
-        resolved_doc = (
-            json.dumps(
-                _allowlisted_resolved_dump(
-                    resolved,
-                    effective_values={
-                        "os_family": os_family,
-                        "hostname": hostname,
-                        "management_ip": management_ip,
-                        "ssh_user": ssh_user,
-                        "arcus_profile": arcus_profile,
-                        "keep_lightweight": node.config.keep_lightweight,
-                        "packages": packages,
-                    },
-                ),
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n"
+        resolved_dump = _allowlisted_resolved_dump(
+            resolved,
+            effective_values={
+                "os_family": os_family,
+                "hostname": hostname,
+                "management_ip": management_ip,
+                "ssh_user": ssh_user,
+                "arcus_profile": arcus_profile,
+                "keep_lightweight": node.config.keep_lightweight,
+                "packages": packages,
+            },
+        )
+        resolved_doc = json.dumps(resolved_dump, indent=2, sort_keys=True) + "\n"
+        vault_sync_raw = (
+            resolved_dump["values"].get("vault_sync") if isinstance(resolved_dump["values"], dict) else None
+        )
+        vault_sync_doc = (
+            json.dumps(vault_sync_raw, indent=2, sort_keys=True) + "\n" if isinstance(vault_sync_raw, dict) else None
         )
 
         bootstrap_sh = (
@@ -662,6 +784,11 @@ def build_usb_bundle(
             "'if [ -d ~/.config/arcus ] && [ ! -L ~/.config/arcus ]; then rm -rf ~/.config/arcus; fi; "
             "ln -sfn ~/.dotfiles ~/.config/arcus'\n"
             'su - "$SSH_USER" -s /bin/bash -c \'arcus on -y -- "$1" < /dev/null\' _ "$ARCUS_PROFILE"\n'
+            "if [[ -f /etc/homelab-fleet/vault-sync-manifest.json ]]; then\n"
+            '  su - "$SSH_USER" -s /bin/bash -c '
+            "'install -d -m 0700 ~/.config/homelab-secrets && "
+            "install -m 0644 /etc/homelab-fleet/vault-sync-manifest.json ~/.config/homelab-secrets/manifest.json'\n"
+            "fi\n"
             "cat <<'UNIT' > \"${SSH_HOME}/.config/systemd/user/agents-sync.service\"\n"
             "[Unit]\n"
             "Description=Sync ~/.agents configuration from dotfiles repo\n"
@@ -791,6 +918,8 @@ def build_usb_bundle(
             "bootstrap/install.sh": bootstrap_sh,
             "bootstrap/homelab-fleet-bootstrap.service": bootstrap_unit,
         }
+        if vault_sync_doc is not None:
+            files["bootstrap/vault-sync-manifest.json"] = vault_sync_doc
     elif isinstance(node.config, TrueNasBladeConfig):
         target_os = "truenas_scale"
         hostname = validate_hostname(_typed_or_override_str(resolved, "hostname", node.config.hostname))

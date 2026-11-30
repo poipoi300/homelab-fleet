@@ -290,11 +290,28 @@ class ProfilesService(Service[ProfilesConfig, ProfilesState]):
 
     @override
     async def start(self) -> None:
+        defaults = default_profiles()
         stored_profiles = await self.runtime.db.kv_all("profiles")
         if not stored_profiles:
-            for key, profile in default_profiles().items():
+            for key, profile in defaults.items():
                 await self.runtime.db.kv_insert_only("profiles", key, profile.model_dump(mode="json"))
             stored_profiles = await self.runtime.db.kv_all("profiles")
+        else:
+            # Backfill default `vault_sync` onto existing built-in Linux profiles only when absent,
+            # preserving any operator overrides or edits.
+            backfilled = False
+            for key, default_prof in defaults.items():
+                if "vault_sync" not in default_prof.values or key not in stored_profiles:
+                    continue
+                existing = NodeProfile.model_validate(stored_profiles[key])
+                if existing.node_kind == default_prof.node_kind and "vault_sync" not in existing.values:
+                    updated = existing.model_copy(
+                        update={"values": {**existing.values, "vault_sync": default_prof.values["vault_sync"]}}
+                    )
+                    await self.runtime.db.kv_put("profiles", key, updated.model_dump(mode="json"))
+                    backfilled = True
+            if backfilled:
+                stored_profiles = await self.runtime.db.kv_all("profiles")
         self._profiles = {key: NodeProfile.model_validate(val) for key, val in stored_profiles.items()}
 
         stored_mixins = await self.runtime.db.kv_all("mixins")
