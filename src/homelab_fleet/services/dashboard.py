@@ -212,6 +212,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         enabled: bool,
         *,
         lifecycle_policy: Literal["desired_state", "on_demand"] = "desired_state",
+        runtime: str = "external",
     ) -> tuple[CardStatus, StatusSource, bool]:
         if lifecycle == "planned":
             return "planned", "modeled", False
@@ -222,8 +223,10 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         host_obs = self._observations.get(host_node_id)
         direct_obs = self._observations.get(node_id)
 
-        # For workloads on the local host, prefer local psutil listening-port observations over URL probes.
-        if local_host_id is not None and host_node_id == local_host_id and host_obs is not None:
+        # For host-native workloads on the local host, prefer local psutil listening-port observations over URL probes.
+        # Containerized (`docker`) services run in isolated network namespaces (often without host-published ports),
+        # so direct HTTP probes take precedence over local host socket listings.
+        if runtime != "docker" and local_host_id is not None and host_node_id == local_host_id and host_obs is not None:
             if host_obs.status in {"offline", "degraded"}:
                 return "degraded", "observed", False
             if host_obs.listening_ports:
@@ -335,6 +338,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                     node.lifecycle,
                     cfg.enabled,
                     lifecycle_policy=cfg.lifecycle_policy,
+                    runtime=cfg.runtime,
                 )
                 pending = self._resolve_transition(node.id, status, source)
                 if pending is not None:
@@ -419,7 +423,14 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 )
             elif isinstance(cfg, AutheliaAuthConfig):
                 host = nodes.get(cfg.host_node_id)
-                status, source, drift = self._app_status(node.id, cfg.host_node_id, cfg.port, node.lifecycle, True)
+                status, source, drift = self._app_status(
+                    node.id,
+                    cfg.host_node_id,
+                    cfg.port,
+                    node.lifecycle,
+                    True,
+                    runtime="docker" if cfg.deployment == "docker_compose" else "external",
+                )
                 auth_edge_pair = next(
                     (
                         (edge.data.hostname, src)

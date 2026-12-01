@@ -34,6 +34,7 @@ from homelab_fleet.domain.topology import (
     WireGuardPeerEdgeData,
     WireGuardVpnConfig,
 )
+from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.brain import (
     AppServiceDriver,
     AutheliaDriver,
@@ -3031,5 +3032,79 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
         assert rb_fail_status == "failed"
         assert planner.state.recent_runs[-1].rollback_reason is not None
         assert "FAILED" in planner.state.recent_runs[-1].rollback_reason
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_docker_direct_probe_precedes_local_host_ports(tmp_path: Path) -> None:
+    """When homelab-fleet runs inside Docker on brain-1, HTTP probes must beat its own container listening_ports."""
+    rt = build_runtime(DataPaths(tmp_path / "docker-local-obs"))
+    await rt.start()
+    try:
+        inv = rt.services["inventory"]
+        dash = rt.services["dashboard"]
+        assert isinstance(inv, InventoryService) and isinstance(dash, DashboardService)
+
+        await inv.update_config(inv.config.model_copy(update={"local_host_node_id": "brain-1"}))
+        # Simulate homelab-fleet container on brain-1 seeing only its own listening port [8780].
+        dash._on_observation(
+            NodeObservation(node_id="brain-1", status="online", observed_at=10.0, listening_ports=[8780])
+        )
+        dash._on_observation(
+            NodeObservation(
+                node_id="bitwarden-app",
+                status="online",
+                observed_at=10.1,
+                detail="HTTP probe returned 200",
+                listening_ports=[8222],
+            )
+        )
+        dash._on_observation(
+            NodeObservation(
+                node_id="authelia-1",
+                status="online",
+                observed_at=10.2,
+                detail="Authelia health HTTP 200",
+                listening_ports=[9091],
+            )
+        )
+
+        by_id = {c.node_id: c for c in dash.state.cards}
+        assert by_id["bitwarden-app"].status == "online"
+        assert by_id["bitwarden-app"].status_source == "observed"
+        assert by_id["bitwarden-app"].drift is False
+        assert by_id["authelia-1"].status == "online"
+        assert by_id["authelia-1"].status_source == "observed"
+
+        # Degraded and offline direct probes also propagate accurately.
+        dash._on_observation(
+            NodeObservation(node_id="bitwarden-app", status="degraded", observed_at=10.3, detail="HTTP 502")
+        )
+        assert {c.node_id: c for c in dash.state.cards}["bitwarden-app"].status == "degraded"
+        dash._on_observation(
+            NodeObservation(node_id="bitwarden-app", status="offline", observed_at=10.4, detail="ConnectError")
+        )
+        assert {c.node_id: c for c in dash.state.cards}["bitwarden-app"].status == "offline"
+
+        # Disabled Docker workload still reports drift when direct HTTP probe observes it online.
+        topo = rt.services["topology"]
+        assert isinstance(topo, TopologyService)
+        disabled_graph = topo.committed.model_copy(
+            update={
+                "nodes": [
+                    n.model_copy(update={"config": n.config.model_copy(update={"enabled": False})})
+                    if n.id == "bitwarden-app" and isinstance(n.config, AppServiceConfig)
+                    else n
+                    for n in topo.committed.nodes
+                ]
+            }
+        )
+        dash._observations["bitwarden-app"] = NodeObservation(
+            node_id="bitwarden-app", status="online", observed_at=10.5, detail="HTTP probe 200"
+        )
+        dash._rebuild(disabled_graph)
+        disabled_card = {c.node_id: c for c in dash.state.cards}["bitwarden-app"]
+        assert disabled_card.status == "online" and disabled_card.drift is True
     finally:
         await rt.stop()
