@@ -58,6 +58,8 @@ ExecutionMode = Literal["desired_state_commit_only", "live_driver_apply"]
 RunStatus = Literal[
     "running", "awaiting_dead_man_confirm", "completed", "monitoring_rolled_back", "rolled_back", "failed"
 ]
+# A committed live run is `failed` when a monitoring failure could not be rolled back.
+CommittedRunStatus = Literal["completed", "monitoring_rolled_back", "failed"]
 
 
 class PlannerConfig(BaseModel):
@@ -242,7 +244,7 @@ class ApplyResult(BaseModel):
     highest_risk: str
     execution_mode: str = "desired_state_commit_only"
     run_id: str | None = None
-    status: Literal["completed", "monitoring_rolled_back", "awaiting_dead_man_confirm"] = "completed"
+    status: Literal["completed", "monitoring_rolled_back", "failed", "awaiting_dead_man_confirm"] = "completed"
     dead_man_deadline: float | None = None
 
 
@@ -258,6 +260,7 @@ class _PendingDeadManRun:
     forbid_actor_norm: str | None
     executed_pairs: list[tuple[PlanStep, ApplySnapshot]]
     driver_ctx: DriverContext
+    done_status: CommittedRunStatus = "completed"
     timer_task: asyncio.Task[None] | None = None
 
 
@@ -968,11 +971,12 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         draft_graph: TopologyGraph,
         before_graph: TopologyGraph,
         driver_ctx: DriverContext,
-    ) -> tuple[str, TopologyGraph]:
-        """Undo executed monitoring steps after `remaining[0]` failed; return the run reason and graph to commit.
+    ) -> tuple[str, TopologyGraph, CommittedRunStatus]:
+        """Undo executed monitoring steps after `remaining[0]` failed; return the run reason, graph, and status.
 
         Mutates `executed_pairs` (monitoring pairs removed) and `step_results` (unrun steps and rollbacks added).
-        The committed graph keeps every monitoring node that was not deployed at its pre-apply state.
+        The committed graph resets every monitoring node that is no longer deployed to its pre-apply state; a node
+        whose rollback failed stays deployed, so it stays in the commit and in `executed_pairs`, and the run fails.
         """
         failed = remaining[0]
         monitoring_pairs = [pair for pair in executed_pairs if pair[0].node_kind in MONITORING_KINDS]
@@ -988,13 +992,20 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         )
         rb_outcomes = await self._rollback_executed_steps(monitoring_pairs, before_graph, driver_ctx)
         step_results.extend(rb_outcomes)
-        rb_note = "rolled back" if self._rollback_succeeded(rb_outcomes) else "rollback FAILED"
-        reason = (
-            f"monitoring step {failed.step_id} failed ({error}); monitoring changes {rb_note} and left out of "
-            "the commit, all other steps applied"
+        still_deployed = {outcome.step_id for outcome in rb_outcomes if not self._rollback_succeeded([outcome])}
+        executed_pairs.extend(pair for pair in monitoring_pairs if pair[0].step_id in still_deployed)
+        rb_note = (
+            "rolled back and left out of the commit"
+            if not still_deployed
+            else f"rollback FAILED for {', '.join(sorted(still_deployed))} (kept in the commit as deployed)"
         )
-        reverted = {step.node_id for step, _snap in monitoring_pairs} | {step.node_id for step in remaining}
-        return reason, revert_nodes(draft_graph, before_graph, reverted)
+        reason = (
+            f"monitoring step {failed.step_id} failed ({error}); monitoring changes {rb_note}, all other steps applied"
+        )
+        reverted = {step.node_id for step, _snap in monitoring_pairs if step.step_id not in still_deployed}
+        reverted |= {step.node_id for step in remaining}
+        status: CommittedRunStatus = "failed" if still_deployed else "monitoring_rolled_back"
+        return reason, revert_nodes(draft_graph, before_graph, reverted), status
 
     async def _dead_man_watchdog(self, run_id: str, grace_s: float) -> None:
         try:
@@ -1246,6 +1257,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             after_nodes = draft.graph.node_map()
             commit_graph = draft.graph
             monitoring_failure: str | None = None
+            done_status: CommittedRunStatus = "completed"
             for index, step in enumerate(all_steps):
                 if step.node_kind == "rack":
                     step_results.append(
@@ -1296,7 +1308,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     if all(item.node_kind in MONITORING_KINDS for item in remaining):
                         # Monitoring runs last, so nothing still pending depends on it: undo only monitoring and
                         # keep the spine changes, committing the draft without its monitoring edits.
-                        monitoring_failure, commit_graph = await self._roll_back_monitoring_only(
+                        monitoring_failure, commit_graph, done_status = await self._roll_back_monitoring_only(
                             remaining, err_msg, executed_pairs, step_results, draft.graph, before_graph, driver_ctx
                         )
                         break
@@ -1347,6 +1359,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     plan=plan,
                     before_graph=before_graph,
                     commit_graph=commit_graph,
+                    done_status=done_status,
                     profile_version=profile_version,
                     token_hash=None,
                     forbid_actor_norm=None,
@@ -1408,9 +1421,6 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     raise ActionError(f"{error.message}; compensating rollback FAILED", status=error.status) from error
                 raise
             step_results.extend(await self._release_rollbacks(executed_pairs, driver_ctx))
-            done_status: Literal["completed", "monitoring_rolled_back"] = (
-                "completed" if monitoring_failure is None else "monitoring_rolled_back"
-            )
             done_run = ExecutionRun(
                 run_id=run_id,
                 plan_id=plan.plan_id,
@@ -1467,10 +1477,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 )
                 raise
             confirmed_at = time.time()
-            # An armed run carries a rollback_reason only when its monitoring steps failed and were undone.
-            done_status: Literal["completed", "monitoring_rolled_back"] = (
-                "completed" if pending.run.rollback_reason is None else "monitoring_rolled_back"
-            )
+            done_status = pending.done_status
             released = await self._release_rollbacks(pending.executed_pairs, pending.driver_ctx)
             completed = pending.run.model_copy(
                 update={

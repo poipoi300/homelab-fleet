@@ -484,8 +484,9 @@ export function PlanView({
                         setApplyBanner(
                           result.status === "awaiting_dead_man_confirm"
                             ? `Live apply ${result.plan_id} armed dead-man rollback (run ${result.run_id ?? "pending"}, ${result.executed_steps} steps). Confirm reachability before the timer expires.`
-                            : result.status === "monitoring_rolled_back"
-                              ? `${applied} Monitoring failed and was rolled back; see run ${result.run_id ?? "details"}.`
+                            : result.status === "monitoring_rolled_back" ||
+                                result.status === "failed"
+                              ? `${applied} Monitoring failed and ${result.status === "failed" ? "its rollback FAILED" : "was rolled back"}; see run ${result.run_id ?? "details"}.`
                               : applied,
                         );
                       })

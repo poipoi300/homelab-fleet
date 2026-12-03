@@ -33728,6 +33728,7 @@
               "enum": [
                 "completed",
                 "monitoring_rolled_back",
+                "failed",
                 "awaiting_dead_man_confirm"
               ],
               "title": "Status",
@@ -33822,6 +33823,7 @@
               "enum": [
                 "completed",
                 "monitoring_rolled_back",
+                "failed",
                 "awaiting_dead_man_confirm"
               ],
               "title": "Status",

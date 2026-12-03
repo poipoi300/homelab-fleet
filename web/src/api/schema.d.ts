@@ -1242,7 +1242,7 @@ export interface components {
              * @default completed
              * @enum {string}
              */
-            status: "completed" | "monitoring_rolled_back" | "awaiting_dead_man_confirm";
+            status: "completed" | "monitoring_rolled_back" | "failed" | "awaiting_dead_man_confirm";
         };
         /** ApprovalReceipt */
         ApprovalReceipt: {

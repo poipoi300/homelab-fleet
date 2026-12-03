@@ -1269,6 +1269,36 @@ async def test_failing_prometheus_step_keeps_spine_changes_and_commits_without_m
         await rt.stop()
 
 
+class _UnrollbackableDriver(_StubDriver):
+    async def rollback_step(
+        self, step: PlanStep, snapshot: ApplySnapshot, _b: TopologyGraph, _ctx: DriverContext
+    ) -> StepOutcome:
+        raise DriverError(f"compose down failed for {snapshot.node_id}")
+
+
+async def test_failed_monitoring_rollback_fails_the_run_and_keeps_the_still_deployed_node(tmp_path: Path) -> None:
+    monitoring = _UnrollbackableDriver("prometheus_server", fail_on=["prometheus-1"])
+    rt, topo, planner = await _live_planner(tmp_path, _StubDriver("gateway", "unifi_switch", "linux_host"), monitoring)
+    try:
+        before_prometheus = topo.committed.node_map()["prometheus-1"]
+        second = _prometheus(port=9091, config_dir="/srv/homelab-fleet/p2", compose_project="p2").model_copy(
+            update={"id": "prometheus-2"}
+        )
+        after = _replace_node(topo.committed, _prometheus(retention_days=30))
+        await _stage(topo, "two", after.model_copy(update={"nodes": [*after.nodes, second]}))
+
+        result = await _approved_apply(planner, "two")
+        assert monitoring.applied == ["prometheus-2"]
+        assert result.status == "failed"
+        run = planner.state.recent_runs[-1]
+        assert run.status == "failed" and "rollback FAILED" in (run.rollback_reason or "")
+        committed = topo.committed.node_map()
+        assert committed["prometheus-2"] == second
+        assert committed["prometheus-1"] == before_prometheus
+    finally:
+        await rt.stop()
+
+
 async def test_failing_spine_step_still_rolls_back_monitoring_that_already_ran(tmp_path: Path) -> None:
     spine = _StubDriver("gateway", "unifi_switch", "linux_host", fail_on=["host-a"])
     monitoring = _StubDriver("prometheus_server")
