@@ -833,6 +833,82 @@ async def test_rollback_of_moved_stack_tears_down_new_one_and_keeps_previous_fil
     assert up[:8] == ["docker", "compose", "-p", "fleet-prometheus", "-f", f"{old_dir}/compose.yaml", "up", "-d"]
 
 
+def _compose_calls(runner: _Runner) -> list[tuple[str, str, str]]:
+    """Reduce recorded `docker compose` calls to (project, config_dir name, subcommand)."""
+    return [
+        (call[3], Path(call[5]).parent.name, " ".join(call[6:]))
+        for call in runner.calls
+        if call[:2] == ["docker", "compose"]
+    ]
+
+
+def _moved_stack(managed_root: Path, change: str) -> tuple[TopologyGraph, TopologyGraph]:
+    before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    moved = (
+        _owned_prometheus(managed_root / "b")
+        if change == "config_dir"
+        else _owned_prometheus(managed_root / "a", compose_project="other-prometheus")
+    )
+    return before, _replace_node(before, moved)
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        # Same project: compose recreates the container in place, so only the old directory is left to delete.
+        ("config_dir", [("fleet-prometheus", "b", "up -d"), ("fleet-prometheus", "b", "kill -s SIGHUP prometheus")]),
+        # Host networking: the old project must free the port before the renamed one starts.
+        (
+            "compose_project",
+            [
+                ("fleet-prometheus", "a", "down"),
+                ("other-prometheus", "a", "up -d"),
+                ("other-prometheus", "a", "kill -s SIGHUP prometheus"),
+            ],
+        ),
+    ],
+)
+async def test_moved_stack_update_stops_previous_project_and_deletes_old_dir_once_released(
+    managed_root: Path, change: str, expected: list[tuple[str, str, str]]
+) -> None:
+    before, after = _moved_stack(managed_root, change)
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    runner = _Runner()
+    await driver.apply_step(_live_step(), before, after, _driver_ctx(runner))
+
+    assert _compose_calls(runner) == expected
+    old_credentials = managed_root / "a" / "secrets" / "control-plane.credentials"
+    assert old_credentials.is_file()  # still needed by a rollback until the run commits
+    await driver.release_rollback(_live_step(), _driver_ctx(_Runner()))
+    assert old_credentials.is_file() == (change == "compose_project")
+    assert (managed_root / "a").exists() == (change == "compose_project")
+    assert (managed_root / ("b" if change == "config_dir" else "a") / "prometheus.yml").is_file()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("change", ["config_dir", "compose_project"])
+async def test_failed_moved_stack_update_restarts_previous_stack(managed_root: Path, change: str) -> None:
+    before, after = _moved_stack(managed_root, change)
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    previous = {name: (managed_root / "a" / name).read_bytes() for name in ("prometheus.yml", "compose.yaml")}
+    runner = _Runner(fail={"SIGHUP": 1}, fail_once=True)
+    with pytest.raises(DriverError, match="prometheus reload exited 1"):
+        await driver.apply_step(_live_step(), before, after, _driver_ctx(runner))
+
+    new_project = "other-prometheus" if change == "compose_project" else "fleet-prometheus"
+    new_dir = "b" if change == "config_dir" else "a"
+    assert _compose_calls(runner)[-3:] == [
+        (new_project, new_dir, "down"),
+        ("fleet-prometheus", "a", "up -d"),
+        ("fleet-prometheus", "a", "kill -s SIGHUP prometheus"),
+    ]
+    assert {name: (managed_root / "a" / name).read_bytes() for name in previous} == previous
+    assert not (managed_root / "b" / "prometheus.yml").exists()
+
+
 @POSIX_ONLY
 @pytest.mark.parametrize("escape", ["config_dir", "secrets"])
 async def test_driver_refuses_config_dir_symlinked_outside_managed_root(

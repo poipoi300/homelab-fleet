@@ -160,6 +160,13 @@ class _ManagedFiles:
         for path in self.all():
             self._backup_of(path).unlink(missing_ok=True)
 
+    def remove(self) -> None:
+        """Delete the managed files, their rollback copies, and the directories they leave empty."""
+        for path in self.all():
+            path.unlink(missing_ok=True)
+        self.discard_backups()
+        self.remove_empty_dirs()
+
     def remove_empty_dirs(self) -> None:
         """Remove the secrets directory and the config directory when nothing else is left in them."""
         for directory in (self.credentials.parent, self.root):
@@ -230,8 +237,9 @@ class PrometheusDriver:
     supports_apply: bool = True
 
     def __init__(self) -> None:
-        # step_id -> (node, graph) applied by this process, so rollback of a create knows what it deployed.
-        self._applied: dict[str, tuple[FleetNode, TopologyGraph]] = {}
+        # step_id -> (node, graph, previous config) applied by this process, so rollback knows what it deployed
+        # and release knows which moved-away directory to delete.
+        self._applied: dict[str, tuple[FleetNode, TopologyGraph, PrometheusServerConfig | None]] = {}
 
     async def observe(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> NodeObservation:
         if not isinstance(node.config, PrometheusServerConfig):
@@ -386,7 +394,12 @@ class PrometheusDriver:
             files.restore()
             raise
         try:
-            return [f"files:{cfg.config_dir}", *await self._start_and_reload(cfg, ctx)]
+            changes = [f"files:{cfg.config_dir}"]
+            if previous is not None and previous.compose_project != cfg.compose_project:
+                # Host networking: the old project must free the port before the renamed one can start.
+                await self._run(ctx, self._compose_argv(previous, "down"), "docker compose down")
+                changes.append(f"compose:down:{previous.compose_project}")
+            return [*changes, *await self._start_and_reload(cfg, ctx)]
         except DriverError as error:
             try:
                 await self._recover_after_start(cfg, files, previous, ctx)
@@ -407,13 +420,16 @@ class PrometheusDriver:
             and previous.config_dir == cfg.config_dir
             and previous.compose_project == cfg.compose_project
         )
-        if not same_stack:
-            # A new stack location: stop it while its compose file still exists; any previous stack was untouched.
-            await self._run(ctx, self._compose_argv(cfg, "down"), "docker compose down")
+        if same_stack:
             files.restore()
+            await self._start_and_reload(cfg, ctx)
             return
+        # A new stack location: stop it while its compose file still exists, then bring back the previous stack,
+        # which a rename stopped and a same-project move recreated from the new directory.
+        await self._run(ctx, self._compose_argv(cfg, "down"), "docker compose down")
         files.restore()
-        await self._start_and_reload(cfg, ctx)
+        if previous is not None:
+            await self._start_and_reload(previous, ctx)
 
     async def apply_step(
         self,
@@ -455,7 +471,7 @@ class PrometheusDriver:
             else None
         )
         changes = await self._deploy(node, after_graph, ctx, previous)
-        self._applied[step.step_id] = (node, after_graph)
+        self._applied[step.step_id] = (node, after_graph, previous)
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
@@ -486,7 +502,7 @@ class PrometheusDriver:
             changes = [*await self._undo_moved_stack(before.config, applied, ctx), "files:restored"]
             changes.extend(await self._start_and_reload(before.config, ctx))
         elif applied is not None:
-            node, graph = applied
+            node, graph, _previous = applied
             assert isinstance(node.config, PrometheusServerConfig)
             self._check_local_execution(node, graph, ctx)
             await self._run(ctx, self._compose_argv(node.config, "down"), "docker compose down")
@@ -506,7 +522,7 @@ class PrometheusDriver:
     async def _undo_moved_stack(
         self,
         previous: PrometheusServerConfig,
-        applied: tuple[FleetNode, TopologyGraph] | None,
+        applied: tuple[FleetNode, TopologyGraph, PrometheusServerConfig | None] | None,
         ctx: DriverContext,
     ) -> list[str]:
         """Restore the directory the update backed up; stop the new project and drop a new directory it created."""
@@ -526,10 +542,17 @@ class PrometheusDriver:
         return changes
 
     async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
-        """Forget the step's deployment and delete its `*.fleet-rollback` copies after its run committed."""
+        """Forget the step's deployment and delete its `*.fleet-rollback` copies after its run committed.
+
+        A committed `config_dir` move also deletes the old directory's files, credentials included.
+        """
         applied = self._applied.pop(step.step_id, None)
-        if applied is not None and isinstance(applied[0].config, PrometheusServerConfig):
-            _managed_files(applied[0].config).discard_backups()
+        if applied is None or not isinstance(applied[0].config, PrometheusServerConfig):
+            return
+        cfg, previous = applied[0].config, applied[2]
+        _managed_files(cfg).discard_backups()
+        if previous is not None and previous.config_dir != cfg.config_dir:
+            _managed_files(previous).remove()
 
     @staticmethod
     def _skipped(step: PlanStep, detail: str) -> StepOutcome:
