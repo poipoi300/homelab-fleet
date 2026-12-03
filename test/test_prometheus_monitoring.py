@@ -670,6 +670,31 @@ async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_se
 
 
 @POSIX_ONLY
+async def test_credentials_backup_keeps_container_owner_when_running_as_root(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real chown needs root, so record it: the backup must carry the file's owner, as rollback renames it into place.
+    chowned: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowned.append((Path(path).name, uid, gid)))
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    driver = PrometheusDriver()
+    ctx = _driver_ctx(_Runner())
+    await driver.apply_step(_live_step("create"), graph, graph, ctx)
+    snap = await driver.snapshot(graph.node_map()["prometheus-1"], graph, ctx)
+    chowned.clear()
+
+    await driver.apply_step(_live_step(), graph, _replace_node(graph, _owned_prometheus(config_dir, port=9091)), ctx)
+    credentials = config_dir / "secrets" / "control-plane.credentials"
+    owner = (credentials.stat().st_uid, credentials.stat().st_gid)
+    assert ("control-plane.credentials.fleet-rollback", *owner) in chowned
+
+    await driver.rollback_step(_live_step(), snap, graph, ctx)
+    assert credentials.read_text(encoding="utf-8") == SECRET
+
+
+@POSIX_ONLY
 async def test_failed_reload_after_compose_up_restarts_previous_config(managed_root: Path) -> None:
     config_dir = managed_root / "prom"
     graph = _replace_node(_graph(), _owned_prometheus(config_dir))

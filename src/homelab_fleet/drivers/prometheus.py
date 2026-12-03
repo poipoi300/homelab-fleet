@@ -136,7 +136,11 @@ class _ManagedFiles:
             backup = self._backup_of(path)
             backup.unlink(missing_ok=True)
             if path.is_file():
-                self._write_bytes(backup, path.read_bytes(), path.stat().st_mode & 0o777)
+                status = path.stat()
+                self._write_bytes(backup, path.read_bytes(), status.st_mode & 0o777)
+                if sys.platform != "win32" and os.geteuid() == 0:
+                    # Rollback renames the backup into place, so it must stay readable by the container's UID.
+                    os.chown(backup, status.st_uid, status.st_gid)
 
     def restore(self) -> None:
         """Restore backed-up files; files that did not exist before the apply are removed."""
