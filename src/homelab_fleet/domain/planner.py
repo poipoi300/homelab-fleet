@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import ipaddress
 import time
@@ -460,13 +461,24 @@ def _monitoring_artifact_changes(
     current: TopologyGraph,
     after: FleetNode,
     graph: TopologyGraph,
+    deployed: Mapping[str, str | None],
 ) -> list[FieldChange]:
-    before_files = (
-        monitoring_artifacts(before, current)
-        if before is not None and isinstance(before.config, PrometheusServerConfig)
-        else {}
-    )
+    before_files: dict[str, str | None] = {}
+    if before is not None and isinstance(before.config, PrometheusServerConfig):
+        before_files.update(monitoring_artifacts(before, current))
     after_files = monitoring_artifacts(after, graph)
+    config_key = f"rendered:{PROMETHEUS_CONFIG_FILENAME}"
+    if after.id in deployed:
+        # Diff against the config that actually runs: a failed re-render leaves it behind the committed render.
+        digest = deployed[after.id]
+        if hashlib.sha256(after_files[config_key].encode("utf-8")).hexdigest() == digest:
+            before_files[config_key] = after_files[config_key]
+        elif hashlib.sha256((before_files.get(config_key) or "").encode("utf-8")).hexdigest() != digest:
+            before_files[config_key] = (
+                f"# deployed {PROMETHEUS_CONFIG_FILENAME} (sha256 {digest}) differs from the committed render\n"
+                if digest is not None
+                else None
+            )
     return [
         FieldChange(field=name, before=before_files.get(name), after=text)
         for name, text in after_files.items()
@@ -1850,9 +1862,14 @@ def build_plan(
     profiles: Mapping[str, NodeProfile] | None = None,
     mixins: Mapping[str, HardwareMixin] | None = None,
     observed_node_states: Mapping[str, str] | None = None,
+    deployed_prometheus_configs: Mapping[str, str | None] | None = None,
     now: float | None = None,
 ) -> ExecutionPlan:
-    """Compile a deterministic, reachability-aware execution plan from `current` to `draft`."""
+    """Compile a deterministic, reachability-aware execution plan from `current` to `draft`.
+
+    `deployed_prometheus_configs` maps a Prometheus node ID to the sha256 of the prometheus.yml it runs (None when
+    none is on disk); a listed node gets a re-render step whenever its draft render differs from that digest.
+    """
     diagnostics = _preflight(current, draft, profiles=profiles, mixins=mixins)
     cuts_before = set(find_cut_vertices(current))
     cuts_after = set(find_cut_vertices(draft.graph))
@@ -1995,7 +2012,9 @@ def build_plan(
         if not isinstance(after.config, PrometheusServerConfig) or after.lifecycle == "decommissioned":
             continue
         before = before_nodes.get(node_id)
-        artifact_changes = _monitoring_artifact_changes(before, current, after, draft.graph)
+        artifact_changes = _monitoring_artifact_changes(
+            before, current, after, draft.graph, deployed_prometheus_configs or {}
+        )
         if not artifact_changes:
             continue
         existing = steps_by_node.get(node_id)

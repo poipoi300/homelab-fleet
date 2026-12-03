@@ -376,9 +376,34 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             draft,
             profiles=profiles_map,
             mixins=mixins_map,
+            deployed_prometheus_configs=await self._deployed_prometheus_configs(committed),
         )
         plan = await self._with_promtool_diagnostics(plan, committed, draft)
         return committed, draft, plan, profile_version
+
+    async def _deployed_prometheus_configs(self, committed: TopologyGraph) -> dict[str, str | None]:
+        """Return the deployed prometheus.yml digest of each live local Prometheus, as its driver snapshot reports it.
+
+        Plans diff against these, so a re-render that failed and was rolled back is planned again until it lands.
+        """
+        local_host = self._local_host_node_id()
+        driver = self._drivers.get("prometheus_server") if self._drivers is not None else None
+        if self.config.execution_mode != "live_driver_apply" or driver is None or local_host is None:
+            return {}
+        deployed: dict[str, str | None] = {}
+        for node in committed.nodes:
+            cfg = node.config
+            if (
+                not isinstance(cfg, PrometheusServerConfig)
+                or node.lifecycle != "live"
+                or cfg.host_node_id != local_host
+            ):
+                continue
+            payload = (await driver.snapshot(node, committed, self._base_driver_ctx)).payload
+            if "config_sha256" in payload:
+                digest = payload["config_sha256"]
+                deployed[node.id] = digest if isinstance(digest, str) else None
+        return deployed
 
     async def _with_promtool_diagnostics(
         self, plan: ExecutionPlan, committed: TopologyGraph, draft: Draft

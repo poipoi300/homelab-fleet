@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -1284,6 +1285,61 @@ async def test_failing_prometheus_step_keeps_spine_changes_and_commits_without_m
         assert "host-b" not in committed
         assert committed["prometheus-1"] == before_prometheus
         assert spine.rolled_back == []
+    finally:
+        await rt.stop()
+
+
+def _config_sha256(node: FleetNode, graph: TopologyGraph) -> str:
+    return hashlib.sha256(render_prometheus_config(node, graph).encode("utf-8")).hexdigest()
+
+
+class _DeployingStub(_StubDriver):
+    """Stub Prometheus driver tracking each node's deployed prometheus.yml digest, as the real snapshot reports it."""
+
+    def __init__(self, graph: TopologyGraph, *, fail_on: Sequence[str] = ()) -> None:
+        super().__init__("prometheus_server", fail_on=fail_on)
+        self.deployed = {
+            node.id: _config_sha256(node, graph) for node in graph.nodes if node.kind == "prometheus_server"
+        }
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        return ApplySnapshot(
+            node_id=node.id, driver_kind=node.kind, payload={"config_sha256": self.deployed.get(node.id)}
+        )
+
+    async def apply_step(
+        self, step: PlanStep, before: TopologyGraph, after: TopologyGraph, ctx: DriverContext
+    ) -> StepOutcome:
+        outcome = await super().apply_step(step, before, after, ctx)
+        self.deployed[step.node_id] = _config_sha256(after.node_map()[step.node_id], after)
+        return outcome
+
+
+async def test_failed_rerender_is_replanned_from_the_deployed_config_until_it_converges(tmp_path: Path) -> None:
+    monitoring = _DeployingStub(_graph(), fail_on=["prometheus-1"])
+    rt, topo, planner = await _live_planner(tmp_path, _StubDriver("gateway", "unifi_switch", "linux_host"), monitoring)
+    try:
+        inventory = rt.services["inventory"]
+        assert isinstance(inventory, InventoryService)
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
+        await _stage(topo, "spine", _e1_spine_draft(topo.committed))
+        armed = await _approved_apply(planner, "spine")
+        await planner.confirm_run(RunRef(run_id=armed.run_id))
+
+        def committed_sha256() -> str:
+            return _config_sha256(topo.committed.node_map()["prometheus-1"], topo.committed)
+
+        # The spine change dropped host-b from the committed scrape config, but disk still runs the old one.
+        assert monitoring.deployed["prometheus-1"] != committed_sha256()
+        monitoring.fail_on.clear()
+        await _stage(topo, "retry", topo.committed)
+        retry_plan = await planner.simulate(SimulateInput(draft_id="retry"))
+        assert [step.step_id for step in retry_plan.all_steps()] == ["update-prometheus-1"]
+        assert (await _approved_apply(planner, "retry")).status == "completed"
+        assert monitoring.deployed["prometheus-1"] == committed_sha256()
+
+        await _stage(topo, "after", topo.committed)
+        assert (await planner.simulate(SimulateInput(draft_id="after"))).all_steps() == []
     finally:
         await rt.stop()
 
