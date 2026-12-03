@@ -479,6 +479,50 @@ def _monitoring_touched(node: FleetNode, current: TopologyGraph) -> bool:
     return current.node_map().get(node.id) != node
 
 
+def _prometheus_stack_conflicts(current: TopologyGraph, graph: TopologyGraph) -> list[PreflightDiagnostic]:
+    """Reject Prometheus nodes on one host that share a compose project or an equal or nested config_dir.
+
+    Either would let one node's deploy, rollback, or cleanup overwrite or stop the other's stack.
+    """
+    servers = sorted(
+        (
+            node
+            for node in graph.nodes
+            if isinstance(node.config, PrometheusServerConfig) and node.lifecycle != "decommissioned"
+        ),
+        key=lambda node: node.id,
+    )
+    diagnostics: list[PreflightDiagnostic] = []
+    for index, first in enumerate(servers):
+        for second in servers[index + 1 :]:
+            a, b = first.config, second.config
+            assert isinstance(a, PrometheusServerConfig) and isinstance(b, PrometheusServerConfig)
+            if a.host_node_id != b.host_node_id:
+                continue
+            # Validated config_dir values are normalized absolute paths, so a prefix test finds nesting.
+            dir_a, dir_b = a.config_dir + "/", b.config_dir + "/"
+            shared = [
+                *(["config_dir"] if dir_a.startswith(dir_b) or dir_b.startswith(dir_a) else []),
+                *(["compose_project"] if a.compose_project == b.compose_project else []),
+            ]
+            if not shared:
+                continue
+            touched = _monitoring_touched(first, current) or _monitoring_touched(second, current)
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="PROMETHEUS_STACK_CONFLICT",
+                    severity="error" if touched else "warning",
+                    message=(
+                        f"Prometheus {first.id!r} and {second.id!r} on {a.host_node_id!r} share "
+                        f"{' and '.join(shared)}; give each its own compose_project and a config_dir outside "
+                        "the other's."
+                    ),
+                    node_ids=[first.id, second.id],
+                )
+            )
+    return diagnostics
+
+
 def _monitoring_diagnostics(current: TopologyGraph, graph: TopologyGraph) -> list[PreflightDiagnostic]:
     """Validate fleet-managed Prometheus placement, exposure, and scrape-target reachability.
 
@@ -486,7 +530,7 @@ def _monitoring_diagnostics(current: TopologyGraph, graph: TopologyGraph) -> lis
     re-rendered scrape config downgrade to warnings, so an existing monitoring problem never blocks an unrelated
     (e.g. network-spine) apply.
     """
-    diagnostics: list[PreflightDiagnostic] = []
+    diagnostics = _prometheus_stack_conflicts(current, graph)
     nodes = graph.node_map()
     for node in sorted(graph.nodes, key=lambda item: item.id):
         cfg = node.config

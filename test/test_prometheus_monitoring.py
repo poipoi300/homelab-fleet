@@ -432,6 +432,25 @@ def test_prometheus_runtime_binding_changes_plan_as_high_risk(change: dict[str, 
     assert next(step for step in plan.all_steps() if step.node_id == "prometheus-1").risk == risk
 
 
+@pytest.mark.parametrize(
+    ("second", "conflict"),
+    [
+        ({}, True),  # default config_dir and compose_project: a create rollback's `down` would stop the first
+        ({"config_dir": "/srv/homelab-fleet/prometheus/secrets", "compose_project": "p2"}, True),
+        ({"config_dir": "/srv/homelab-fleet/p2"}, True),
+        ({"config_dir": "/srv/homelab-fleet/prometheus-2", "compose_project": "p2"}, False),
+        ({"host_node_id": "host-b", "bind_host": "0.0.0.0"}, False),
+    ],
+)
+def test_prometheus_nodes_on_one_host_need_their_own_config_dir_and_project(
+    second: dict[str, object], conflict: bool
+) -> None:
+    node = _prometheus(port=9091, **second).model_copy(update={"id": "prometheus-2"})
+    current = _graph()
+    plan = _plan(current, current.model_copy(update={"nodes": [*current.nodes, node]}))
+    assert ("PROMETHEUS_STACK_CONFLICT" in _codes(plan, "error")) == conflict
+
+
 def test_node_exporter_port_collision_is_rejected() -> None:
     current = _graph(with_prometheus=False)
     clash = _replace_node(_graph(), _prometheus(bind_host="0.0.0.0", port=9100))
