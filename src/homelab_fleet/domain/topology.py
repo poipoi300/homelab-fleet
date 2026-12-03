@@ -737,6 +737,8 @@ _IMAGE_REF_RE = re.compile(
     r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$"
 )
 _ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{0,255}$")
+# Every prometheus_server config_dir lives in its own directory below this host root; drivers re-check it at apply.
+PROMETHEUS_CONFIG_ROOT = "/srv/homelab-fleet"
 _RUN_AS_RE = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}$")
 
 
@@ -768,7 +770,10 @@ class PrometheusServerConfig(BaseModel):
             format="path",
             group="Runtime",
             advanced=True,
-            help="Host directory holding the rendered prometheus.yml, compose.yaml, and 0600 credentials file.",
+            help=(
+                "Host directory below /srv/homelab-fleet holding the rendered prometheus.yml, compose.yaml, "
+                "and 0600 credentials file."
+            ),
         ),
     )
     compose_project: str = Field(
@@ -823,8 +828,10 @@ class PrometheusServerConfig(BaseModel):
     @classmethod
     def _check_config_dir(cls, value: str) -> str:
         cleaned = value.rstrip("/") or "/"
-        if not _ABS_PATH_RE.fullmatch(cleaned) or cleaned == "/" or ".." in cleaned.split("/"):
-            raise ValueError("config_dir must be an absolute path without '..' segments")
+        root = PROMETHEUS_CONFIG_ROOT.rstrip("/")
+        relative = cleaned.removeprefix(f"{root}/") if cleaned.startswith(f"{root}/") else None
+        if not _ABS_PATH_RE.fullmatch(cleaned) or not relative or {"", ".", ".."} & set(relative.split("/")):
+            raise ValueError(f"config_dir must be a directory below {PROMETHEUS_CONFIG_ROOT} without '.' or '..'")
         return cleaned
 
     @field_validator("compose_project")

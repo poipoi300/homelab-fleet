@@ -4673,7 +4673,7 @@
               "advanced": true,
               "format": "path",
               "group": "Runtime",
-              "help": "Host directory holding the rendered prometheus.yml, compose.yaml, and 0600 credentials file."
+              "help": "Host directory below /srv/homelab-fleet holding the rendered prometheus.yml, compose.yaml, and 0600 credentials file."
             }
           },
           "control_plane_auth_scheme": {

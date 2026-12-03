@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 from pydantic import JsonValue
 
+from homelab_fleet.domain import topology
 from homelab_fleet.domain.monitoring import (
     CONTROL_PLANE_CREDENTIALS_RELPATH,
     PROMETHEUS_COMPOSE_FILENAME,
@@ -171,6 +172,21 @@ class _ManagedFiles:
         return hashlib.sha256(self.config.read_bytes()).hexdigest() if self.config.is_file() else None
 
 
+def _managed_files(cfg: PrometheusServerConfig) -> _ManagedFiles:
+    """Return the config directory's managed files, refusing paths that resolve outside the managed root."""
+    root = Path(topology.PROMETHEUS_CONFIG_ROOT).resolve()
+    files = _ManagedFiles(cfg.config_dir)
+    config_dir = files.root.resolve()
+    if (
+        config_dir == root
+        or not config_dir.is_relative_to(root)
+        or not files.credentials.parent.resolve().is_relative_to(config_dir)
+        or any(path.is_symlink() for path in files.all())
+    ):
+        raise DriverError(f"refusing Prometheus config_dir {cfg.config_dir}: it resolves outside {root}")
+    return files
+
+
 def _credentials_owner(cfg: PrometheusServerConfig) -> tuple[int, int] | None:
     """Return the chown target for the credentials file, failing closed when the container could not read it."""
     if sys.platform == "win32":
@@ -323,7 +339,7 @@ class PrometheusDriver:
                 credentials = (await ctx.secrets.resolve(cfg.control_plane_credentials)).reveal()
             except SecretResolutionError as error:
                 raise DriverError(f"control plane credentials unavailable: {error}") from error
-        files = _ManagedFiles(cfg.config_dir)
+        files = _managed_files(cfg)
         try:
             files.root.mkdir(parents=True, exist_ok=True)
             files.backup()
@@ -407,14 +423,14 @@ class PrometheusDriver:
             changes = await self._start_and_reload(before.config, ctx)
         elif before is not None and isinstance(before.config, PrometheusServerConfig) and before.lifecycle == "live":
             self._check_local_execution(before, before_graph, ctx)
-            _ManagedFiles(before.config.config_dir).restore()
+            _managed_files(before.config).restore()
             changes = ["files:restored", *await self._start_and_reload(before.config, ctx)]
         elif applied is not None:
             node, graph = applied
             assert isinstance(node.config, PrometheusServerConfig)
             self._check_local_execution(node, graph, ctx)
             await self._run(ctx, self._compose_argv(node.config, "down"), "docker compose down")
-            _ManagedFiles(node.config.config_dir).restore()
+            _managed_files(node.config).restore()
             changes = [f"compose:down:{node.config.compose_project}", "files:restored"]
         else:
             return self._skipped(step, "No Prometheus deployment recorded for this step")

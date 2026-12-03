@@ -1520,6 +1520,16 @@ def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None
     )
 
 
+def _mutates_monitoring_runtime(before: FleetNode | None, after: FleetNode | None) -> bool:
+    """Return True when a Prometheus create/update picks or changes its image, mounted directory, UID, or project."""
+    if after is None or not isinstance(after.config, PrometheusServerConfig):
+        return False
+    if before is None or not isinstance(before.config, PrometheusServerConfig):
+        return True
+    fields = ("image", "config_dir", "run_as_user", "compose_project")
+    return any(getattr(before.config, name) != getattr(after.config, name) for name in fields)
+
+
 def _widens_monitoring_exposure(before: FleetNode | None, after: FleetNode | None) -> bool:
     """Return True when an unauthenticated Prometheus listener moves off loopback."""
     if after is None or not isinstance(after.config, PrometheusServerConfig):
@@ -1572,7 +1582,7 @@ def _classify_risk(
         levels.append("high")
     if _mutates_execution_binding(before, after):
         levels.append("high")
-    if _widens_monitoring_exposure(before, after):
+    if _widens_monitoring_exposure(before, after) or _mutates_monitoring_runtime(before, after):
         levels.append("high")
     return max(levels, key=lambda level: _RISK_RANK[level])
 

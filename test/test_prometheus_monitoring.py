@@ -20,6 +20,7 @@ from homelab_fleet.api.app import create_app
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.core.service import ActionError, NoInput
+from homelab_fleet.domain import topology as topology_module
 from homelab_fleet.domain.monitoring import (
     control_plane_credentials_path,
     prometheus_scrape_targets,
@@ -206,7 +207,7 @@ def test_identical_topologies_render_byte_identical_prometheus_yml() -> None:
 
 
 def test_compose_carries_retention_listen_address_and_readonly_config_mount() -> None:
-    node = _prometheus(bind_host="::1", port=9091, retention_days=30, config_dir="/srv/prom/")
+    node = _prometheus(bind_host="::1", port=9091, retention_days=30, config_dir="/srv/homelab-fleet/prom/")
     doc = yaml.safe_load(render_prometheus_compose(node))
     service = doc["services"]["prometheus"]
     assert doc["name"] == "fleet-prometheus"
@@ -214,7 +215,7 @@ def test_compose_carries_retention_listen_address_and_readonly_config_mount() ->
     assert service["network_mode"] == "host"
     assert "--storage.tsdb.retention.time=30d" in service["command"]
     assert "--web.listen-address=[::1]:9091" in service["command"]
-    assert service["volumes"][0] == "/srv/prom:/etc/prometheus:ro"
+    assert service["volumes"][0] == "/srv/homelab-fleet/prom:/etc/prometheus:ro"
 
 
 def test_rendered_config_omits_auth_without_credentials_and_skips_unset_control_plane() -> None:
@@ -236,6 +237,10 @@ def test_rendered_config_omits_auth_without_credentials_and_skips_unset_control_
         {"config_dir": "relative/dir"},
         {"config_dir": "/srv/../etc"},
         {"config_dir": "/"},
+        {"config_dir": "/root"},
+        {"config_dir": "/srv/homelab-fleet"},
+        {"config_dir": "/srv/homelab-fleetx/prom"},
+        {"config_dir": "/srv/homelab-fleet/./prom"},
         {"run_as_user": "nobody"},
         {"bind_host": "not-an-ip"},
         {"control_plane_url": "ftp://fleet.home.arpa"},
@@ -269,7 +274,8 @@ def test_adding_prometheus_plans_rendered_diff_with_rollback_and_is_not_control_
     assert not plan.blocked, plan.diagnostics
     step = next(step for step in plan.all_steps() if step.node_id == "prometheus-1")
     assert step.operation == "create"
-    assert step.risk == "medium"
+    # A create picks the image, mounted directory, and container UID, so it needs human approval.
+    assert step.risk == "high"
     assert plan.highest_risk != "control_plane_critical"
     assert step.rollback is not None and step.rollback.strategy == "restore_previous_config"
     fields = {change.field: change for change in step.changes}
@@ -410,6 +416,21 @@ def test_prometheus_placement_exposure_and_cleartext_credentials_diagnostics() -
     assert "PROMETHEUS_HOST_NOT_LIVE" in _codes(_plan(current, on_planned_host), "error")
 
 
+@pytest.mark.parametrize(
+    ("change", "risk"),
+    [
+        ({"image": "prom/prometheus:v3.6.0"}, "high"),
+        ({"config_dir": "/srv/homelab-fleet/other"}, "high"),
+        ({"run_as_user": "0:0"}, "high"),
+        ({"compose_project": "other-prometheus"}, "high"),
+        ({"retention_days": 30}, "medium"),
+    ],
+)
+def test_prometheus_runtime_binding_changes_plan_as_high_risk(change: dict[str, object], risk: str) -> None:
+    plan = _plan(_graph(), _replace_node(_graph(), _prometheus(**change)))
+    assert next(step for step in plan.all_steps() if step.node_id == "prometheus-1").risk == risk
+
+
 def test_node_exporter_port_collision_is_rejected() -> None:
     current = _graph(with_prometheus=False)
     clash = _replace_node(_graph(), _prometheus(bind_host="0.0.0.0", port=9100))
@@ -485,6 +506,13 @@ SECRET = "metrics-bearer-9f8e7d6c5b4a39281706f5e4d3c2b1a0"
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="config_dir is a POSIX path; 0600 needs POSIX modes")
 
 
+@pytest.fixture
+def managed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the managed Prometheus config root at `tmp_path` so drivers can write there."""
+    monkeypatch.setattr(topology_module, "PROMETHEUS_CONFIG_ROOT", str(tmp_path))
+    return tmp_path
+
+
 class _Runner:
     """CommandRunner double recording argv; `fail` maps an argv substring to a non-zero exit."""
 
@@ -542,7 +570,8 @@ def _live_step(operation: StepOperation = "update") -> PlanStep:
 
 
 @POSIX_ONLY
-async def test_driver_deploys_0600_credentials_validates_reloads_and_rolls_back(tmp_path: Path) -> None:
+async def test_driver_deploys_0600_credentials_validates_reloads_and_rolls_back(managed_root: Path) -> None:
+    tmp_path = managed_root
     config_dir = tmp_path / "prom"
     before = _replace_node(_graph(), _owned_prometheus(config_dir, control_plane_credentials=None))
     after = _replace_node(before, _owned_prometheus(config_dir))
@@ -578,7 +607,8 @@ async def test_driver_deploys_0600_credentials_validates_reloads_and_rolls_back(
 
 
 @POSIX_ONLY
-async def test_driver_restores_previous_files_when_promtool_rejects_config(tmp_path: Path) -> None:
+async def test_driver_restores_previous_files_when_promtool_rejects_config(managed_root: Path) -> None:
+    tmp_path = managed_root
     config_dir = tmp_path / "prom"
     graph = _replace_node(_graph(), _owned_prometheus(config_dir))
     driver = PrometheusDriver()
@@ -595,7 +625,8 @@ async def test_driver_restores_previous_files_when_promtool_rejects_config(tmp_p
 
 
 @POSIX_ONLY
-async def test_driver_create_rollback_removes_files_and_delete_round_trips(tmp_path: Path) -> None:
+async def test_driver_create_rollback_removes_files_and_delete_round_trips(managed_root: Path) -> None:
+    tmp_path = managed_root
     config_dir = tmp_path / "prom"
     graph = _replace_node(_graph(), _owned_prometheus(config_dir))
     empty = _graph(with_prometheus=False)
@@ -617,7 +648,8 @@ async def test_driver_create_rollback_removes_files_and_delete_round_trips(tmp_p
     assert (await driver.apply_step(_live_step("delete"), empty, empty, ctx)).status == "skipped"
 
 
-async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_secrets(tmp_path: Path) -> None:
+async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_secrets(managed_root: Path) -> None:
+    tmp_path = managed_root
     graph = _graph()
     driver = PrometheusDriver()
     with pytest.raises(DriverError, match="remote host"):
@@ -632,6 +664,25 @@ async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_se
         owned = _replace_node(graph, _owned_prometheus(tmp_path / "prom"))
         with pytest.raises(DriverError, match="credentials unavailable"):
             await driver.apply_step(_live_step(), owned, owned, _driver_ctx(_Runner(), secrets=DictSecretResolver({})))
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("escape", ["config_dir", "secrets"])
+async def test_driver_refuses_config_dir_symlinked_outside_managed_root(
+    managed_root: Path, tmp_path_factory: pytest.TempPathFactory, escape: str
+) -> None:
+    outside = tmp_path_factory.mktemp("outside")
+    config_dir = managed_root / "prom"
+    if escape == "config_dir":
+        config_dir.symlink_to(outside, target_is_directory=True)
+    else:
+        config_dir.mkdir()
+        (config_dir / "secrets").symlink_to(outside, target_is_directory=True)
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    runner = _Runner()
+    with pytest.raises(DriverError, match="outside"):
+        await PrometheusDriver().apply_step(_live_step("create"), graph, graph, _driver_ctx(runner))
+    assert list(outside.iterdir()) == [] and runner.calls == []
 
 
 def _mock_prometheus(ready_status: int = 200) -> Callable[[float, bool], httpx.AsyncClient]:
@@ -737,7 +788,10 @@ async def _stage_prometheus(rt: Runtime, draft_id: str, node: FleetNode) -> Exec
 
 
 @POSIX_ONLY
-async def test_resolved_secret_never_leaks_through_live_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolved_secret_never_leaks_through_live_apply(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_path = managed_root
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     local_id = InventoryConfig().local_host_node_id
     local_host = default_topology().node_map()[local_id]
@@ -765,9 +819,7 @@ async def test_resolved_secret_never_leaks_through_live_apply(tmp_path: Path, mo
             plan = await _stage_prometheus(rt, "add-prometheus", node)
             assert not plan.blocked, plan.diagnostics
             assert "PROMETHEUS_PROMTOOL_UNAVAILABLE" in {diag.code for diag in plan.diagnostics}
-            result = await planner.apply(
-                ApplyPlanInput(draft_id="add-prometheus", expected_topology_hash=plan.topology_hash)
-            )
+            result = await _approved_apply(planner, "add-prometheus")
             assert result.status == "completed"
             rt.states.flush()
             while not queue.empty():
@@ -813,8 +865,8 @@ async def test_dashboard_card_and_monitoring_api_report_ready_probe_and_targets(
         monitoring = rt.services["monitoring"]
         assert isinstance(planner, PlannerService) and isinstance(inventory, InventoryService)
         assert isinstance(dashboard, DashboardService) and isinstance(monitoring, MonitoringService)
-        plan = await _stage_prometheus(rt, "add-prometheus", node)
-        await planner.apply(ApplyPlanInput(draft_id="add-prometheus", expected_topology_hash=plan.topology_hash))
+        await _stage_prometheus(rt, "add-prometheus", node)
+        await _approved_apply(planner, "add-prometheus")
 
         card = next(card for card in dashboard.state.cards if card.node_id == "prometheus-1")
         assert (card.category, card.runtime, card.launch_url, card.controllable) == (
