@@ -55,7 +55,7 @@ Each `FleetNode` carries common identity and placement fields (`id`, `label`, `k
 | --- | --- |
 | `gateway` | Management IP, LAN CIDR, DHCP range, upstream gateway settings |
 | `unifi_switch` | Management IP, controller URL/site, `SecretRef`, port count, VLAN catalog |
-| `linux_host` | RFC 1123 hostname, OS family (`arch | ubuntu | debian | raspbian`), management IP, SSH user/port, `arcus` profile slug, `keep_lightweight` policy, optional `host_node_id` for compute VMs hosted on a `truenas_blade` |
+| `linux_host` | RFC 1123 hostname, OS family (`arch | ubuntu | debian | raspbian`), management IP, SSH user/port, `arcus` profile slug, `keep_lightweight` policy, `node_exporter` toggle + `node_exporter_port` (default `9100`), optional `host_node_id` for compute VMs hosted on a `truenas_blade` |
 | `truenas_blade` | Hostname (`truenas-r{row}-c{col}` or `custom_hostname=true`), management IP, API URL, `SecretRef`, `bmc_node_id`, ZFS pool expectations |
 | `ipmi_bmc` | BMC IP, `target_node_id`, protocol (`ipmi | redfish`), `SecretRef`, thermal ceiling (C), fan policy (`quiet | balanced | performance`) |
 | `pihole_dns` | `host_node_id`, management IP, local domain suffix, `web_port`, `SecretRef` |
@@ -67,6 +67,7 @@ Each `FleetNode` carries common identity and placement fields (`id`, `label`, `k
 | `t3_environment` | `host_node_id`, environment label, transport (`lan | tailscale | connect`), port, load-balance weight (`prefer | normal | less_often | manual_only`) |
 | `cloudflare_edge` | Read-only Cloudflare zone (`zone_name`, optional `zone_id`, `observer_api_secret`) |
 | `client_device` | Personal/roaming client (`device_class: phone | tablet | laptop | handheld`, `os_family`, `device_name`, optional static `management_ip`, `access_routes`, `t3_client`); excluded from Ethernet underlay stranding |
+| `prometheus_server` | `host_node_id` (a `linux_host`), pinned `image`, `bind_host` (loopback by default), `port`, `retention_days`, `scrape_interval_s`, `config_dir`, `compose_project`, `run_as_user`, optional `control_plane_url` + `control_plane_auth_scheme` (`Bearer | Basic`) + `control_plane_credentials` `SecretRef`; always `control_plane_role: workload` and kept off the physical underlay (see §4.4) |
 
 `TopologyGraph` validates every `host_node_id`, `bmc_node_id`, and `target_node_id` reference, rejects `host_node_id` self-hosting or cycles, enforces strict one-to-one bidirectional `bmc_node_id <-> target_node_id` symmetry, and requires every `hosts_workload` edge to match a non-null `host_node_id` on its target.
 
@@ -132,6 +133,35 @@ Step ordering uses Kahn's topological sort over real `hosts_workload`, `ethernet
 
 `ExecutionPlan` carries `plan_id`, `draft_id`, `base_revision`, `committed_revision`, `generated_at`, `topology_hash`, `diagnostics`, `blocked`, `cut_vertices`, `highest_risk`, and ordered `phases`. Each `PlanStep` specifies `step_id`, `node_id`, `node_kind`, `driver`, `operation`, `risk`, `summary`, `changes` (redacted `FieldChange` items including edge and rack diffs), `depends_on`, `rollback`, `verification`, and `requires_break_glass`.
 
+### 4.4 Fleet-managed monitoring (Prometheus)
+
+A `prometheus_server` node runs Prometheus through Docker Compose on its `linux_host`. `domain/monitoring.py` renders two artifacts purely from topology, byte-identical for identical graphs regardless of node order:
+
+- `prometheus.yml`: a `homelab-fleet` job scraping `<control_plane_url>/metrics` (omitted when unset) and a `node` job with one static target per **live** `linux_host` whose `node_exporter` is enabled (`<management_ip>:<node_exporter_port>`, labelled `fleet_node_id`, sorted by node ID).
+- `compose.yaml`: the pinned image on host networking, `--storage.tsdb.retention.time=<retention_days>d`, `--web.listen-address=<bind_host>:<port>`, and `config_dir` mounted read-only at `/etc/prometheus`.
+
+**Secrets.** Control plane credentials are a `SecretRef`. The rendered config only carries `authorization: {type: <scheme>, credentials_file: /etc/prometheus/secrets/control-plane.credentials}`. The live driver resolves the reference at apply time and writes it to `<config_dir>/secrets/control-plane.credentials` (`0600`, directory `0700`, chowned to `run_as_user` when running as root, otherwise refusing to write a file the container UID could not read). Resolved values never enter topology, drafts, plans, snapshots, audit rows, WebSocket patches, OpenAPI, or USB bundles.
+
+**Plan.** Every step whose generated files change carries `rendered:prometheus.yml` / `rendered:compose.yaml` `FieldChange`s (full before/after text, shown as a line diff in Plan & Apply), including when only scrape inputs changed (for example a host's `node_exporter` toggle). Preflight adds:
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `PROMETHEUS_TARGET_UNREACHABLE` | `error`* | A scrape target's owner (node_exporter host, or the node owning the control plane URL's IP / Pi-hole `dns_record` FQDN) is unmodeled or not on the Prometheus host's live physical underlay. Loopback control plane URLs are on-host. |
+| `PROMETHEUS_HOST_UNSUPPORTED` / `PROMETHEUS_HOST_NOT_LIVE` | `error`* | Prometheus must run on a `linux_host` (never a TrueNAS SCALE appliance); a live server needs a live host. |
+| `PROMETHEUS_UNAUTHENTICATED_BIND` | `warning` | Non-loopback bind; Prometheus has no auth, so publish it through Caddy + Authelia instead. |
+| `PROMETHEUS_CLEARTEXT_CREDENTIALS` | `warning` | Credentials would be sent over plain HTTP to a non-loopback control plane URL. |
+| `PROMETHEUS_PROMTOOL_FAILED` / `PROMETHEUS_PROMTOOL_UNAVAILABLE` | `error` / `info` | `planner` runs `promtool check config` on the rendered file (placeholder credentials) when `promtool` is on the control plane's `PATH`. |
+
+\* `error` only when the draft changes that server's node or generated files; otherwise `warning`, so an existing monitoring problem never blocks an unrelated apply.
+
+**Safety.** Monitoring is never control-plane-critical: `prometheus_server` nodes must keep `control_plane_role: workload`, are excluded from the physical underlay (so they can neither be stranded nor turn their host into a cut vertex), their creates are exempt from expand-before-contract, and their steps sort after critical spine updates. Moving the listener off loopback classifies as `high`. Steps carry `restore_previous_config` rollback specs.
+
+**Live apply** (`live_driver_apply`, local host only in v1, fail-closed on host identity): back up existing files to `*.fleet-rollback`, write the artifacts atomically, run `promtool check config` from the pinned image, `docker compose up -d`, then `kill -s SIGHUP` to reload. Any failure restores the backups before the error propagates; rollback restores the previous files and reloads (creates are stopped with `docker compose down` and their files removed; deletes stop the stack and keep the data volume).
+
+**Visibility.** `PrometheusDriver.observe` probes `/-/ready` and `/api/v1/targets?state=active` (scrubbed `job`, `instance`, `health`, `last_scrape`, `last_error`). The Dashboard shows a `Monitoring` card per server, and the read-only `monitoring` service (`GET /api/services/monitoring/state`, `monitoring.refresh`) joins the topology-derived target list with the last observed scrape health.
+
+**node_exporter.** Ubuntu/Debian USB bundles for hosts with `node_exporter` enabled install `prometheus-node-exporter` through the arcus bootstrap. TrueNAS SCALE blades are out of scope in v1: their immutable roots cannot take host packages; Ubuntu/Debian VMs on blades are `linux_host` nodes and are scraped normally.
+
 ## 5. Inventory and discovery
 
 Existing servers `.2` and `.3` hold live hand-tuned configs, so onboarding starts with read-only inventory ingestion. `InventoryService` samples live local host telemetry and listening TCP ports via `psutil`, scans configured roots for `forge.project.toml` manifests, feeds live port observations into `DashboardService`, and imports discovered services into reviewable staged drafts.
@@ -159,7 +189,8 @@ The backend reuses `forge-dashboard`'s `Service[ConfigT, StateT]` framework with
 | `profiles` | Layered profiles with Layer 0 defaults and provenance, USB bundle compiler, enrollment revoke and reinstall reset (redemption mounted at `POST /api/enroll`) |
 | `planner` | `fleet plan` preflight simulator, underlay reachability and cut-vertex analyzer, Kahn toposort DAG, atomic gated apply |
 | `inventory` | Read-only live local observation, `forge.project.toml` discovery with `scan_warnings` diagnostics, staged draft import |
-| `drivers` | Self-describing catalog of all 14 node drivers and declared sockets |
+| `drivers` | Self-describing catalog of all 15 node drivers and declared sockets |
+| `monitoring` | Read-only Prometheus servers, topology-derived scrape targets, and last-scrape health |
 | `audit` | Live-updating append-only audit log of UI, API, CLI, enroll, and MCP operations |
 
 ### 7.3 MCP server and agent capability tiers
