@@ -374,12 +374,19 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             profiles=profiles_map,
             mixins=mixins_map,
         )
-        plan = await self._with_promtool_diagnostics(plan, draft)
+        plan = await self._with_promtool_diagnostics(plan, committed, draft)
         return committed, draft, plan, profile_version
 
-    async def _with_promtool_diagnostics(self, plan: ExecutionPlan, draft: Draft) -> ExecutionPlan:
-        """Append `promtool check config` results for every Prometheus whose rendered config this plan changes."""
+    async def _with_promtool_diagnostics(
+        self, plan: ExecutionPlan, committed: TopologyGraph, draft: Draft
+    ) -> ExecutionPlan:
+        """Append `promtool check config` results for every Prometheus whose rendered config this plan changes.
+
+        A rejection blocks only drafts that edit the Prometheus node itself; a derived re-render warns instead, so
+        a bad monitoring config never blocks an unrelated (e.g. spine) apply.
+        """
         nodes = draft.graph.node_map()
+        committed_nodes = committed.node_map()
         extra = []
         for step in plan.all_steps():
             node = nodes.get(step.node_id)
@@ -388,6 +395,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             if not any(change.field == "rendered:prometheus.yml" for change in step.changes):
                 continue
             diag = await promtool_preflight(node, draft.graph, self._base_driver_ctx.cmd)
+            if diag is not None and diag.severity == "error" and committed_nodes.get(node.id) == node:
+                diag = diag.model_copy(update={"severity": "warning"})
             if diag is not None:
                 extra.append(diag)
         if not extra:

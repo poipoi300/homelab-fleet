@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -1173,5 +1174,25 @@ async def test_failing_spine_step_still_rolls_back_monitoring_that_already_ran(t
         assert monitoring.applied == ["prometheus-1"] and monitoring.rolled_back == ["prometheus-1"]
         assert planner.state.recent_runs[-1].status == "rolled_back"
         assert "prometheus-1" in topo.committed.node_map()
+    finally:
+        await rt.stop()
+
+
+async def test_promtool_rejection_blocks_only_drafts_that_edit_prometheus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt, topo, planner = await _live_planner(tmp_path, _StubDriver("gateway", "unifi_switch", "linux_host"))
+    try:
+        monkeypatch.setattr(shutil, "which", lambda _name: "/opt/bin/promtool")
+        planner._base_driver_ctx = dataclasses.replace(planner._base_driver_ctx, cmd=_Runner(fail={"promtool": 1}))
+        await _stage(topo, "spine", _e1_spine_draft(topo.committed))
+        spine_plan = await planner.simulate(SimulateInput(draft_id="spine"))
+        assert "PROMETHEUS_PROMTOOL_FAILED" in _codes(spine_plan, "warning")
+        assert not spine_plan.blocked, spine_plan.diagnostics
+
+        await _stage(topo, "edit", _replace_node(topo.committed, _prometheus(scrape_interval_s=15)))
+        edit_plan = await planner.simulate(SimulateInput(draft_id="edit"))
+        assert "PROMETHEUS_PROMTOOL_FAILED" in _codes(edit_plan, "error")
+        assert edit_plan.blocked
     finally:
         await rt.stop()
