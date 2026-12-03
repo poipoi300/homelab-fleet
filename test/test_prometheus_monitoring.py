@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -430,7 +431,7 @@ def test_usb_bundle_installs_node_exporter_only_when_enabled() -> None:
 # --- Live driver ------------------------------------------------------------------------------------------------------
 
 SECRET = "metrics-bearer-9f8e7d6c5b4a39281706f5e4d3c2b1a0"
-POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="config_dir is a POSIX path; 0600 needs POSIX modes")
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="config_dir is a POSIX path; 0600 needs POSIX modes")
 
 
 class _Runner:
@@ -470,7 +471,9 @@ def _driver_ctx(runner: _Runner, **overrides: Any) -> DriverContext:
 
 
 def _owned_prometheus(config_dir: Path, **overrides: object) -> FleetNode:
-    run_as = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "65534:65534"
+    run_as = "65534:65534"
+    if sys.platform != "win32":
+        run_as = f"{os.getuid()}:{os.getgid()}"
     return _prometheus(config_dir=str(config_dir), run_as_user=run_as, **overrides)
 
 
@@ -572,7 +575,7 @@ async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_se
         await driver.apply_step(_live_step(), graph, graph, _driver_ctx(_Runner(), observed_hostname="elsewhere"))
     planned = _replace_node(graph, _prometheus().model_copy(update={"lifecycle": "planned"}))
     assert (await driver.apply_step(_live_step(), graph, planned, _driver_ctx(_Runner()))).status == "skipped"
-    if os.name == "posix" and os.geteuid() != 0:
+    if sys.platform != "win32" and os.geteuid() != 0:
         with pytest.raises(DriverError, match="cannot read"):
             await driver.apply_step(_live_step(), graph, graph, _driver_ctx(_Runner()))
         owned = _replace_node(graph, _owned_prometheus(tmp_path / "prom"))
