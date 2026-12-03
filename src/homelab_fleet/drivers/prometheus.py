@@ -151,6 +151,11 @@ class _ManagedFiles:
             else:
                 path.unlink(missing_ok=True)
 
+    def discard_backups(self) -> None:
+        """Delete the rollback copies, including the credentials copy, once no rollback can need them."""
+        for path in self.all():
+            self._backup_of(path).unlink(missing_ok=True)
+
     def remove_empty_dirs(self) -> None:
         """Remove the secrets directory and the config directory when nothing else is left in them."""
         for directory in (self.credentials.parent, self.root):
@@ -516,6 +521,12 @@ class PrometheusDriver:
         if moved_dir:
             files.remove_empty_dirs()
         return changes
+
+    async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
+        """Forget the step's deployment and delete its `*.fleet-rollback` copies after its run committed."""
+        applied = self._applied.pop(step.step_id, None)
+        if applied is not None and isinstance(applied[0].config, PrometheusServerConfig):
+            _managed_files(applied[0].config).discard_backups()
 
     @staticmethod
     def _skipped(step: PlanStep, detail: str) -> StepOutcome:

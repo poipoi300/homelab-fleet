@@ -10,7 +10,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -227,6 +227,13 @@ class LiveNodeDriver(Protocol):
         before_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome: ...
+
+
+@runtime_checkable
+class RollbackReleasingDriver(Protocol):
+    """Optional live-driver hook: drop on-disk rollback copies once the step's run has committed."""
+
+    async def release_rollback(self, step: PlanStep, ctx: DriverContext) -> None: ...
 
 
 class LiveDriverRegistry:

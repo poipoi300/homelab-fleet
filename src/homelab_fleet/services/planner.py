@@ -43,6 +43,7 @@ from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
     LiveDriverRegistry,
+    RollbackReleasingDriver,
     StepOutcome,
     host_identity_matches,
 )
@@ -927,6 +928,28 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 )
         return rollback_results
 
+    async def _release_rollbacks(
+        self, executed_pairs: list[tuple[PlanStep, ApplySnapshot]], driver_ctx: DriverContext
+    ) -> list[StepOutcome]:
+        """Let drivers drop rollback copies once the run committed; a failure is reported, never raised."""
+        outcomes: list[StepOutcome] = []
+        for step, snap in executed_pairs:
+            driver = self._drivers.get(snap.driver_kind) if self._drivers is not None else None
+            if not isinstance(driver, RollbackReleasingDriver):
+                continue
+            try:
+                await driver.release_rollback(step, driver_ctx)
+            except Exception as error:
+                outcomes.append(
+                    StepOutcome(
+                        step_id=step.step_id,
+                        node_id=step.node_id,
+                        status="skipped",
+                        detail=f"rollback copies kept: {scrub_secrets_in_text(str(error))}",
+                    )
+                )
+        return outcomes
+
     async def _roll_back_monitoring_only(
         self,
         remaining: Sequence[PlanStep],
@@ -1375,6 +1398,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 elif isinstance(error, ActionError):
                     raise ActionError(f"{error.message}; compensating rollback FAILED", status=error.status) from error
                 raise
+            step_results.extend(await self._release_rollbacks(executed_pairs, driver_ctx))
             done_status: Literal["completed", "monitoring_rolled_back"] = (
                 "completed" if monitoring_failure is None else "monitoring_rolled_back"
             )
@@ -1438,8 +1462,10 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             done_status: Literal["completed", "monitoring_rolled_back"] = (
                 "completed" if pending.run.rollback_reason is None else "monitoring_rolled_back"
             )
+            released = await self._release_rollbacks(pending.executed_pairs, pending.driver_ctx)
             completed = pending.run.model_copy(
                 update={
+                    "step_results": [*pending.run.step_results, *released],
                     "status": done_status,
                     "finished_at": confirmed_at,
                     "dead_man_confirmed_at": confirmed_at,

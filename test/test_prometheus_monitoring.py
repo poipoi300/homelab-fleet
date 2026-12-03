@@ -695,6 +695,27 @@ async def test_credentials_backup_keeps_container_owner_when_running_as_root(
 
 
 @POSIX_ONLY
+async def test_driver_drops_rollback_copies_once_released_or_rolled_back(managed_root: Path) -> None:
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    changed = _replace_node(graph, _owned_prometheus(config_dir, port=9091))
+    driver = PrometheusDriver()
+    ctx = _driver_ctx(_Runner())
+    await driver.apply_step(_live_step("create"), graph, graph, ctx)
+    snap = await driver.snapshot(graph.node_map()["prometheus-1"], graph, ctx)
+
+    await driver.apply_step(_live_step(), graph, changed, ctx)
+    assert (config_dir / "secrets" / "control-plane.credentials.fleet-rollback").is_file()
+    await driver.release_rollback(_live_step(), ctx)
+    assert sorted(config_dir.rglob("*.fleet-rollback")) == []
+    await driver.release_rollback(_live_step(), ctx)
+
+    await driver.apply_step(_live_step(), changed, graph, ctx)
+    await driver.rollback_step(_live_step(), snap, changed, ctx)
+    assert sorted(config_dir.rglob("*.fleet-rollback")) == []
+
+
+@POSIX_ONLY
 async def test_failed_reload_after_compose_up_restarts_previous_config(managed_root: Path) -> None:
     config_dir = managed_root / "prom"
     graph = _replace_node(_graph(), _owned_prometheus(config_dir))
@@ -928,6 +949,12 @@ async def test_resolved_secret_never_leaks_through_live_apply(
             assert "PROMETHEUS_PROMTOOL_UNAVAILABLE" in {diag.code for diag in plan.diagnostics}
             result = await _approved_apply(planner, "add-prometheus")
             assert result.status == "completed"
+            assert isinstance(node.config, PrometheusServerConfig)
+            moved_port = node.model_copy(update={"config": node.config.model_copy(update={"port": 9091})})
+            await _stage_prometheus(rt, "move-port", moved_port)
+            assert (await _approved_apply(planner, "move-port")).status == "completed"
+            # Committed runs cannot roll back, so no copy of the credentials (or other files) stays behind.
+            assert sorted(config_dir.rglob("*.fleet-rollback")) == []
             rt.states.flush()
             while not queue.empty():
                 item = queue.get_nowait()
@@ -1036,6 +1063,27 @@ class _StubDriver:
     ) -> StepOutcome:
         self.rolled_back.append(snapshot.node_id)
         return StepOutcome(step_id=step.step_id, node_id=snapshot.node_id, status="rolled_back", detail="restored")
+
+
+class _UnreleasableDriver(_StubDriver):
+    async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
+        raise DriverError(f"cannot remove rollback copies for {step.node_id}")
+
+
+async def test_failed_rollback_release_is_reported_without_failing_committed_run(tmp_path: Path) -> None:
+    rt, topo, planner = await _live_planner(
+        tmp_path, _StubDriver("linux_host"), _UnreleasableDriver("prometheus_server")
+    )
+    try:
+        await _stage(topo, "toggle", _replace_node(topo.committed, _host("host-c", "192.0.2.12", node_exporter=True)))
+        result = await _approved_apply(planner, "toggle")
+        assert result.status == "completed"
+        kept = [outcome for outcome in planner.state.recent_runs[-1].step_results if outcome.status == "skipped"]
+        assert [outcome.detail for outcome in kept] == [
+            "rollback copies kept: cannot remove rollback copies for prometheus-1"
+        ]
+    finally:
+        await rt.stop()
 
 
 async def _live_planner(tmp_path: Path, *drivers: _StubDriver) -> tuple[Runtime, TopologyService, PlannerService]:
