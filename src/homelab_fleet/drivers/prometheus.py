@@ -34,6 +34,7 @@ from homelab_fleet.drivers.protocol import (
     CommandRunner,
     DriverContext,
     DriverError,
+    DriverRecoveryError,
     StepOutcome,
     host_identity_matches,
 )
@@ -404,7 +405,7 @@ class PrometheusDriver:
             try:
                 await self._recover_after_start(cfg, files, previous, ctx)
             except DriverError as recovery_error:
-                raise DriverError(f"{error}; restoring the previous stack failed: {recovery_error}") from error
+                raise DriverRecoveryError(f"{error}; restoring the previous stack failed: {recovery_error}") from error
             raise
 
     async def _recover_after_start(

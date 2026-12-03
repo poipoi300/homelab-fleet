@@ -44,6 +44,7 @@ from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
     DriverError,
+    DriverRecoveryError,
     LiveDriverRegistry,
     RollbackReleasingDriver,
     StepOutcome,
@@ -1016,6 +1017,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self,
         remaining: Sequence[PlanStep],
         error: str,
+        unrecovered_snapshot: ApplySnapshot | None,
         executed_pairs: list[tuple[PlanStep, ApplySnapshot]],
         step_results: list[StepOutcome],
         draft_graph: TopologyGraph,
@@ -1027,6 +1029,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         Mutates `executed_pairs` (monitoring pairs removed) and `step_results` (unrun steps and rollbacks added).
         The committed graph resets every monitoring node that is no longer deployed to its pre-apply state; a node
         whose rollback failed stays deployed, so it stays in the commit and in `executed_pairs`, and the run fails.
+        `unrecovered_snapshot` is set when the failed step's driver could not restore the node itself; that step
+        then counts as a failed rollback too.
         """
         failed = remaining[0]
         monitoring_pairs = [pair for pair in executed_pairs if pair[0].node_kind in MONITORING_KINDS]
@@ -1044,6 +1048,9 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         step_results.extend(rb_outcomes)
         still_deployed = {outcome.step_id for outcome in rb_outcomes if not self._rollback_succeeded([outcome])}
         executed_pairs.extend(pair for pair in monitoring_pairs if pair[0].step_id in still_deployed)
+        if unrecovered_snapshot is not None:
+            still_deployed.add(failed.step_id)
+            executed_pairs.append((failed, unrecovered_snapshot))
         rb_note = (
             "rolled back and left out of the commit"
             if not still_deployed
@@ -1053,7 +1060,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             f"monitoring step {failed.step_id} failed ({error}); monitoring changes {rb_note}, all other steps applied"
         )
         reverted = {step.node_id for step, _snap in monitoring_pairs if step.step_id not in still_deployed}
-        reverted |= {step.node_id for step in remaining}
+        reverted |= {step.node_id for step in remaining if step.step_id not in still_deployed}
         status: CommittedRunStatus = "failed" if still_deployed else "monitoring_rolled_back"
         return reason, revert_nodes(draft_graph, before_graph, reverted), status
 
@@ -1359,7 +1366,14 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                         # Monitoring runs last, so nothing still pending depends on it: undo only monitoring and
                         # keep the spine changes, committing the draft without its monitoring edits.
                         monitoring_failure, commit_graph, done_status = await self._roll_back_monitoring_only(
-                            remaining, err_msg, executed_pairs, step_results, draft.graph, before_graph, driver_ctx
+                            remaining,
+                            err_msg,
+                            snap if isinstance(error, DriverRecoveryError) else None,
+                            executed_pairs,
+                            step_results,
+                            draft.graph,
+                            before_graph,
+                            driver_ctx,
                         )
                         break
                     rb_outcomes = await self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx)

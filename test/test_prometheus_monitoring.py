@@ -1365,6 +1365,19 @@ async def test_failed_rerender_is_replanned_from_the_deployed_config_until_it_co
         await rt.stop()
 
 
+async def _prometheus_planner(
+    tmp_path: Path, graph: TopologyGraph, runner: _Runner
+) -> tuple[Runtime, TopologyService, PlannerService]:
+    """Live planner on host-a running the real PrometheusDriver against `runner`."""
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    rt, topo, planner = await _live_planner(tmp_path, spine, PrometheusDriver(), graph=graph)
+    inventory = rt.services["inventory"]
+    assert isinstance(inventory, InventoryService)
+    await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
+    planner._base_driver_ctx = _driver_ctx(runner, local_host_node_id=None)
+    return rt, topo, planner
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX modes that bind a non-root reader"
 )
@@ -1373,13 +1386,8 @@ async def test_unreadable_deployed_config_warns_without_blocking_spine_plan(mana
     await PrometheusDriver().apply_step(_live_step("create"), graph, graph, _driver_ctx(_Runner()))
     deployed_config = managed_root / "a" / "prometheus.yml"
     deployed_config.chmod(0o000)
-    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
-    rt, topo, planner = await _live_planner(tmp_path / "rt", spine, PrometheusDriver(), graph=graph)
+    rt, topo, planner = await _prometheus_planner(tmp_path / "rt", graph, _Runner())
     try:
-        inventory = rt.services["inventory"]
-        assert isinstance(inventory, InventoryService)
-        await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
-        planner._base_driver_ctx = _driver_ctx(_Runner(), local_host_node_id=None)
         await _stage(topo, "spine", _e1_spine_draft(topo.committed))
 
         plan = await planner.simulate(SimulateInput(draft_id="spine"))
@@ -1389,6 +1397,29 @@ async def test_unreadable_deployed_config_warns_without_blocking_spine_plan(mana
         assert warning.severity == "warning" and warning.node_ids == ["prometheus-1"]
     finally:
         deployed_config.chmod(0o644)
+        await rt.stop()
+
+
+@POSIX_ONLY
+async def test_failed_in_step_recovery_fails_the_run_and_keeps_the_node_as_drafted(
+    managed_root: Path, tmp_path: Path
+) -> None:
+    before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    await PrometheusDriver().apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    renamed = _owned_prometheus(managed_root / "a", compose_project="other-prometheus")
+    # Every `up -d` fails: the renamed project cannot start and the old one cannot be restarted either.
+    runner = _Runner(fail={"up -d": 1})
+    rt, topo, planner = await _prometheus_planner(tmp_path / "rt", before, runner)
+    try:
+        await _stage(topo, "rename", _replace_node(before, renamed))
+
+        result = await _approved_apply(planner, "rename")
+
+        assert result.status == "failed"
+        run = planner.state.recent_runs[-1]
+        assert run.status == "failed" and "update-prometheus-1" in (run.rollback_reason or "")
+        assert topo.committed.node_map()["prometheus-1"].config == renamed.config
+    finally:
         await rt.stop()
 
 

@@ -32,6 +32,10 @@ class DriverError(RuntimeError):
         self.retryable = retryable
 
 
+class DriverRecoveryError(DriverError):
+    """Raised when an apply step failed and the driver could not restore the node's previous state either."""
+
+
 class ApplySnapshot(BaseModel):
     """Pre-change remote state captured immediately before mutating a live target."""
 
