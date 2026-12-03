@@ -1421,24 +1421,64 @@ async def test_failed_in_step_recovery_restores_the_previous_files_even_when_sto
 
 
 @POSIX_ONLY
-async def test_failed_in_step_recovery_fails_the_run_and_keeps_the_node_as_drafted(
-    managed_root: Path, tmp_path: Path
+@pytest.mark.parametrize("change", [{"compose_project": "other-prometheus"}, {"image": "prom/prometheus:v9.9.9"}])
+async def test_failed_in_step_recovery_fails_the_run_and_replans_the_change(
+    managed_root: Path, tmp_path: Path, change: dict[str, str]
 ) -> None:
     before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
     await PrometheusDriver().apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
-    renamed = _owned_prometheus(managed_root / "a", compose_project="other-prometheus")
-    # Every `up -d` fails: the renamed project cannot start and the old one cannot be restarted either.
+    deployed = _file_bytes(managed_root / "a")
+    changed = _owned_prometheus(managed_root / "a", **change)
+    # Every `up -d` fails: the changed stack cannot start and the previous one cannot be restarted either.
     runner = _Runner(fail={"up -d": 1})
     rt, topo, planner = await _prometheus_planner(tmp_path / "rt", before, runner)
     try:
-        await _stage(topo, "rename", _replace_node(before, renamed))
+        await _stage(topo, "change", _replace_node(before, changed))
 
-        result = await _approved_apply(planner, "rename")
+        result = await _approved_apply(planner, "change")
 
         assert result.status == "failed"
         run = planner.state.recent_runs[-1]
         assert run.status == "failed" and "update-prometheus-1" in (run.rollback_reason or "")
-        assert topo.committed.node_map()["prometheus-1"].config == renamed.config
+        assert "Prometheus may be down" in (run.rollback_reason or "")
+        assert topo.committed.node_map()["prometheus-1"] == before.node_map()["prometheus-1"]
+        assert _file_bytes(managed_root / "a") == deployed
+
+        runner.fail.clear()
+        await _stage(topo, "retry", _replace_node(topo.committed, changed))
+        retry_plan = await planner.simulate(SimulateInput(draft_id="retry"))
+        assert [step.step_id for step in retry_plan.all_steps()] == ["update-prometheus-1"]
+        assert (await _approved_apply(planner, "retry")).status == "completed"
+        assert topo.committed.node_map()["prometheus-1"].config == changed.config
+        await _stage(topo, "after", topo.committed)
+        assert (await planner.simulate(SimulateInput(draft_id="after"))).all_steps() == []
+    finally:
+        await rt.stop()
+
+
+@POSIX_ONLY
+async def test_dead_man_expiry_after_failed_in_step_recovery_keeps_the_previous_files(
+    managed_root: Path, tmp_path: Path
+) -> None:
+    before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    await PrometheusDriver().apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    deployed = _file_bytes(managed_root / "a")
+    renamed = _owned_prometheus(managed_root / "a", compose_project="other-prometheus")
+    runner = _Runner(fail={"up -d": 1})
+    rt, topo, planner = await _prometheus_planner(tmp_path / "rt", before, runner)
+    try:
+        await _stage(topo, "both", _replace_node(_e1_spine_draft(topo.committed), renamed))
+        armed = await _approved_apply(planner, "both")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+        runner.fail.clear()
+
+        await planner._dead_man_watchdog(armed.run_id, 0)
+
+        run = planner.state.recent_runs[-1]
+        assert run.run_id == armed.run_id and run.status == "rolled_back"
+        prometheus_results = [outcome for outcome in run.step_results if outcome.node_id == "prometheus-1"]
+        assert [outcome.status for outcome in prometheus_results] == ["failed"]
+        assert _file_bytes(managed_root / "a") == deployed
     finally:
         await rt.stop()
 
