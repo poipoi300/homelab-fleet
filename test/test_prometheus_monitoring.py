@@ -670,29 +670,67 @@ async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_se
             await driver.apply_step(_live_step(), owned, owned, _driver_ctx(_Runner(), secrets=DictSecretResolver({})))
 
 
+def _record_chowns(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[str, bool]], list[tuple[int, int, int]]]:
+    """Pretend to run as root and record `os.chown` as (name, follows_symlink) and `os.fchown` as (inode, uid, gid)."""
+    by_path: list[tuple[str, bool]] = []
+    by_fd: list[tuple[int, int, int]] = []
+
+    def chown(path: str | Path, _uid: int, _gid: int, *, follow_symlinks: bool = True) -> None:
+        by_path.append((Path(path).name, follow_symlinks and Path(path).is_symlink()))
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", chown)
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: by_fd.append((os.fstat(fd).st_ino, uid, gid)))
+    return by_path, by_fd
+
+
 @POSIX_ONLY
 async def test_credentials_backup_keeps_container_owner_when_running_as_root(
     managed_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real chown needs root, so record it: the backup must carry the file's owner, as rollback renames it into place.
-    chowned: list[tuple[str, int, int]] = []
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowned.append((Path(path).name, uid, gid)))
+    _by_path, by_fd = _record_chowns(monkeypatch)
     config_dir = managed_root / "prom"
     graph = _replace_node(_graph(), _owned_prometheus(config_dir))
     driver = PrometheusDriver()
     ctx = _driver_ctx(_Runner())
     await driver.apply_step(_live_step("create"), graph, graph, ctx)
     snap = await driver.snapshot(graph.node_map()["prometheus-1"], graph, ctx)
-    chowned.clear()
+    by_fd.clear()
 
     await driver.apply_step(_live_step(), graph, _replace_node(graph, _owned_prometheus(config_dir, port=9091)), ctx)
     credentials = config_dir / "secrets" / "control-plane.credentials"
-    owner = (credentials.stat().st_uid, credentials.stat().st_gid)
-    assert ("control-plane.credentials.fleet-rollback", *owner) in chowned
+    backup = credentials.with_name(credentials.name + ".fleet-rollback").stat()
+    assert (backup.st_ino, credentials.stat().st_uid, credentials.stat().st_gid) in by_fd
 
     await driver.rollback_step(_live_step(), snap, graph, ctx)
     assert credentials.read_text(encoding="utf-8") == SECRET
+
+
+@POSIX_ONLY
+async def test_credentials_chown_never_follows_a_symlink_swapped_in_after_rename(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # The secrets directory belongs to run_as_user, which can swap the renamed file for a symlink before a chown.
+    victim = tmp_path_factory.mktemp("outside") / "victim"
+    victim.write_text("root-owned", encoding="utf-8")
+    by_path, by_fd = _record_chowns(monkeypatch)
+    real_replace = Path.replace
+
+    def racing_replace(self: Path, target: str | Path) -> Path:
+        moved = real_replace(self, target)
+        if Path(target).name.startswith("control-plane.credentials"):
+            Path(target).unlink()
+            Path(target).symlink_to(victim)
+        return moved
+
+    monkeypatch.setattr(Path, "replace", racing_replace)
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    await PrometheusDriver().apply_step(_live_step("create"), graph, graph, _driver_ctx(_Runner()))
+
+    assert by_path and not any(followed for _name, followed in by_path)
+    assert by_fd and victim.stat().st_ino not in {inode for inode, _uid, _gid in by_fd}
 
 
 @POSIX_ONLY

@@ -116,7 +116,8 @@ class _ManagedFiles:
         return path.with_name(path.name + _BACKUP_SUFFIX)
 
     @staticmethod
-    def _write_bytes(path: Path, data: bytes, mode: int) -> None:
+    def _write_bytes(path: Path, data: bytes, mode: int, owner: tuple[int, int] | None = None) -> None:
+        """Atomically replace `path`; mode and owner go on the open descriptor, so no symlink is ever followed."""
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.unlink(missing_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
@@ -124,23 +125,26 @@ class _ManagedFiles:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 handle.flush()
-                os.fsync(handle.fileno())
-            tmp.chmod(mode)
+                if sys.platform != "win32":
+                    os.fchmod(fd, mode)
+                    if owner is not None:
+                        os.fchown(fd, *owner)
+                os.fsync(fd)
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
 
     def backup(self) -> None:
         """Copy every existing managed file aside so rollback restores the exact previous bytes."""
+        as_root = sys.platform != "win32" and os.geteuid() == 0
         for path in self.all():
             backup = self._backup_of(path)
             backup.unlink(missing_ok=True)
             if path.is_file():
                 status = path.stat()
-                self._write_bytes(backup, path.read_bytes(), status.st_mode & 0o777)
-                if sys.platform != "win32" and os.geteuid() == 0:
-                    # Rollback renames the backup into place, so it must stay readable by the container's UID.
-                    os.chown(backup, status.st_uid, status.st_gid)
+                # Rollback renames the backup into place, so it must stay readable by the container's UID.
+                owner = (status.st_uid, status.st_gid) if as_root else None
+                self._write_bytes(backup, path.read_bytes(), status.st_mode & 0o777, owner)
 
     def restore(self) -> None:
         """Restore backed-up files; files that did not exist before the apply are removed."""
@@ -179,10 +183,9 @@ class _ManagedFiles:
         secrets_dir = self.credentials.parent
         secrets_dir.mkdir(mode=0o700, exist_ok=True)
         secrets_dir.chmod(0o700)
-        self._write_bytes(self.credentials, credentials.encode("utf-8"), 0o600)
         if owner is not None and sys.platform != "win32":
-            os.chown(secrets_dir, *owner)
-            os.chown(self.credentials, *owner)
+            os.chown(secrets_dir, *owner, follow_symlinks=False)
+        self._write_bytes(self.credentials, credentials.encode("utf-8"), 0o600, owner)
 
     def config_sha256(self) -> str | None:
         return hashlib.sha256(self.config.read_bytes()).hexdigest() if self.config.is_file() else None
