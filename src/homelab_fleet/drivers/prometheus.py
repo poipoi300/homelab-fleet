@@ -406,7 +406,10 @@ class PrometheusDriver:
             try:
                 await self._recover_after_start(cfg, files, previous, ctx)
             except DriverError as recovery_error:
-                raise DriverRecoveryError(f"{error}; restoring the previous stack failed: {recovery_error}") from error
+                raise DriverRecoveryError(
+                    f"{error}; restoring the previous stack failed: {recovery_error}"
+                    "; Prometheus may be down until the cause is fixed and the plan is applied again"
+                ) from error
             raise
 
     async def _recover_after_start(
@@ -416,7 +419,11 @@ class PrometheusDriver:
         previous: PrometheusServerConfig | None,
         ctx: DriverContext,
     ) -> None:
-        """Undo a deploy that got as far as `compose up`, so the running container matches the restored files."""
+        """Undo a deploy that got as far as `compose up`, so the running container matches the restored files.
+
+        The previous files are restored even when a step here fails, so a `DriverRecoveryError` never leaves the
+        draft's files on disk.
+        """
         same_stack = (
             previous is not None
             and previous.config_dir == cfg.config_dir
@@ -428,8 +435,10 @@ class PrometheusDriver:
             return
         # A new stack location: stop it while its compose file still exists, then bring back the previous stack,
         # which a rename stopped and a same-project move recreated from the new directory.
-        await self._run(ctx, self._compose_argv(cfg, "down"), "docker compose down")
-        files.restore()
+        try:
+            await self._run(ctx, self._compose_argv(cfg, "down"), "docker compose down")
+        finally:
+            files.restore()
         if previous is not None:
             await self._start_and_reload(previous, ctx)
 

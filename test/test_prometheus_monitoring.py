@@ -67,6 +67,7 @@ from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
     DriverError,
+    DriverRecoveryError,
     LiveDriverRegistry,
     LiveNodeDriver,
     StepOutcome,
@@ -1398,6 +1399,25 @@ async def test_unreadable_deployed_config_warns_without_blocking_spine_plan(mana
     finally:
         deployed_config.chmod(0o644)
         await rt.stop()
+
+
+def _file_bytes(root: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+@POSIX_ONLY
+async def test_failed_in_step_recovery_restores_the_previous_files_even_when_stopping_the_new_stack_fails(
+    managed_root: Path,
+) -> None:
+    before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    await PrometheusDriver().apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    deployed = _file_bytes(managed_root / "a")
+    after = _replace_node(before, _owned_prometheus(managed_root / "a", compose_project="other-prometheus"))
+
+    with pytest.raises(DriverRecoveryError):
+        await PrometheusDriver().apply_step(_live_step(), before, after, _driver_ctx(_Runner(fail={"down": 1})))
+
+    assert _file_bytes(managed_root / "a") == deployed
 
 
 @POSIX_ONLY
