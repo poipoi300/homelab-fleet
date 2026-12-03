@@ -11,6 +11,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from homelab_fleet.domain.monitoring import (
+    PROMETHEUS_COMPOSE_FILENAME,
+    PROMETHEUS_CONFIG_FILENAME,
+    prometheus_scrape_targets,
+    render_prometheus_compose,
+    render_prometheus_config,
+)
 from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, ProfileError, resolve_profile
 from homelab_fleet.domain.rack import gateway_dhcp_ranges, ip_in_dhcp_pool, management_ip_of
 from homelab_fleet.domain.secrets import redact_sensitive
@@ -33,9 +40,11 @@ from homelab_fleet.domain.topology import (
     HostsWorkloadEdgeData,
     HttpUpstreamEdgeData,
     IpmiBmcConfig,
+    LinuxHostConfig,
     ManagesBmcEdgeData,
     NodeKind,
     PiholeDnsConfig,
+    PrometheusServerConfig,
     T3EnvironmentConfig,
     TopologyEdge,
     TopologyGraph,
@@ -84,9 +93,15 @@ _CREATE_STAGE_ORDER: dict[StepKind, tuple[int, str]] = {
     "caddy_proxy": (6, "ingress-auth"),
     "cloudflare_edge": (7, "public-edge"),
     "client_device": (8, "clients"),
+    # Monitoring runs last so spine and workload changes land before scrape config follows them.
+    "prometheus_server": (9, "monitoring"),
 }
 
-_NON_UNDERLAY_KINDS: frozenset[NodeKind] = frozenset({"cloudflare_edge", "client_device"})
+_MONITORING_KINDS: frozenset[StepKind] = frozenset({"prometheus_server"})
+
+# Monitoring containers never forward traffic: keeping them off the underlay means they can neither be stranded
+# nor turn their host into a cut vertex, so monitoring edits stay non-control-plane-critical.
+_NON_UNDERLAY_KINDS: frozenset[NodeKind] = frozenset({"cloudflare_edge", "client_device", "prometheus_server"})
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _PRIVATE_CNAME_SUFFIXES = (
@@ -252,6 +267,10 @@ def _host_ports_claimed(graph: TopologyGraph) -> list[tuple[str, str, str, int, 
             claims.append((cfg.host_node_id, "0.0.0.0", "tcp", cfg.port, node.id))
         elif isinstance(cfg, DockerStackConfig):
             claims.extend((cfg.host_node_id, "0.0.0.0", "tcp", port, node.id) for port in cfg.published_ports)
+        elif isinstance(cfg, PrometheusServerConfig):
+            claims.append((cfg.host_node_id, cfg.bind_host, "tcp", cfg.port, node.id))
+        elif isinstance(cfg, LinuxHostConfig) and cfg.node_exporter:
+            claims.append((node.id, "0.0.0.0", "tcp", cfg.node_exporter_port, node.id))
     return claims
 
 
@@ -282,6 +301,8 @@ def _upstream_ports_of(node: FleetNode) -> set[int] | None:
         return {cfg.port}
     if isinstance(cfg, DockerStackConfig):
         return set(cfg.published_ports)
+    if isinstance(cfg, PrometheusServerConfig):
+        return {cfg.port}
     if isinstance(cfg, TrueNasBladeConfig):
         scheme, _host, port, _path, _query, _fragment = parse_http_url(cfg.api_url, "api_url")
         if port is not None:
@@ -298,7 +319,7 @@ def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[st
     regardless of the host's OS lifecycle (NC-SI runs independently of host OS state; the switch,
     not the blade, is the articulation point). Dedicated BMCs still require their own `ethernet` edge.
     """
-    live_ids = {node.id for node in graph.nodes if node.lifecycle == "live"}
+    live_ids = {node.id for node in graph.nodes if node.lifecycle == "live" and node.kind not in _MONITORING_KINDS}
     adjacency: dict[str, set[str]] = {node_id: set() for node_id in live_ids}
     eth_sources_by_target: dict[str, set[str]] = defaultdict(set)
     for edge in graph.edges:
@@ -388,6 +409,144 @@ def find_cut_vertices(graph: TopologyGraph) -> list[str]:
             dfs(root)
 
     return sorted(articulation)
+
+
+def _underlay_component(graph: TopologyGraph, start: str) -> set[str]:
+    """Return live nodes sharing a physical underlay component with `start` (empty when `start` is not live)."""
+    _live_ids, adjacency, _roots = _live_connectivity(graph)
+    if start not in adjacency:
+        return set()
+    seen: set[str] = set()
+    queue: deque[str] = deque([start])
+    while queue:
+        current_id = queue.popleft()
+        if current_id in seen:
+            continue
+        seen.add(current_id)
+        queue.extend(sorted(adjacency[current_id] - seen))
+    return seen
+
+
+def monitoring_artifacts(node: FleetNode, graph: TopologyGraph) -> dict[str, str]:
+    """Return the generated files a `prometheus_server` node deploys, keyed by plan diff field name."""
+    return {
+        f"rendered:{PROMETHEUS_CONFIG_FILENAME}": render_prometheus_config(node, graph),
+        f"rendered:{PROMETHEUS_COMPOSE_FILENAME}": render_prometheus_compose(node),
+    }
+
+
+def _monitoring_artifact_changes(
+    before: FleetNode | None,
+    current: TopologyGraph,
+    after: FleetNode,
+    graph: TopologyGraph,
+) -> list[FieldChange]:
+    before_files = (
+        monitoring_artifacts(before, current)
+        if before is not None and isinstance(before.config, PrometheusServerConfig)
+        else {}
+    )
+    after_files = monitoring_artifacts(after, graph)
+    return [
+        FieldChange(field=name, before=before_files.get(name), after=text)
+        for name, text in after_files.items()
+        if before_files.get(name) != text
+    ]
+
+
+def _monitoring_touched(node: FleetNode, current: TopologyGraph, graph: TopologyGraph) -> bool:
+    before = current.node_map().get(node.id)
+    if before is None or before != node:
+        return True
+    return bool(_monitoring_artifact_changes(before, current, node, graph))
+
+
+def _monitoring_diagnostics(current: TopologyGraph, graph: TopologyGraph) -> list[PreflightDiagnostic]:
+    """Validate fleet-managed Prometheus placement, exposure, and scrape-target reachability.
+
+    Findings block only drafts that change the monitoring config itself; otherwise they downgrade to warnings
+    so an existing monitoring problem never blocks an unrelated (e.g. network-spine) apply.
+    """
+    diagnostics: list[PreflightDiagnostic] = []
+    nodes = graph.node_map()
+    for node in sorted(graph.nodes, key=lambda item: item.id):
+        cfg = node.config
+        if not isinstance(cfg, PrometheusServerConfig) or node.lifecycle == "decommissioned":
+            continue
+        severity: DiagnosticSeverity = "error" if _monitoring_touched(node, current, graph) else "warning"
+        host = nodes.get(cfg.host_node_id)
+        if host is None or not isinstance(host.config, LinuxHostConfig):
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="PROMETHEUS_HOST_UNSUPPORTED",
+                    severity=severity,
+                    message=(
+                        f"Prometheus {node.id!r} must run on a linux_host (Docker Compose); "
+                        f"{cfg.host_node_id!r} is not one. TrueNAS SCALE appliances are not managed this way."
+                    ),
+                    node_ids=[node.id, cfg.host_node_id],
+                )
+            )
+            continue
+        if _normalize_bind_host(cfg.bind_host) not in {"127.0.0.1", "::1"}:
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="PROMETHEUS_UNAUTHENTICATED_BIND",
+                    severity="warning",
+                    message=(
+                        f"Prometheus {node.id!r} binds {cfg.bind_host!r}; it has no built-in auth. "
+                        "Prefer loopback and publish through Caddy with an Authelia policy."
+                    ),
+                    node_ids=[node.id],
+                )
+            )
+        if node.lifecycle != "live":
+            continue
+        if host.lifecycle != "live":
+            diagnostics.append(
+                PreflightDiagnostic(
+                    code="PROMETHEUS_HOST_NOT_LIVE",
+                    severity=severity,
+                    message=f"Live Prometheus {node.id!r} is placed on non-live host {host.id!r}.",
+                    node_ids=[node.id, host.id],
+                )
+            )
+        reachable = _underlay_component(graph, host.id)
+        for target in prometheus_scrape_targets(node, graph):
+            if target.loopback:
+                continue
+            if target.node_id is None or target.node_id not in reachable:
+                reason = (
+                    "does not resolve to a modeled node"
+                    if target.node_id is None
+                    else f"owner {target.node_id!r} is not on {host.id!r}'s live underlay"
+                )
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="PROMETHEUS_TARGET_UNREACHABLE",
+                        severity=severity,
+                        message=(
+                            f"Prometheus {node.id!r} job {target.job!r} target {target.address} is unreachable "
+                            f"from {host.id!r}: {reason}."
+                        ),
+                        node_ids=sorted({node.id, *([target.node_id] if target.node_id else [])}),
+                    )
+                )
+        if cfg.control_plane_credentials is not None and cfg.control_plane_url is not None:
+            control = prometheus_scrape_targets(node, graph)[0]
+            if control.scheme == "http" and not control.loopback:
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="PROMETHEUS_CLEARTEXT_CREDENTIALS",
+                        severity="warning",
+                        message=(
+                            f"Prometheus {node.id!r} sends control plane credentials over plain HTTP to "
+                            f"{control.address}; use https or a loopback URL."
+                        ),
+                        node_ids=[node.id],
+                    )
+                )
+    return diagnostics
 
 
 _IDENTITY_PROFILE_SYNC_FIELDS: frozenset[str] = frozenset({"management_ip", "hostname", "os_family", "ssh_user"})
@@ -1182,6 +1341,9 @@ def _preflight(
                 )
             )
 
+    # 8. Fleet-managed monitoring (Prometheus placement, exposure, and scrape-target reachability)
+    diagnostics.extend(_monitoring_diagnostics(current, graph))
+
     return diagnostics
 
 
@@ -1339,6 +1501,17 @@ def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None
     )
 
 
+def _widens_monitoring_exposure(before: FleetNode | None, after: FleetNode | None) -> bool:
+    """Return True when an unauthenticated Prometheus listener moves off loopback."""
+    if after is None or not isinstance(after.config, PrometheusServerConfig):
+        return False
+    loopback_binds = {"127.0.0.1", "::1"}
+    after_open = _normalize_bind_host(after.config.bind_host) not in loopback_binds
+    if before is None or not isinstance(before.config, PrometheusServerConfig):
+        return after_open
+    return after_open and _normalize_bind_host(before.config.bind_host) in loopback_binds
+
+
 def _classify_risk(
     before: FleetNode | None,
     after: FleetNode | None,
@@ -1379,6 +1552,8 @@ def _classify_risk(
     ):
         levels.append("high")
     if _mutates_execution_binding(before, after):
+        levels.append("high")
+    if _widens_monitoring_exposure(before, after):
         levels.append("high")
     return max(levels, key=lambda level: _RISK_RANK[level])
 
@@ -1514,8 +1689,13 @@ def _step_dependencies(
             elif isinstance(edge.data, (DependsOnEdgeData, HttpUpstreamEdgeData, CloudflareRouteEdgeData)):
                 add_dep(edge.source_node, edge.target_node)
 
-    # 3. Expand-before-contract: creates finish before critical spine updates / deletes unless transitive dep exists
-    create_steps = [step for step in steps_by_node.values() if step.operation == "create"]
+    # 3. Expand-before-contract: creates finish before critical spine updates / deletes unless transitive dep exists.
+    # Monitoring is never a prerequisite for the spine, so its creates stay out of this rule.
+    create_steps = [
+        step
+        for step in steps_by_node.values()
+        if step.operation == "create" and step.node_kind not in _MONITORING_KINDS
+    ]
     for step in steps_by_node.values():
         if step.operation == "delete":
             for created in create_steps:
@@ -1551,6 +1731,9 @@ def _toposort_layers(
         if step.operation == "delete":
             return (2, 100 - stage_num, step.step_id)
         if step.operation == "update" and step.risk == "control_plane_critical":
+            return (1, stage_num, step.step_id)
+        if step.node_kind in _MONITORING_KINDS:
+            # After critical spine updates: a failing monitoring step must not stop spine changes from landing.
             return (1, stage_num, step.step_id)
         return (0, stage_num, step.step_id)
 
@@ -1732,6 +1915,22 @@ def build_plan(
             cut_set,
             risk_floor=edge_risk_floor.get(node_id),
         )
+
+    # Attach generated monitoring artifacts so plans show the prometheus.yml/compose diff, even when only
+    # scrape inputs (e.g. a host's node_exporter toggle) changed.
+    for node_id in sorted(after_nodes):
+        after = after_nodes[node_id]
+        if not isinstance(after.config, PrometheusServerConfig) or after.lifecycle == "decommissioned":
+            continue
+        before = before_nodes.get(node_id)
+        artifact_changes = _monitoring_artifact_changes(before, current, after, draft.graph)
+        if not artifact_changes:
+            continue
+        existing = steps_by_node.get(node_id)
+        if existing is not None:
+            steps_by_node[node_id] = existing.model_copy(update={"changes": [*existing.changes, *artifact_changes]})
+        else:
+            steps_by_node[node_id] = _step_for(before, after, "update", artifact_changes, cut_set)
 
     # Track rack metadata/geometry changes explicitly so rack edits are never silent 0-step plans
     before_racks = {rack.id: rack for rack in current.racks}

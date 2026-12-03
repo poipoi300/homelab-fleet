@@ -42,6 +42,7 @@ from homelab_fleet.domain.topology import (
     ManagesBmcEdgeData,
     NodeKind,
     PiholeDnsConfig,
+    PrometheusServerConfig,
     SocketKind,
     T3EnvironmentConfig,
     TrueNasBladeConfig,
@@ -190,6 +191,15 @@ _DRIVER_SPECS: tuple[
         ClientDeviceConfig,
         "WireGuard peer / T3 client (Observe-Only)",
         False,
+    ),
+    (
+        "prometheus_server",
+        "Prometheus Monitoring",
+        "Fleet-managed Prometheus scraping the control plane and node_exporter hosts; config rendered from topology.",
+        "apps",
+        PrometheusServerConfig,
+        "Docker Compose / Prometheus HTTP API",
+        True,
     ),
 )
 

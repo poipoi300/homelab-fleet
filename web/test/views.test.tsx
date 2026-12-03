@@ -1506,6 +1506,8 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
         ssh_port: 22,
         arcus_profile: "server-brain",
         keep_lightweight: true,
+        node_exporter: false,
+        node_exporter_port: 9100,
       },
     };
     render(
@@ -2021,6 +2023,8 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       ssh_port: 22,
       arcus_profile: "server-brain",
       keep_lightweight: true,
+      node_exporter: false,
+      node_exporter_port: 9100,
     };
     const brainNode: FleetNode = {
       id: "brain-1",

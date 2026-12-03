@@ -1880,7 +1880,8 @@
               "app_service",
               "t3_environment",
               "cloudflare_edge",
-              "client_device"
+              "client_device",
+              "prometheus_server"
             ],
             "title": "Node Kind",
             "type": "string"
@@ -2549,6 +2550,7 @@
                 "ipmi_bmc": "#/components/schemas/IpmiBmcConfig",
                 "linux_host": "#/components/schemas/LinuxHostConfig",
                 "pihole_dns": "#/components/schemas/PiholeDnsConfig",
+                "prometheus_server": "#/components/schemas/PrometheusServerConfig",
                 "t3_environment": "#/components/schemas/T3EnvironmentConfig",
                 "truenas_blade": "#/components/schemas/TrueNasBladeConfig",
                 "unifi_switch": "#/components/schemas/UniFiSwitchConfig",
@@ -2598,6 +2600,9 @@
               },
               {
                 "$ref": "#/components/schemas/ClientDeviceConfig"
+              },
+              {
+                "$ref": "#/components/schemas/PrometheusServerConfig"
               }
             ],
             "title": "Config"
@@ -2865,7 +2870,8 @@
                 "app_service",
                 "t3_environment",
                 "cloudflare_edge",
-                "client_device"
+                "client_device",
+                "prometheus_server"
               ],
               "type": "string"
             },
@@ -3425,6 +3431,31 @@
             "x-ui": {
               "format": "code",
               "group": "Network"
+            }
+          },
+          "node_exporter": {
+            "default": false,
+            "title": "Node Exporter",
+            "type": "boolean",
+            "x-ui": {
+              "group": "Monitoring",
+              "help": "Install prometheus-node-exporter via arcus and scrape it from fleet-managed Prometheus servers.",
+              "widget": "toggle"
+            }
+          },
+          "node_exporter_port": {
+            "default": 9100,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Node Exporter Port",
+            "type": "integer",
+            "x-ui": {
+              "advanced": true,
+              "group": "Monitoring",
+              "visible_if": {
+                "equals": true,
+                "field": "node_exporter"
+              }
             }
           },
           "os_family": {
@@ -4035,7 +4066,8 @@
               "app_service",
               "t3_environment",
               "cloudflare_edge",
-              "client_device"
+              "client_device",
+              "prometheus_server"
             ],
             "title": "Node Kind",
             "type": "string"
@@ -4237,7 +4269,8 @@
                   "app_service",
                   "t3_environment",
                   "cloudflare_edge",
-                  "client_device"
+                  "client_device",
+                  "prometheus_server"
                 ],
                 "type": "string"
               },
@@ -4566,6 +4599,161 @@
         "title": "ProfilesStateSnapshot",
         "type": "object"
       },
+      "PrometheusServerConfig": {
+        "additionalProperties": false,
+        "description": "Fleet-managed Prometheus server (Docker Compose) scraping the control plane and node_exporter hosts.",
+        "properties": {
+          "bind_host": {
+            "default": "127.0.0.1",
+            "title": "Bind Host",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Network",
+              "help": "Listen address. Keep loopback and publish through Caddy/Authelia; Prometheus has no built-in auth."
+            }
+          },
+          "compose_project": {
+            "default": "fleet-prometheus",
+            "title": "Compose Project",
+            "type": "string",
+            "x-ui": {
+              "advanced": true,
+              "format": "code",
+              "group": "Runtime"
+            }
+          },
+          "config_dir": {
+            "default": "/srv/homelab-fleet/prometheus",
+            "title": "Config Dir",
+            "type": "string",
+            "x-ui": {
+              "advanced": true,
+              "format": "path",
+              "group": "Runtime",
+              "help": "Host directory holding the rendered prometheus.yml, compose.yaml, and 0600 credentials file."
+            }
+          },
+          "control_plane_auth_scheme": {
+            "default": "Bearer",
+            "enum": [
+              "Bearer",
+              "Basic"
+            ],
+            "title": "Control Plane Auth Scheme",
+            "type": "string",
+            "x-ui": {
+              "advanced": true,
+              "group": "Scraping",
+              "widget": "select"
+            }
+          },
+          "control_plane_credentials": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-ui": {
+              "advanced": true,
+              "group": "Credentials",
+              "help": "Resolved only at apply time into a 0600 credentials_file; never stored in the graph."
+            }
+          },
+          "control_plane_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Control Plane Url",
+            "x-ui": {
+              "format": "url",
+              "group": "Scraping",
+              "help": "Base URL of this control plane; Prometheus scrapes <url>/metrics. Omit to skip the job."
+            }
+          },
+          "host_node_id": {
+            "minLength": 1,
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Placement"
+            }
+          },
+          "image": {
+            "default": "prom/prometheus:v3.5.0",
+            "title": "Image",
+            "type": "string",
+            "x-ui": {
+              "format": "code",
+              "group": "Runtime",
+              "help": "Pinned Prometheus container image reference."
+            }
+          },
+          "kind": {
+            "const": "prometheus_server",
+            "default": "prometheus_server",
+            "title": "Kind",
+            "type": "string"
+          },
+          "port": {
+            "default": 9090,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer",
+            "x-ui": {
+              "group": "Network"
+            }
+          },
+          "retention_days": {
+            "default": 15,
+            "maximum": 3650.0,
+            "minimum": 1.0,
+            "title": "Retention Days",
+            "type": "integer",
+            "x-ui": {
+              "group": "Storage",
+              "unit": "days"
+            }
+          },
+          "run_as_user": {
+            "default": "65534:65534",
+            "title": "Run As User",
+            "type": "string",
+            "x-ui": {
+              "advanced": true,
+              "format": "code",
+              "group": "Runtime",
+              "help": "Container UID:GID; must be able to read the 0600 credentials file written by the control plane."
+            }
+          },
+          "scrape_interval_s": {
+            "default": 30,
+            "maximum": 3600.0,
+            "minimum": 5.0,
+            "title": "Scrape Interval S",
+            "type": "integer",
+            "x-ui": {
+              "group": "Scraping",
+              "unit": "s"
+            }
+          }
+        },
+        "required": [
+          "host_node_id"
+        ],
+        "title": "PrometheusServerConfig",
+        "type": "object"
+      },
       "ProvenanceEntry": {
         "additionalProperties": false,
         "description": "Origin of one resolved field value.",
@@ -4767,7 +4955,8 @@
               "app_service",
               "t3_environment",
               "cloudflare_edge",
-              "client_device"
+              "client_device",
+              "prometheus_server"
             ],
             "title": "Kind",
             "type": "string"
@@ -4957,7 +5146,8 @@
               "app_service",
               "t3_environment",
               "cloudflare_edge",
-              "client_device"
+              "client_device",
+              "prometheus_server"
             ],
             "title": "Node Kind",
             "type": "string"

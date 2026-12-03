@@ -246,6 +246,9 @@ def _parse_tls_target(hub_url: str) -> tuple[bool, str, str]:
     return is_https, host, f"{connect_host}:{effective_port}"
 
 
+# Debian/Ubuntu package scraped by fleet-managed Prometheus when `linux_host.node_exporter` is enabled.
+NODE_EXPORTER_APT_PACKAGE = "prometheus-node-exporter"
+
 _SAFE_BUNDLE_PROFILE_KEYS: frozenset[str] = frozenset(
     {
         "hostname",
@@ -728,6 +731,8 @@ def build_usb_bundle(
         packages = _validate_debian_packages(
             _resolved_str_list(resolved, "packages", list(_REQUIRED_BOOTSTRAP_PACKAGES))
         )
+        if node.config.node_exporter and NODE_EXPORTER_APT_PACKAGE not in packages:
+            packages = [*packages, NODE_EXPORTER_APT_PACKAGE]
         resolved_dump = _allowlisted_resolved_dump(
             resolved,
             effective_values={

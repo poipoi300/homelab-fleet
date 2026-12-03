@@ -35,6 +35,7 @@ NodeKind = Literal[
     "t3_environment",
     "cloudflare_edge",
     "client_device",
+    "prometheus_server",
 ]
 
 HOST_NODE_KINDS: frozenset[NodeKind] = frozenset({"linux_host", "truenas_blade"})
@@ -360,6 +361,24 @@ class LinuxHostConfig(BaseModel):
             widget="toggle",
             group="Policy",
             help="Reserve this host for brain/interconnect duties rather than heavy compute workloads.",
+        ),
+    )
+    node_exporter: bool = Field(
+        default=False,
+        json_schema_extra=ui(
+            widget="toggle",
+            group="Monitoring",
+            help="Install prometheus-node-exporter via arcus and scrape it from fleet-managed Prometheus servers.",
+        ),
+    )
+    node_exporter_port: int = Field(
+        default=9100,
+        ge=1,
+        le=65535,
+        json_schema_extra=ui(
+            group="Monitoring",
+            advanced=True,
+            visible_if={"field": "node_exporter", "equals": True},
         ),
     )
 
@@ -714,6 +733,124 @@ class CloudflareEdgeConfig(BaseModel):
         return validate_hostname(cleaned, "zone_name")
 
 
+_IMAGE_REF_RE = re.compile(
+    r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$"
+)
+_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{0,255}$")
+_RUN_AS_RE = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}$")
+
+
+class PrometheusServerConfig(BaseModel):
+    """Fleet-managed Prometheus server (Docker Compose) scraping the control plane and node_exporter hosts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["prometheus_server"] = "prometheus_server"
+    host_node_id: str = Field(min_length=1, json_schema_extra=ui(format="code", group="Placement"))
+    image: str = Field(
+        default="prom/prometheus:v3.5.0",
+        json_schema_extra=ui(format="code", group="Runtime", help="Pinned Prometheus container image reference."),
+    )
+    bind_host: str = Field(
+        default="127.0.0.1",
+        json_schema_extra=ui(
+            format="code",
+            group="Network",
+            help="Listen address. Keep loopback and publish through Caddy/Authelia; Prometheus has no built-in auth.",
+        ),
+    )
+    port: int = Field(default=9090, ge=1, le=65535, json_schema_extra=ui(group="Network"))
+    retention_days: int = Field(default=15, ge=1, le=3650, json_schema_extra=ui(unit="days", group="Storage"))
+    scrape_interval_s: int = Field(default=30, ge=5, le=3600, json_schema_extra=ui(unit="s", group="Scraping"))
+    config_dir: str = Field(
+        default="/srv/homelab-fleet/prometheus",
+        json_schema_extra=ui(
+            format="path",
+            group="Runtime",
+            advanced=True,
+            help="Host directory holding the rendered prometheus.yml, compose.yaml, and 0600 credentials file.",
+        ),
+    )
+    compose_project: str = Field(
+        default="fleet-prometheus", json_schema_extra=ui(format="code", group="Runtime", advanced=True)
+    )
+    run_as_user: str = Field(
+        default="65534:65534",
+        json_schema_extra=ui(
+            format="code",
+            group="Runtime",
+            advanced=True,
+            help="Container UID:GID; must be able to read the 0600 credentials file written by the control plane.",
+        ),
+    )
+    control_plane_url: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="url",
+            group="Scraping",
+            help="Base URL of this control plane; Prometheus scrapes <url>/metrics. Omit to skip the job.",
+        ),
+    )
+    control_plane_auth_scheme: Literal["Bearer", "Basic"] = Field(
+        default="Bearer",
+        json_schema_extra=ui(widget="select", group="Scraping", advanced=True),
+    )
+    control_plane_credentials: SecretRef | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            group="Credentials",
+            advanced=True,
+            help="Resolved only at apply time into a 0600 credentials_file; never stored in the graph.",
+        ),
+    )
+
+    @field_validator("bind_host")
+    @classmethod
+    def _check_bind_host(cls, value: str) -> str:
+        return validate_ip(value.strip())
+
+    @field_validator("image")
+    @classmethod
+    def _check_image(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _IMAGE_REF_RE.fullmatch(cleaned):
+            raise ValueError("image must be a container image reference like 'prom/prometheus:v3.5.0'")
+        if ":" not in cleaned.rsplit("/", 1)[-1] and "@" not in cleaned:
+            raise ValueError("image must pin a tag or digest (never an implicit 'latest')")
+        return cleaned
+
+    @field_validator("config_dir")
+    @classmethod
+    def _check_config_dir(cls, value: str) -> str:
+        cleaned = value.rstrip("/") or "/"
+        if not _ABS_PATH_RE.fullmatch(cleaned) or cleaned == "/" or ".." in cleaned.split("/"):
+            raise ValueError("config_dir must be an absolute path without '..' segments")
+        return cleaned
+
+    @field_validator("compose_project")
+    @classmethod
+    def _check_project(cls, value: str) -> str:
+        return validate_slug(value, "compose_project")
+
+    @field_validator("run_as_user")
+    @classmethod
+    def _check_run_as(cls, value: str) -> str:
+        if not _RUN_AS_RE.fullmatch(value):
+            raise ValueError("run_as_user must be numeric 'UID:GID'")
+        return value
+
+    @field_validator("control_plane_url", mode="before")
+    @classmethod
+    def _check_control_plane_url(cls, value: object) -> str | None:
+        cleaned = validate_optional_http_url(value, "control_plane_url")
+        if cleaned is None:
+            return None
+        _scheme, _host, _port, _path, query, fragment = parse_http_url(cleaned, "control_plane_url")
+        if query or fragment:
+            raise ValueError("control_plane_url must not carry a query string or fragment")
+        return cleaned.rstrip("/")
+
+
 ClientAccessRoute = Literal["lan_wifi", "wireguard", "t3_connect", "cloudflare_public"]
 
 
@@ -821,7 +958,8 @@ NodeConfig = Annotated[
     | AppServiceConfig
     | T3EnvironmentConfig
     | CloudflareEdgeConfig
-    | ClientDeviceConfig,
+    | ClientDeviceConfig
+    | PrometheusServerConfig,
     Field(discriminator="kind"),
 ]
 
@@ -840,6 +978,7 @@ NODE_CONFIG_MODELS: dict[NodeKind, type[BaseModel]] = {
     "t3_environment": T3EnvironmentConfig,
     "cloudflare_edge": CloudflareEdgeConfig,
     "client_device": ClientDeviceConfig,
+    "prometheus_server": PrometheusServerConfig,
 }
 
 
@@ -997,6 +1136,8 @@ class FleetNode(BaseModel):
                     "TrueNAS SCALE is an immutable appliance and forbids non-appliance override keys: "
                     f"{', '.join(disallowed)}"
                 )
+        if self.kind == "prometheus_server" and self.control_plane_role != "workload":
+            raise ValueError("prometheus_server monitoring nodes must keep control_plane_role='workload'")
         return self
 
 
@@ -1312,6 +1453,12 @@ NODE_SOCKETS: dict[NodeKind, tuple[SocketSpec, ...]] = {
         SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
         SocketSpec(id="depends", label="Connects to", kind="depends_on", direction="out", layer="apps"),
         SocketSpec(id="dep-in", label="Required by", kind="depends_on", direction="in", layer="apps"),
+    ),
+    "prometheus_server": (
+        SocketSpec(id="hosted-on", label="Hosted on", kind="hosts_workload", direction="in", layer="apps"),
+        SocketSpec(id="http-in", label="Web UI", kind="http_upstream", direction="in", layer="apps"),
+        SocketSpec(id="dns-target", label="DNS target", kind="dns_record", direction="in", layer="network"),
+        SocketSpec(id="depends", label="Depends on", kind="depends_on", direction="out", layer="apps"),
     ),
 }
 

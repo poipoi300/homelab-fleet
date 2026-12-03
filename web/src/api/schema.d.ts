@@ -1741,7 +1741,7 @@ export interface components {
              * Node Kind
              * @enum {string}
              */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device";
+            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device" | "prometheus_server";
             /** Sockets */
             sockets: components["schemas"]["SocketSpec"][];
             /**
@@ -1986,7 +1986,7 @@ export interface components {
         FleetNode: {
             canvas_pos?: components["schemas"]["CanvasPosition"];
             /** Config */
-            config: components["schemas"]["GatewayConfig"] | components["schemas"]["UniFiSwitchConfig"] | components["schemas"]["LinuxHostConfig"] | components["schemas"]["TrueNasBladeConfig"] | components["schemas"]["IpmiBmcConfig"] | components["schemas"]["PiholeDnsConfig"] | components["schemas"]["CaddyProxyConfig"] | components["schemas"]["AutheliaAuthConfig"] | components["schemas"]["WireGuardVpnConfig"] | components["schemas"]["DockerStackConfig"] | components["schemas"]["AppServiceConfig"] | components["schemas"]["T3EnvironmentConfig"] | components["schemas"]["CloudflareEdgeConfig"] | components["schemas"]["ClientDeviceConfig"];
+            config: components["schemas"]["GatewayConfig"] | components["schemas"]["UniFiSwitchConfig"] | components["schemas"]["LinuxHostConfig"] | components["schemas"]["TrueNasBladeConfig"] | components["schemas"]["IpmiBmcConfig"] | components["schemas"]["PiholeDnsConfig"] | components["schemas"]["CaddyProxyConfig"] | components["schemas"]["AutheliaAuthConfig"] | components["schemas"]["WireGuardVpnConfig"] | components["schemas"]["DockerStackConfig"] | components["schemas"]["AppServiceConfig"] | components["schemas"]["T3EnvironmentConfig"] | components["schemas"]["CloudflareEdgeConfig"] | components["schemas"]["ClientDeviceConfig"] | components["schemas"]["PrometheusServerConfig"];
             /**
              * Control Plane Role
              * @default workload
@@ -2063,7 +2063,7 @@ export interface components {
          */
         HardwareMixin: {
             /** Applies To */
-            applies_to: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device")[];
+            applies_to: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device" | "prometheus_server")[];
             /**
              * Description
              * @default
@@ -2286,6 +2286,16 @@ export interface components {
             /** Management Ip */
             management_ip: string;
             /**
+             * Node Exporter
+             * @default false
+             */
+            node_exporter: boolean;
+            /**
+             * Node Exporter Port
+             * @default 9100
+             */
+            node_exporter_port: number;
+            /**
              * Os Family
              * @default ubuntu
              * @enum {string}
@@ -2500,7 +2510,7 @@ export interface components {
              * Node Kind
              * @enum {string}
              */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device";
+            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device" | "prometheus_server";
             /** Title */
             title: string;
             /** Values */
@@ -2566,7 +2576,7 @@ export interface components {
             /** Node Id */
             node_id: string;
             /** Node Kind */
-            node_kind: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device") | "rack";
+            node_kind: ("gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device" | "prometheus_server") | "rack";
             /**
              * Operation
              * @enum {string}
@@ -2674,6 +2684,68 @@ export interface components {
             state: components["schemas"]["ProfilesState"];
         };
         /**
+         * PrometheusServerConfig
+         * @description Fleet-managed Prometheus server (Docker Compose) scraping the control plane and node_exporter hosts.
+         */
+        PrometheusServerConfig: {
+            /**
+             * Bind Host
+             * @default 127.0.0.1
+             */
+            bind_host: string;
+            /**
+             * Compose Project
+             * @default fleet-prometheus
+             */
+            compose_project: string;
+            /**
+             * Config Dir
+             * @default /srv/homelab-fleet/prometheus
+             */
+            config_dir: string;
+            /**
+             * Control Plane Auth Scheme
+             * @default Bearer
+             * @enum {string}
+             */
+            control_plane_auth_scheme: "Bearer" | "Basic";
+            control_plane_credentials?: components["schemas"]["SecretRef"] | null;
+            /** Control Plane Url */
+            control_plane_url?: string | null;
+            /** Host Node Id */
+            host_node_id: string;
+            /**
+             * Image
+             * @default prom/prometheus:v3.5.0
+             */
+            image: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "prometheus_server";
+            /**
+             * Port
+             * @default 9090
+             */
+            port: number;
+            /**
+             * Retention Days
+             * @default 15
+             */
+            retention_days: number;
+            /**
+             * Run As User
+             * @default 65534:65534
+             */
+            run_as_user: string;
+            /**
+             * Scrape Interval S
+             * @default 30
+             */
+            scrape_interval_s: number;
+        };
+        /**
          * ProvenanceEntry
          * @description Origin of one resolved field value.
          */
@@ -2758,7 +2830,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device";
+            kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device" | "prometheus_server";
             /** Label */
             label: string;
             /**
@@ -2822,7 +2894,7 @@ export interface components {
              * Node Kind
              * @enum {string}
              */
-            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device";
+            node_kind: "gateway" | "unifi_switch" | "linux_host" | "truenas_blade" | "ipmi_bmc" | "pihole_dns" | "caddy_proxy" | "authelia_auth" | "wireguard_vpn" | "docker_stack" | "app_service" | "t3_environment" | "cloudflare_edge" | "client_device" | "prometheus_server";
             /** Profile Id */
             profile_id: string;
             /** Provenance */
