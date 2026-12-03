@@ -474,18 +474,17 @@ def _monitoring_artifact_changes(
     ]
 
 
-def _monitoring_touched(node: FleetNode, current: TopologyGraph, graph: TopologyGraph) -> bool:
-    before = current.node_map().get(node.id)
-    if before is None or before != node:
-        return True
-    return bool(_monitoring_artifact_changes(before, current, node, graph))
+def _monitoring_touched(node: FleetNode, current: TopologyGraph) -> bool:
+    """Return True when the draft creates or edits this Prometheus node itself (not a derived re-render)."""
+    return current.node_map().get(node.id) != node
 
 
 def _monitoring_diagnostics(current: TopologyGraph, graph: TopologyGraph) -> list[PreflightDiagnostic]:
     """Validate fleet-managed Prometheus placement, exposure, and scrape-target reachability.
 
-    Findings block only drafts that change the monitoring config itself; otherwise they downgrade to warnings
-    so an existing monitoring problem never blocks an unrelated (e.g. network-spine) apply.
+    Findings block only drafts that create or edit the Prometheus node itself; findings reached only through a
+    re-rendered scrape config downgrade to warnings, so an existing monitoring problem never blocks an unrelated
+    (e.g. network-spine) apply.
     """
     diagnostics: list[PreflightDiagnostic] = []
     nodes = graph.node_map()
@@ -493,7 +492,7 @@ def _monitoring_diagnostics(current: TopologyGraph, graph: TopologyGraph) -> lis
         cfg = node.config
         if not isinstance(cfg, PrometheusServerConfig) or node.lifecycle == "decommissioned":
             continue
-        severity: DiagnosticSeverity = "error" if _monitoring_touched(node, current, graph) else "warning"
+        severity: DiagnosticSeverity = "error" if _monitoring_touched(node, current) else "warning"
         host = nodes.get(cfg.host_node_id)
         if host is None or not isinstance(host.config, LinuxHostConfig):
             diagnostics.append(

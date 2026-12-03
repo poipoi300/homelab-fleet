@@ -152,7 +152,7 @@ A `prometheus_server` node runs Prometheus through Docker Compose on its `linux_
 | `PROMETHEUS_CLEARTEXT_CREDENTIALS` | `warning` | Credentials would be sent over plain HTTP to a non-loopback control plane URL. |
 | `PROMETHEUS_PROMTOOL_FAILED` / `PROMETHEUS_PROMTOOL_UNAVAILABLE` | `error` / `info` | `planner` runs `promtool check config` on the rendered file (placeholder credentials) when `promtool` is on the control plane's `PATH`. |
 
-\* `error` only when the draft changes that server's node or generated files; otherwise `warning`, so an existing monitoring problem never blocks an unrelated apply.
+\* `error` only when the draft creates or edits that `prometheus_server` node itself; a finding reached only because other nodes re-render its generated files (for example a scraped host's IP change) stays a `warning`, so an existing monitoring problem never blocks an unrelated apply.
 
 **Safety.** Monitoring is never control-plane-critical: `prometheus_server` nodes must keep `control_plane_role: workload`, are excluded from the physical underlay (so they can neither be stranded nor turn their host into a cut vertex), their creates are exempt from expand-before-contract, and their steps sort after every other ready step, spine deletes included. Moving the listener off loopback classifies as `high`. Steps carry `restore_previous_config` rollback specs.
 

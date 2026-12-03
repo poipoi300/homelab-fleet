@@ -378,6 +378,23 @@ def test_existing_monitoring_problem_never_blocks_unrelated_spine_change() -> No
     assert all(step.node_id != "prometheus-1" for step in plan.all_steps())
 
 
+def test_rerendered_scrape_config_alone_never_turns_existing_monitoring_problem_into_error() -> None:
+    # Pre-existing problem: the control plane URL resolves to nothing modeled.
+    current = _replace_node(
+        _graph(), _prometheus(control_plane_url="https://203.0.113.9", control_plane_credentials=None)
+    )
+    host_b = current.node_map()["host-b"].model_copy(update={"control_plane_role": "hub"})
+    current = _replace_node(current, host_b)
+    assert isinstance(host_b.config, LinuxHostConfig)
+    moved = host_b.model_copy(update={"config": host_b.config.model_copy(update={"management_ip": "192.0.2.21"})})
+    plan = _plan(current, _replace_node(current, moved))
+
+    prom_step = next(step for step in plan.all_steps() if step.node_id == "prometheus-1")
+    assert [change.field for change in prom_step.changes] == ["rendered:prometheus.yml"]
+    assert "PROMETHEUS_TARGET_UNREACHABLE" in _codes(plan, "warning")
+    assert not plan.blocked, plan.diagnostics
+
+
 def test_prometheus_placement_exposure_and_cleartext_credentials_diagnostics() -> None:
     current = _graph(with_prometheus=False)
     lan_bound = _replace_node(_graph(), _prometheus(bind_host="0.0.0.0", control_plane_url="http://192.0.2.11:8780"))
