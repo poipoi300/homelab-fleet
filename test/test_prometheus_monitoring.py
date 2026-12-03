@@ -514,11 +514,12 @@ def managed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 class _Runner:
-    """CommandRunner double recording argv; `fail` maps an argv substring to a non-zero exit."""
+    """CommandRunner double recording argv; `fail` maps an argv substring to a non-zero exit (once if `fail_once`)."""
 
-    def __init__(self, fail: dict[str, int] | None = None) -> None:
+    def __init__(self, fail: dict[str, int] | None = None, *, fail_once: bool = False) -> None:
         self.calls: list[list[str]] = []
         self.fail = fail or {}
+        self.fail_once = fail_once
 
     async def run(
         self,
@@ -534,6 +535,8 @@ class _Runner:
         joined = " ".join(cmd)
         for needle, rc in self.fail.items():
             if needle in joined:
+                if self.fail_once:
+                    del self.fail[needle]
                 return rc, "", f"{needle} failed"
         return 0, "", ""
 
@@ -664,6 +667,42 @@ async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_se
         owned = _replace_node(graph, _owned_prometheus(tmp_path / "prom"))
         with pytest.raises(DriverError, match="credentials unavailable"):
             await driver.apply_step(_live_step(), owned, owned, _driver_ctx(_Runner(), secrets=DictSecretResolver({})))
+
+
+@POSIX_ONLY
+async def test_failed_reload_after_compose_up_restarts_previous_config(managed_root: Path) -> None:
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), graph, graph, _driver_ctx(_Runner()))
+    previous = {name: (config_dir / name).read_bytes() for name in ("prometheus.yml", "compose.yaml")}
+
+    changed = _replace_node(graph, _owned_prometheus(config_dir, scrape_interval_s=15, retention_days=30))
+    runner = _Runner(fail={"SIGHUP": 1}, fail_once=True)
+    with pytest.raises(DriverError, match="prometheus reload exited 1"):
+        await driver.apply_step(_live_step(), graph, changed, _driver_ctx(runner))
+
+    assert {name: (config_dir / name).read_bytes() for name in previous} == previous
+    tails = [" ".join(call[-2:]) for call in runner.calls[1:]]
+    assert tails == ["up -d", "SIGHUP prometheus", "up -d", "SIGHUP prometheus"]
+
+    with pytest.raises(DriverError, match="restoring the previous stack failed: prometheus reload exited 1"):
+        await driver.apply_step(_live_step(), graph, changed, _driver_ctx(_Runner(fail={"SIGHUP": 1})))
+    assert {name: (config_dir / name).read_bytes() for name in previous} == previous
+
+
+@POSIX_ONLY
+async def test_failed_reload_after_first_compose_up_stops_new_stack(managed_root: Path) -> None:
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    runner = _Runner(fail={"SIGHUP": 1})
+    with pytest.raises(DriverError, match="prometheus reload exited 1"):
+        await PrometheusDriver().apply_step(
+            _live_step("create"), _graph(with_prometheus=False), graph, _driver_ctx(runner)
+        )
+
+    assert runner.calls[-1][-1] == "down"
+    assert not (config_dir / "prometheus.yml").exists() and not (config_dir / "compose.yaml").exists()
 
 
 @POSIX_ONLY

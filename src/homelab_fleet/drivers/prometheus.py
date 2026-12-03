@@ -335,7 +335,14 @@ class PrometheusDriver:
         await self._run(ctx, self._compose_argv(cfg, "kill", "-s", "SIGHUP", "prometheus"), "prometheus reload")
         return [f"compose:up:{cfg.compose_project}", "prometheus:reload"]
 
-    async def _deploy(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> list[str]:
+    async def _deploy(
+        self,
+        node: FleetNode,
+        graph: TopologyGraph,
+        ctx: DriverContext,
+        previous: PrometheusServerConfig | None,
+    ) -> list[str]:
+        """Write, check, start, and reload; on failure restore the files and the previously running stack."""
         cfg = node.config
         assert isinstance(cfg, PrometheusServerConfig)
         credentials: str | None = None
@@ -363,10 +370,38 @@ class PrometheusDriver:
             ) from error
         try:
             await self._promtool_check(cfg, ctx)
-            return [f"files:{cfg.config_dir}", *await self._start_and_reload(cfg, ctx)]
         except DriverError:
             files.restore()
             raise
+        try:
+            return [f"files:{cfg.config_dir}", *await self._start_and_reload(cfg, ctx)]
+        except DriverError as error:
+            try:
+                await self._recover_after_start(cfg, files, previous, ctx)
+            except DriverError as recovery_error:
+                raise DriverError(f"{error}; restoring the previous stack failed: {recovery_error}") from error
+            raise
+
+    async def _recover_after_start(
+        self,
+        cfg: PrometheusServerConfig,
+        files: _ManagedFiles,
+        previous: PrometheusServerConfig | None,
+        ctx: DriverContext,
+    ) -> None:
+        """Undo a deploy that got as far as `compose up`, so the running container matches the restored files."""
+        same_stack = (
+            previous is not None
+            and previous.config_dir == cfg.config_dir
+            and previous.compose_project == cfg.compose_project
+        )
+        if not same_stack:
+            # A new stack location: stop it while its compose file still exists; any previous stack was untouched.
+            await self._run(ctx, self._compose_argv(cfg, "down"), "docker compose down")
+            files.restore()
+            return
+        files.restore()
+        await self._start_and_reload(cfg, ctx)
 
     async def apply_step(
         self,
@@ -401,7 +436,13 @@ class PrometheusDriver:
                 detail="Prometheus node is not live (desired state only)",
             )
         self._check_local_execution(node, after_graph, ctx)
-        changes = await self._deploy(node, after_graph, ctx)
+        before = before_graph.node_map().get(step.node_id)
+        previous = (
+            before.config
+            if before is not None and isinstance(before.config, PrometheusServerConfig) and before.lifecycle == "live"
+            else None
+        )
+        changes = await self._deploy(node, after_graph, ctx, previous)
         self._applied[step.step_id] = (node, after_graph)
         return StepOutcome(
             step_id=step.step_id,
