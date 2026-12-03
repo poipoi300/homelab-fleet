@@ -10,6 +10,58 @@ import type {
 import { StatusBadge } from "@/schema/SchemaView";
 import type { Tone } from "@/schema/schema";
 
+export type DiffLine = { key: string; op: " " | "-" | "+"; text: string };
+
+/** Line-level LCS diff for generated artifacts (e.g. `rendered:prometheus.yml`) shown in plan steps. */
+export function lineDiff(before: string, after: string): DiffLine[] {
+  const a = before === "" ? [] : before.replace(/\n$/, "").split("\n");
+  const b = after === "" ? [] : after.replace(/\n$/, "").split("\n");
+  const width = b.length + 1;
+  // lcs[i * width + j] = length of the longest common subsequence of a[i..] and b[j..]
+  const lcs = new Array<number>((a.length + 1) * width).fill(0);
+  const at = (i: number, j: number): number => lcs[i * width + j] ?? 0;
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i * width + j] =
+        a[i] === b[j] ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
+    }
+  }
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    const key = `${i}:${j}`;
+    const left = a[i];
+    const right = b[j];
+    if (left !== undefined && right !== undefined && left === right) {
+      out.push({ key, op: " ", text: left });
+      i++;
+      j++;
+    } else if (right !== undefined && (left === undefined || at(i, j + 1) > at(i + 1, j))) {
+      out.push({ key, op: "+", text: right });
+      j++;
+    } else {
+      out.push({ key, op: "-", text: left ?? "" });
+      i++;
+    }
+  }
+  return out;
+}
+
+const DIFF_LINE_CLASS: Record<DiffLine["op"], string> = {
+  " ": "",
+  "-": "text-[var(--fleet-bad-text)]",
+  "+": "text-[var(--fleet-good-text)]",
+};
+
+function isRenderedArtifact(field: string, before: unknown, after: unknown): boolean {
+  return (
+    field.startsWith("rendered:") &&
+    (before === null || typeof before === "string") &&
+    (after === null || typeof after === "string")
+  );
+}
+
 const RISK_TONE: Record<ExecutionPlan["highest_risk"], Tone> = {
   low: "good",
   medium: "info",
@@ -533,8 +585,29 @@ export function PlanView({
                               key={change.field}
                               className="max-w-prose min-w-0 break-words whitespace-pre-wrap [overflow-wrap:anywhere]"
                             >
-                              {change.field}: {JSON.stringify(change.before)} -&gt;{" "}
-                              {JSON.stringify(change.after)}
+                              {isRenderedArtifact(change.field, change.before, change.after) ? (
+                                <>
+                                  {change.field}
+                                  <pre className="mt-1 overflow-x-auto rounded border border-[var(--fleet-border)] p-2">
+                                    {lineDiff(
+                                      typeof change.before === "string" ? change.before : "",
+                                      typeof change.after === "string" ? change.after : "",
+                                    ).map((line) => (
+                                      <span
+                                        key={line.key}
+                                        className={`block ${DIFF_LINE_CLASS[line.op]}`}
+                                      >
+                                        {line.op} {line.text}
+                                      </span>
+                                    ))}
+                                  </pre>
+                                </>
+                              ) : (
+                                <>
+                                  {change.field}: {JSON.stringify(change.before)} -&gt;{" "}
+                                  {JSON.stringify(change.after)}
+                                </>
+                              )}
                             </li>
                           ))}
                         </ul>

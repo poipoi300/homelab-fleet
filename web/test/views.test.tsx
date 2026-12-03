@@ -10,7 +10,7 @@ import { AuditView } from "@/views/AuditView";
 import { DashboardView } from "@/views/DashboardView";
 import { computeDomain, formatMetricValue, formatSpecDate, MetricsView } from "@/views/MetricsView";
 import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
-import { PlanView } from "@/views/PlanView";
+import { lineDiff, PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
 import { RackMapView } from "@/views/RackMapView";
 import { SettingsView } from "@/views/SettingsView";
@@ -3032,5 +3032,37 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+});
+
+describe("Plan generated-artifact diffs", () => {
+  test("lineDiff marks kept, removed, and added lines", () => {
+    expect(
+      lineDiff("a: 1\nb: 2\n", "a: 1\nb: 3\nc: 4\n").map((line) => `${line.op}${line.text}`),
+    ).toEqual([" a: 1", "-b: 2", "+b: 3", "+c: 4"]);
+    expect(lineDiff("", "x\n").map((line) => line.op)).toEqual(["+"]);
+    expect(lineDiff("x\n", "").map((line) => line.op)).toEqual(["-"]);
+  });
+
+  test("PlanView renders rendered:prometheus.yml changes as a line diff", () => {
+    const plan = structuredClone(SAMPLE_STATES.planner?.state.last_plan) as Record<string, unknown>;
+    const phases = plan.phases as { steps: { changes: unknown[] }[] }[];
+    const step = phases[0]?.steps[0];
+    expect(step).toBeTruthy();
+    step?.changes.push({
+      field: "rendered:prometheus.yml",
+      before: "scrape_configs:\n- job_name: node\n",
+      after: "scrape_configs:\n- job_name: homelab-fleet\n",
+    });
+    render(
+      <PlanView
+        drafts={SAMPLE_STATES.topology?.state.drafts as never}
+        lastPlan={plan as never}
+        onSimulate={async () => null}
+      />,
+    );
+    expect(screen.getByText("- - job_name: node")).toBeTruthy();
+    expect(screen.getByText("+ - job_name: homelab-fleet")).toBeTruthy();
+    expect(screen.getByText("scrape_configs:", { exact: false })).toBeTruthy();
   });
 });
