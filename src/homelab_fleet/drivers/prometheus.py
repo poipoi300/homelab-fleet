@@ -190,6 +190,7 @@ class _ManagedFiles:
             return
         secrets_dir = self.credentials.parent
         secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        # Trusts config_dir's owner: chmod follows symlinks, so only the control plane's user may write there.
         secrets_dir.chmod(0o700)
         if owner is not None and sys.platform != "win32":
             os.chown(secrets_dir, *owner, follow_symlinks=False)
