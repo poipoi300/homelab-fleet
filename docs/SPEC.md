@@ -148,7 +148,7 @@ A `prometheus_server` node runs Prometheus through Docker Compose on its `linux_
 | --- | --- | --- |
 | `PROMETHEUS_TARGET_UNREACHABLE` | `error`* | A scrape target's owner (node_exporter host, or the node owning the control plane URL's IP / Pi-hole `dns_record` FQDN) is unmodeled or not on the Prometheus host's live physical underlay. Loopback control plane URLs are on-host. |
 | `PROMETHEUS_HOST_UNSUPPORTED` / `PROMETHEUS_HOST_NOT_LIVE` | `error`* | Prometheus must run on a `linux_host` (never a TrueNAS SCALE appliance); a live server needs a live host. |
-| `PROMETHEUS_STACK_CONFLICT` | `error`* | Two Prometheus nodes on one host share a `compose_project` or an equal or nested `config_dir`, so one node's deploy, rollback or cleanup would overwrite or stop the other. |
+| `PROMETHEUS_STACK_CONFLICT` | `error`* | Two Prometheus nodes on one host share a `compose_project` or an equal or nested `config_dir`, so one node's deploy, rollback or cleanup would overwrite or stop the other. A node's committed `config_dir` and project still count while a draft moves or renames it, since the apply stops and later deletes them. |
 | `PROMETHEUS_UNAUTHENTICATED_BIND` | `warning` | Non-loopback bind; Prometheus has no auth, so publish it through Caddy + Authelia instead. |
 | `PROMETHEUS_CLEARTEXT_CREDENTIALS` | `warning` | Credentials would be sent over plain HTTP to a non-loopback control plane URL. |
 | `PROMETHEUS_PROMTOOL_FAILED` / `PROMETHEUS_PROMTOOL_UNAVAILABLE` | `error`* / `info` | `planner` runs `promtool check config` on the rendered file (placeholder credentials) when `promtool` is on the control plane's `PATH`. |

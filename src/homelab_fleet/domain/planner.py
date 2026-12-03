@@ -494,42 +494,47 @@ def _monitoring_touched(node: FleetNode, current: TopologyGraph) -> bool:
 def _prometheus_stack_conflicts(current: TopologyGraph, graph: TopologyGraph) -> list[PreflightDiagnostic]:
     """Reject Prometheus nodes on one host that share a compose project or an equal or nested config_dir.
 
-    Either would let one node's deploy, rollback, or cleanup overwrite or stop the other's stack.
+    Either would let one node's deploy, rollback, or cleanup overwrite or stop the other's stack. A node claims its
+    committed stack as well as its draft one, because a move or rename keeps (then deletes or stops) the old one.
     """
-    servers = sorted(
-        (
-            node
-            for node in graph.nodes
-            if isinstance(node.config, PrometheusServerConfig) and node.lifecycle != "decommissioned"
-        ),
-        key=lambda node: node.id,
-    )
+    dirs: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    projects: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for source in (current, graph):
+        for node in source.nodes:
+            cfg = node.config
+            if isinstance(cfg, PrometheusServerConfig) and node.lifecycle != "decommissioned":
+                # Validated config_dir values are normalized absolute paths, so a prefix test finds nesting.
+                dirs[node.id].add((cfg.host_node_id, cfg.config_dir + "/"))
+                projects[node.id].add((cfg.host_node_id, cfg.compose_project))
+    before_nodes, after_nodes = current.node_map(), graph.node_map()
+    node_ids = sorted(dirs)
     diagnostics: list[PreflightDiagnostic] = []
-    for index, first in enumerate(servers):
-        for second in servers[index + 1 :]:
-            a, b = first.config, second.config
-            assert isinstance(a, PrometheusServerConfig) and isinstance(b, PrometheusServerConfig)
-            if a.host_node_id != b.host_node_id:
-                continue
-            # Validated config_dir values are normalized absolute paths, so a prefix test finds nesting.
-            dir_a, dir_b = a.config_dir + "/", b.config_dir + "/"
+    for index, first in enumerate(node_ids):
+        for second in node_ids[index + 1 :]:
             shared = [
-                *(["config_dir"] if dir_a.startswith(dir_b) or dir_b.startswith(dir_a) else []),
-                *(["compose_project"] if a.compose_project == b.compose_project else []),
+                *(
+                    ["config_dir"]
+                    if any(
+                        host_a == host_b and (dir_a.startswith(dir_b) or dir_b.startswith(dir_a))
+                        for host_a, dir_a in dirs[first]
+                        for host_b, dir_b in dirs[second]
+                    )
+                    else []
+                ),
+                *(["compose_project"] if projects[first] & projects[second] else []),
             ]
             if not shared:
                 continue
-            touched = _monitoring_touched(first, current) or _monitoring_touched(second, current)
+            touched = any(before_nodes.get(node_id) != after_nodes.get(node_id) for node_id in (first, second))
             diagnostics.append(
                 PreflightDiagnostic(
                     code="PROMETHEUS_STACK_CONFLICT",
                     severity="error" if touched else "warning",
                     message=(
-                        f"Prometheus {first.id!r} and {second.id!r} on {a.host_node_id!r} share "
-                        f"{' and '.join(shared)}; give each its own compose_project and a config_dir outside "
-                        "the other's."
+                        f"Prometheus {first!r} and {second!r} share {' and '.join(shared)} on one host; give each "
+                        "its own compose_project and a config_dir outside the other's (including any they move from)."
                     ),
-                    node_ids=[first.id, second.id],
+                    node_ids=[first, second],
                 )
             )
     return diagnostics

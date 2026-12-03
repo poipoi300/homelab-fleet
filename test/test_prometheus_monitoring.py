@@ -452,6 +452,18 @@ def test_prometheus_nodes_on_one_host_need_their_own_config_dir_and_project(
     assert ("PROMETHEUS_STACK_CONFLICT" in _codes(plan, "error")) == conflict
 
 
+@pytest.mark.parametrize("field", ["config_dir", "compose_project"])
+def test_prometheus_node_cannot_take_over_a_stack_another_node_moves_away_from(field: str) -> None:
+    # Committing a move deletes the old directory and a rename stops the old project, so neither may be reused.
+    current = _graph()
+    after = _replace_node(current, _prometheus(config_dir="/srv/homelab-fleet/moved", compose_project="moved"))
+    taken = {"config_dir": "/srv/homelab-fleet/p2", "compose_project": "p2"}
+    taken[field] = str(getattr(current.node_map()["prometheus-1"].config, field))
+    second = _prometheus(port=9091, **taken).model_copy(update={"id": "prometheus-2"})
+    plan = _plan(current, after.model_copy(update={"nodes": [*after.nodes, second]}))
+    assert "PROMETHEUS_STACK_CONFLICT" in _codes(plan, "error")
+
+
 def test_node_exporter_port_collision_is_rejected() -> None:
     current = _graph(with_prometheus=False)
     clash = _replace_node(_graph(), _prometheus(bind_host="0.0.0.0", port=9100))
