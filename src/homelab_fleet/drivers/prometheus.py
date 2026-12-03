@@ -405,7 +405,7 @@ class PrometheusDriver:
         except DriverError as error:
             try:
                 await self._recover_after_start(cfg, files, previous, ctx)
-            except DriverError as recovery_error:
+            except (DriverError, OSError) as recovery_error:
                 raise DriverRecoveryError(
                     f"{error}; restoring the previous stack failed: {recovery_error}"
                     "; Prometheus may be down until the cause is fixed and the plan is applied again"

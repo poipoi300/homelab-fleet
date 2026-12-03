@@ -1421,6 +1421,28 @@ async def test_failed_in_step_recovery_restores_the_previous_files_even_when_sto
 
 
 @POSIX_ONLY
+async def test_failed_file_restore_during_recovery_is_a_recovery_failure_that_keeps_both_errors(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    await PrometheusDriver().apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    after = _replace_node(before, _owned_prometheus(managed_root / "a", compose_project="other-prometheus"))
+
+    def _fail_restore(self: object) -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr("homelab_fleet.drivers.prometheus._ManagedFiles.restore", _fail_restore)
+
+    with pytest.raises(DriverRecoveryError) as raised:
+        await PrometheusDriver().apply_step(_live_step(), before, after, _driver_ctx(_Runner(fail={"up -d": 1})))
+
+    message = str(raised.value)
+    assert "docker compose up exited 1" in message  # the original deploy error
+    assert "Input/output error" in message  # the restore error
+    assert "Prometheus may be down" in message
+
+
+@POSIX_ONLY
 @pytest.mark.parametrize("change", [{"compose_project": "other-prometheus"}, {"image": "prom/prometheus:v9.9.9"}])
 async def test_failed_in_step_recovery_fails_the_run_and_replans_the_change(
     managed_root: Path, tmp_path: Path, change: dict[str, str]
