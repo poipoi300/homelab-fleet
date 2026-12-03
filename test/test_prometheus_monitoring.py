@@ -1,18 +1,31 @@
-"""Fleet-managed Prometheus: deterministic config rendering, fleet plan preflight, and node_exporter provisioning."""
+"""Fleet-managed Prometheus: deterministic config rendering, preflight, secret hygiene, driver, and visibility."""
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
 import pytest
 import yaml
 from pydantic import ValidationError
 
+from homelab_fleet.api.app import create_app
+from homelab_fleet.core.paths import DataPaths
+from homelab_fleet.core.runtime import Runtime
+from homelab_fleet.core.service import NoInput
 from homelab_fleet.domain.monitoring import (
     control_plane_credentials_path,
     prometheus_scrape_targets,
     render_prometheus_compose,
     render_prometheus_config,
 )
-from homelab_fleet.domain.planner import ExecutionPlan, build_plan
+from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, StepOperation, VerificationSpec, build_plan
 from homelab_fleet.domain.profiles import resolve_profile
 from homelab_fleet.domain.provisioning import (
     NODE_EXPORTER_APT_PACKAGE,
@@ -20,7 +33,7 @@ from homelab_fleet.domain.provisioning import (
     EnrollmentTicket,
     build_usb_bundle,
 )
-from homelab_fleet.domain.seed import default_mixins, default_profiles
+from homelab_fleet.domain.seed import default_mixins, default_profiles, default_topology
 from homelab_fleet.domain.topology import (
     DnsRecordEdgeData,
     Draft,
@@ -38,6 +51,21 @@ from homelab_fleet.domain.topology import (
     UniFiSwitchConfig,
     node_kind_defaults,
 )
+from homelab_fleet.drivers.prometheus import (
+    PrometheusDriver,
+    parse_active_targets,
+    prometheus_probe_url,
+    promtool_preflight,
+    scrape_target_records,
+)
+from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError
+from homelab_fleet.drivers.secret_resolver import DictSecretResolver
+from homelab_fleet.server import build_runtime
+from homelab_fleet.services.dashboard import DashboardService
+from homelab_fleet.services.inventory import InventoryConfig, InventoryService
+from homelab_fleet.services.monitoring import MonitoringService
+from homelab_fleet.services.planner import ApplyPlanInput, PlannerConfig, PlannerService, SimulateInput
+from homelab_fleet.services.topology import CreateDraftInput, TopologyService, UpsertNodeInput
 
 CREDENTIALS_REF = SecretRef(provider="env", ref="FLEET_METRICS_TOKEN")
 
@@ -397,3 +425,366 @@ def test_usb_bundle_installs_node_exporter_only_when_enabled() -> None:
 
     assert NODE_EXPORTER_APT_PACKAGE in packages_for(True)
     assert NODE_EXPORTER_APT_PACKAGE not in packages_for(False)
+
+
+# --- Live driver ------------------------------------------------------------------------------------------------------
+
+SECRET = "metrics-bearer-9f8e7d6c5b4a39281706f5e4d3c2b1a0"
+POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="config_dir is a POSIX path; 0600 needs POSIX modes")
+
+
+class _Runner:
+    """CommandRunner double recording argv; `fail` maps an argv substring to a non-zero exit."""
+
+    def __init__(self, fail: dict[str, int] | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.fail = fail or {}
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        stdin_bytes: bytes | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[int, str, str]:
+        del env, stdin_bytes, timeout_s
+        cmd = list(argv)
+        self.calls.append(cmd)
+        joined = " ".join(cmd)
+        for needle, rc in self.fail.items():
+            if needle in joined:
+                return rc, "", f"{needle} failed"
+        return 0, "", ""
+
+
+def _driver_ctx(runner: _Runner, **overrides: Any) -> DriverContext:
+    fields: dict[str, Any] = {
+        "secrets": DictSecretResolver({"FLEET_METRICS_TOKEN": SECRET}),
+        "cmd": runner,
+        "local_host_node_id": "host-a",
+        "observed_hostname": "host-a",
+    }
+    fields.update(overrides)
+    return DriverContext(**fields)
+
+
+def _owned_prometheus(config_dir: Path, **overrides: object) -> FleetNode:
+    run_as = f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "65534:65534"
+    return _prometheus(config_dir=str(config_dir), run_as_user=run_as, **overrides)
+
+
+def _live_step(operation: StepOperation = "update") -> PlanStep:
+    return PlanStep(
+        step_id=f"{operation}-prometheus-1",
+        node_id="prometheus-1",
+        node_kind="prometheus_server",
+        driver="prometheus_server",
+        operation=operation,
+        risk="medium",
+        summary="prometheus",
+        verification=VerificationSpec(check_kind="driver_observe", target="prometheus-1"),
+    )
+
+
+@POSIX_ONLY
+async def test_driver_deploys_0600_credentials_validates_reloads_and_rolls_back(tmp_path: Path) -> None:
+    config_dir = tmp_path / "prom"
+    before = _replace_node(_graph(), _owned_prometheus(config_dir, control_plane_credentials=None))
+    after = _replace_node(before, _owned_prometheus(config_dir))
+    runner = _Runner()
+    driver = PrometheusDriver()
+    ctx = _driver_ctx(runner)
+
+    created = await driver.apply_step(_live_step("create"), before, before, ctx)
+    assert created.status == "ok"
+    first_config = (config_dir / "prometheus.yml").read_bytes()
+    assert not (config_dir / "secrets" / "control-plane.credentials").exists()
+
+    snap = await driver.snapshot(before.node_map()["prometheus-1"], before, ctx)
+    assert snap.payload["config_sha256"] is not None
+    outcome = await driver.apply_step(_live_step(), before, after, ctx)
+    assert outcome.status == "ok"
+    rendered = (config_dir / "prometheus.yml").read_text(encoding="utf-8")
+    credentials = config_dir / "secrets" / "control-plane.credentials"
+    assert SECRET not in rendered and "credentials_file: /etc/prometheus/secrets/control-plane.credentials" in rendered
+    assert credentials.read_text(encoding="utf-8") == SECRET
+    assert stat.S_IMODE(credentials.stat().st_mode) == 0o600
+    assert stat.S_IMODE(credentials.parent.stat().st_mode) == 0o700
+    assert SECRET not in json.dumps([outcome.model_dump(), snap.model_dump()])
+    joined = [" ".join(call) for call in runner.calls]
+    assert any("--entrypoint promtool prom/prometheus:v3.5.0 check config" in call for call in joined)
+    assert any(call.endswith("up -d") for call in joined)
+    assert any(call.endswith("kill -s SIGHUP prometheus") for call in joined)
+
+    rolled = await driver.rollback_step(_live_step(), snap, before, ctx)
+    assert rolled.status == "rolled_back"
+    assert (config_dir / "prometheus.yml").read_bytes() == first_config
+    assert not credentials.exists()
+
+
+@POSIX_ONLY
+async def test_driver_restores_previous_files_when_promtool_rejects_config(tmp_path: Path) -> None:
+    config_dir = tmp_path / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), graph, graph, _driver_ctx(_Runner()))
+    previous = (config_dir / "prometheus.yml").read_bytes()
+
+    changed = _replace_node(graph, _owned_prometheus(config_dir, scrape_interval_s=15))
+    failing = _Runner(fail={"promtool": 1})
+    with pytest.raises(DriverError, match="promtool check config exited 1"):
+        await driver.apply_step(_live_step(), graph, changed, _driver_ctx(failing))
+    assert (config_dir / "prometheus.yml").read_bytes() == previous
+    assert not any("up -d" in " ".join(call) for call in failing.calls)
+    assert (config_dir / "secrets" / "control-plane.credentials").read_text(encoding="utf-8") == SECRET
+
+
+@POSIX_ONLY
+async def test_driver_create_rollback_removes_files_and_delete_round_trips(tmp_path: Path) -> None:
+    config_dir = tmp_path / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    empty = _graph(with_prometheus=False)
+    runner = _Runner()
+    driver = PrometheusDriver()
+    ctx = _driver_ctx(runner)
+
+    await driver.apply_step(_live_step("create"), empty, graph, ctx)
+    empty_snap = ApplySnapshot(node_id="prometheus-1", driver_kind="prometheus_server")
+    rolled = await driver.rollback_step(_live_step("create"), empty_snap, empty, ctx)
+    assert rolled.changes[0].startswith("compose:down")
+    assert not (config_dir / "prometheus.yml").exists()
+    assert (await driver.rollback_step(_live_step("create"), empty_snap, empty, ctx)).status == "skipped"
+
+    deleted = await driver.apply_step(_live_step("delete"), graph, empty, ctx)
+    assert deleted.changes == ["compose:down:fleet-prometheus"]
+    restarted = await driver.rollback_step(_live_step("delete"), empty_snap, graph, ctx)
+    assert restarted.status == "rolled_back" and "prometheus:reload" in restarted.changes
+    assert (await driver.apply_step(_live_step("delete"), empty, empty, ctx)).status == "skipped"
+
+
+async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_secrets(tmp_path: Path) -> None:
+    graph = _graph()
+    driver = PrometheusDriver()
+    with pytest.raises(DriverError, match="remote host"):
+        await driver.apply_step(_live_step(), graph, graph, _driver_ctx(_Runner(), local_host_node_id="host-b"))
+    with pytest.raises(DriverError, match="observed host"):
+        await driver.apply_step(_live_step(), graph, graph, _driver_ctx(_Runner(), observed_hostname="elsewhere"))
+    planned = _replace_node(graph, _prometheus().model_copy(update={"lifecycle": "planned"}))
+    assert (await driver.apply_step(_live_step(), graph, planned, _driver_ctx(_Runner()))).status == "skipped"
+    if os.name == "posix" and os.geteuid() != 0:
+        with pytest.raises(DriverError, match="cannot read"):
+            await driver.apply_step(_live_step(), graph, graph, _driver_ctx(_Runner()))
+        owned = _replace_node(graph, _owned_prometheus(tmp_path / "prom"))
+        with pytest.raises(DriverError, match="credentials unavailable"):
+            await driver.apply_step(_live_step(), owned, owned, _driver_ctx(_Runner(), secrets=DictSecretResolver({})))
+
+
+def _mock_prometheus(ready_status: int = 200) -> Callable[[float, bool], httpx.AsyncClient]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/-/ready":
+            return httpx.Response(ready_status, text="Prometheus Server is Ready.\n")
+        if request.url.path == "/api/v1/targets":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "activeTargets": [
+                            {
+                                "labels": {"job": "node", "instance": "192.0.2.11:9100", "fleet_node_id": "host-b"},
+                                "health": "down",
+                                "lastScrape": "2026-12-03T10:00:00.123456789Z",
+                                "lastScrapeDuration": 0.004,
+                                "lastError": "Get http://192.0.2.11:9100/metrics: connection refused",
+                            },
+                            {
+                                "labels": {"job": "node", "instance": "192.0.2.10:9100"},
+                                "health": "up",
+                                "lastScrape": "2026-12-03T10:00:01Z",
+                                "lastScrapeDuration": 0.002,
+                                "lastError": "",
+                            },
+                            {"labels": {"job": "stale", "instance": "198.51.100.9:9100"}, "health": "weird"},
+                            "garbage",
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    return lambda timeout_s, verify: httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=timeout_s)
+
+
+async def test_driver_observe_reports_ready_and_scrape_target_health() -> None:
+    graph = _graph()
+    node = graph.node_map()["prometheus-1"]
+    driver = PrometheusDriver()
+
+    obs = await driver.observe(node, graph, _driver_ctx(_Runner(), http_client_factory=_mock_prometheus()))
+    assert obs.status == "online" and obs.metrics["targets_up"] == 1 and obs.metrics["targets_total"] == 3
+    records = list(scrape_target_records(obs))
+    assert [(rec["job"], rec["instance"], rec["health"]) for rec in records] == [
+        ("node", "192.0.2.10:9100", "up"),
+        ("node", "192.0.2.11:9100", "down"),
+        ("stale", "198.51.100.9:9100", "unknown"),
+    ]
+
+    degraded = await driver.observe(node, graph, _driver_ctx(_Runner(), http_client_factory=_mock_prometheus(503)))
+    assert degraded.status == "degraded"
+    remote = await driver.observe(node, graph, _driver_ctx(_Runner(), local_host_node_id="host-b"))
+    assert remote.status == "unknown"
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    offline_ctx = _driver_ctx(
+        _Runner(), http_client_factory=lambda t, v: httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+    )
+    assert (await driver.observe(node, graph, offline_ctx)).status == "offline"
+
+    wildcard = _prometheus(bind_host="0.0.0.0")
+    assert prometheus_probe_url(wildcard, graph, _driver_ctx(_Runner())) == "http://127.0.0.1:9090"
+    assert prometheus_probe_url(wildcard, graph, _driver_ctx(_Runner(), local_host_node_id=None)) == (
+        "http://192.0.2.10:9090"
+    )
+    assert prometheus_probe_url(_prometheus(bind_host="192.0.2.10"), graph, _driver_ctx(_Runner())) == (
+        "http://192.0.2.10:9090"
+    )
+    assert parse_active_targets({"data": []}) == [] and parse_active_targets(None) == []
+    assert list(scrape_target_records(None)) == []
+
+
+async def test_plan_time_promtool_runs_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = _graph()
+    node = graph.node_map()["prometheus-1"]
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    unavailable = await promtool_preflight(node, graph, _Runner())
+    assert unavailable is not None and unavailable.code == "PROMETHEUS_PROMTOOL_UNAVAILABLE"
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/opt/bin/promtool")
+    runner = _Runner()
+    assert await promtool_preflight(node, graph, runner) is None
+    assert runner.calls[0][:3] == ["/opt/bin/promtool", "check", "config"]
+    rejected = await promtool_preflight(node, graph, _Runner(fail={"promtool": 1}))
+    assert rejected is not None and rejected.code == "PROMETHEUS_PROMTOOL_FAILED" and rejected.severity == "error"
+
+
+# --- Runtime: secret hygiene, dashboard card, and monitoring API ------------------------------------------------------
+
+
+async def _stage_prometheus(rt: Runtime, draft_id: str, node: FleetNode) -> ExecutionPlan:
+    topo = rt.services["topology"]
+    planner = rt.services["planner"]
+    assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+    await topo.create_draft(CreateDraftInput(draft_id=draft_id, title="Add Prometheus"))
+    await topo.upsert_node(UpsertNodeInput(draft_id=draft_id, node=node))
+    return await planner.simulate(SimulateInput(draft_id=draft_id))
+
+
+@POSIX_ONLY
+async def test_resolved_secret_never_leaks_through_live_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    local_id = InventoryConfig().local_host_node_id
+    local_host = default_topology().node_map()[local_id]
+    assert isinstance(local_host.config, LinuxHostConfig)
+    runner = _Runner()
+    ctx = DriverContext(
+        secrets=DictSecretResolver({"FLEET_METRICS_TOKEN": SECRET}),
+        cmd=runner,
+        observed_hostname=local_host.config.hostname,
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_context=ctx)
+    config_dir = tmp_path / "prom"
+    node = _owned_prometheus(config_dir).model_copy(
+        update={
+            "config": _owned_prometheus(config_dir).config.model_copy(update={"host_node_id": local_id}),
+        }
+    )
+    await rt.start()
+    patches: list[str] = []
+    try:
+        async with rt.states.subscribe() as queue:
+            planner = rt.services["planner"]
+            assert isinstance(planner, PlannerService)
+            await planner.update_config(PlannerConfig(execution_mode="live_driver_apply"))
+            plan = await _stage_prometheus(rt, "add-prometheus", node)
+            assert not plan.blocked, plan.diagnostics
+            assert "PROMETHEUS_PROMTOOL_UNAVAILABLE" in {diag.code for diag in plan.diagnostics}
+            result = await planner.apply(
+                ApplyPlanInput(draft_id="add-prometheus", expected_topology_hash=plan.topology_hash)
+            )
+            assert result.status == "completed"
+            rt.states.flush()
+            while not queue.empty():
+                item = queue.get_nowait()
+                if item is not None:
+                    patches.append(item.model_dump_json())
+        committed, drafts, _profiles, _mixins, _version = await rt.db.read_planning_snapshot()
+        audit = await rt.db.list_audit(500)
+        openapi = create_app(rt).openapi()
+    finally:
+        await rt.stop()
+
+    credentials = config_dir / "secrets" / "control-plane.credentials"
+    assert credentials.read_text(encoding="utf-8") == SECRET
+    assert stat.S_IMODE(credentials.stat().st_mode) == 0o600
+    rendered = (config_dir / "prometheus.yml").read_text(encoding="utf-8")
+    assert "/etc/prometheus/secrets/control-plane.credentials" in rendered
+    assert patches, "expected WebSocket state patches during apply"
+    surfaces = {
+        "topology": json.dumps(committed),
+        "drafts": json.dumps(drafts),
+        "audit": json.dumps([entry.model_dump(mode="json") for entry in audit]),
+        "websocket": "\n".join(patches),
+        "openapi": json.dumps(openapi),
+        "plan": plan.model_dump_json(),
+        "rendered": rendered,
+    }
+    leaks = [name for name, text in surfaces.items() if SECRET in text]
+    assert leaks == []
+    assert '"FLEET_METRICS_TOKEN"' in surfaces["topology"]
+
+
+async def test_dashboard_card_and_monitoring_api_report_ready_probe_and_targets(tmp_path: Path) -> None:
+    local_id = InventoryConfig().local_host_node_id
+    ctx = DriverContext(cmd=_Runner(), http_client_factory=_mock_prometheus())
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_context=ctx)
+    node = _prometheus(host_node_id=local_id, control_plane_credentials=None)
+    await rt.start()
+    try:
+        planner = rt.services["planner"]
+        inventory = rt.services["inventory"]
+        dashboard = rt.services["dashboard"]
+        monitoring = rt.services["monitoring"]
+        assert isinstance(planner, PlannerService) and isinstance(inventory, InventoryService)
+        assert isinstance(dashboard, DashboardService) and isinstance(monitoring, MonitoringService)
+        plan = await _stage_prometheus(rt, "add-prometheus", node)
+        await planner.apply(ApplyPlanInput(draft_id="add-prometheus", expected_topology_hash=plan.topology_hash))
+
+        card = next(card for card in dashboard.state.cards if card.node_id == "prometheus-1")
+        assert (card.category, card.runtime, card.launch_url, card.controllable) == (
+            "Monitoring",
+            "prometheus",
+            "http://127.0.0.1:9090/",
+            False,
+        )
+        (server,) = (await monitoring.refresh(NoInput())).servers
+        assert server.ready == "unknown" and server.targets[0].job == "homelab-fleet"
+
+        await inventory.probe_fleet(NoInput())
+        card = next(card for card in dashboard.state.cards if card.node_id == "prometheus-1")
+        assert (card.status, card.status_source) == ("online", "observed")
+
+        paths = create_app(rt).openapi()["paths"]
+        assert {"/api/services/monitoring/state", "/api/services/monitoring/actions/refresh"} <= set(paths)
+        assert "put" not in paths["/api/services/monitoring/state"]
+        (server_doc,) = monitoring.state.model_dump(mode="json")["servers"]
+        assert server_doc["ready"] == "online"
+        by_address = {target["address"]: target for target in server_doc["targets"]}
+        assert by_address["127.0.0.1:8780"]["health"] == "unknown"
+        assert by_address["192.0.2.11:9100"]["health"] == "down"
+        assert "connection refused" in by_address["192.0.2.11:9100"]["last_error"]
+        assert by_address["198.51.100.9:9100"]["modeled"] is False
+    finally:
+        await rt.stop()

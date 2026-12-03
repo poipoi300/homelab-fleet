@@ -473,6 +473,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/monitoring/actions/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh monitoring status
+         * @description Recompute scrape targets from committed topology and the latest Prometheus observations.
+         */
+        post: operations["monitoring_refresh"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/monitoring/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["monitoring_get_config"];
+        /** Endpoint */
+        put: operations["monitoring_put_config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/monitoring/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Endpoint */
+        get: operations["monitoring_get_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/planner/actions/apply": {
         parameters: {
             query?: never;
@@ -2461,6 +2516,19 @@ export interface components {
             /** Expected Topology Hash */
             expected_topology_hash: string;
         };
+        /** MonitoringConfig */
+        MonitoringConfig: Record<string, never>;
+        /** MonitoringState */
+        MonitoringState: {
+            /** Servers */
+            servers: components["schemas"]["PrometheusServerStatus"][];
+        };
+        /** MonitoringStateSnapshot */
+        MonitoringStateSnapshot: {
+            /** Rev */
+            rev: number;
+            state: components["schemas"]["MonitoringState"];
+        };
         /**
          * NoInput
          * @description Empty action input model.
@@ -2745,6 +2813,37 @@ export interface components {
              */
             scrape_interval_s: number;
         };
+        /** PrometheusServerStatus */
+        PrometheusServerStatus: {
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /** Host Node Id */
+            host_node_id: string;
+            /** Label */
+            label: string;
+            /**
+             * Lifecycle
+             * @enum {string}
+             */
+            lifecycle: "live" | "planned" | "decommissioned";
+            /** Listen */
+            listen: string;
+            /** Node Id */
+            node_id: string;
+            /** Observed At */
+            observed_at: number | null;
+            /**
+             * Ready
+             * @default unknown
+             * @enum {string}
+             */
+            ready: "online" | "degraded" | "offline" | "planned" | "unknown";
+            /** Targets */
+            targets: components["schemas"]["ScrapeTargetStatus"][];
+        };
         /**
          * ProvenanceEntry
          * @description Origin of one resolved field value.
@@ -2928,6 +3027,41 @@ export interface components {
         RunRef: {
             /** Run Id */
             run_id: string;
+        };
+        /**
+         * ScrapeTargetStatus
+         * @description One scrape target: modeled from topology, with health from the last Prometheus observation.
+         */
+        ScrapeTargetStatus: {
+            /** Address */
+            address: string;
+            /**
+             * Health
+             * @default unknown
+             * @enum {string}
+             */
+            health: "up" | "down" | "unknown";
+            /** Job */
+            job: string;
+            /**
+             * Last Error
+             * @default
+             */
+            last_error: string;
+            /**
+             * Last Scrape
+             * @default
+             */
+            last_scrape: string;
+            /** Last Scrape Duration S */
+            last_scrape_duration_s: number | null;
+            /**
+             * Modeled
+             * @default true
+             */
+            modeled: boolean;
+            /** Node Id */
+            node_id: string | null;
         };
         /**
          * SecretRef
@@ -4432,6 +4566,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InventoryStateSnapshot"];
+                };
+            };
+        };
+    };
+    monitoring_refresh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitoringState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    monitoring_get_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitoringConfig"];
+                };
+            };
+        };
+    };
+    monitoring_put_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MonitoringConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitoringConfig"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    monitoring_get_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MonitoringStateSnapshot"];
                 };
             };
         };

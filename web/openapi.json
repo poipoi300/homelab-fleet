@@ -3954,6 +3954,45 @@
         "title": "MintApprovalInput",
         "type": "object"
       },
+      "MonitoringConfig": {
+        "additionalProperties": false,
+        "properties": {},
+        "title": "MonitoringConfig",
+        "type": "object"
+      },
+      "MonitoringState": {
+        "properties": {
+          "servers": {
+            "items": {
+              "$ref": "#/components/schemas/PrometheusServerStatus"
+            },
+            "title": "Servers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "servers"
+        ],
+        "title": "MonitoringState",
+        "type": "object"
+      },
+      "MonitoringStateSnapshot": {
+        "properties": {
+          "rev": {
+            "title": "Rev",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MonitoringState"
+          }
+        },
+        "required": [
+          "rev",
+          "state"
+        ],
+        "title": "MonitoringStateSnapshot",
+        "type": "object"
+      },
       "NoInput": {
         "description": "Empty action input model.",
         "properties": {},
@@ -4754,6 +4793,116 @@
         "title": "PrometheusServerConfig",
         "type": "object"
       },
+      "PrometheusServerStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "host_node_id": {
+            "title": "Host Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "lifecycle": {
+            "enum": [
+              "live",
+              "planned",
+              "decommissioned"
+            ],
+            "title": "Lifecycle",
+            "type": "string"
+          },
+          "listen": {
+            "title": "Listen",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At",
+            "x-ui": {
+              "format": "relative-time"
+            }
+          },
+          "ready": {
+            "default": "unknown",
+            "enum": [
+              "online",
+              "degraded",
+              "offline",
+              "planned",
+              "unknown"
+            ],
+            "title": "Ready",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "degraded": "warn",
+                "offline": "bad",
+                "online": "good",
+                "planned": "info",
+                "unknown": "neutral"
+              }
+            }
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ScrapeTargetStatus"
+            },
+            "title": "Targets",
+            "type": "array",
+            "x-ui": {
+              "columns": [
+                "job",
+                "address",
+                "node_id",
+                "health",
+                "last_scrape",
+                "last_error"
+              ]
+            }
+          }
+        },
+        "required": [
+          "node_id",
+          "label",
+          "host_node_id",
+          "lifecycle",
+          "listen",
+          "ready",
+          "detail",
+          "observed_at",
+          "targets"
+        ],
+        "title": "PrometheusServerStatus",
+        "type": "object"
+      },
       "ProvenanceEntry": {
         "additionalProperties": false,
         "description": "Origin of one resolved field value.",
@@ -5252,6 +5401,96 @@
           "run_id"
         ],
         "title": "RunRef",
+        "type": "object"
+      },
+      "ScrapeTargetStatus": {
+        "additionalProperties": false,
+        "description": "One scrape target: modeled from topology, with health from the last Prometheus observation.",
+        "properties": {
+          "address": {
+            "title": "Address",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "health": {
+            "default": "unknown",
+            "enum": [
+              "up",
+              "down",
+              "unknown"
+            ],
+            "title": "Health",
+            "type": "string",
+            "x-ui": {
+              "format": "badge",
+              "tones": {
+                "down": "bad",
+                "unknown": "neutral",
+                "up": "good"
+              }
+            }
+          },
+          "job": {
+            "title": "Job",
+            "type": "string",
+            "x-ui": {
+              "format": "code"
+            }
+          },
+          "last_error": {
+            "default": "",
+            "title": "Last Error",
+            "type": "string"
+          },
+          "last_scrape": {
+            "default": "",
+            "title": "Last Scrape",
+            "type": "string"
+          },
+          "last_scrape_duration_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Scrape Duration S"
+          },
+          "modeled": {
+            "default": true,
+            "title": "Modeled",
+            "type": "boolean"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Id",
+            "x-ui": {
+              "format": "code"
+            }
+          }
+        },
+        "required": [
+          "job",
+          "address",
+          "node_id",
+          "modeled",
+          "health",
+          "last_scrape",
+          "last_scrape_duration_s",
+          "last_error"
+        ],
+        "title": "ScrapeTargetStatus",
         "type": "object"
       },
       "SecretRef": {
@@ -8037,6 +8276,129 @@
         "summary": "Endpoint",
         "tags": [
           "inventory"
+        ]
+      }
+    },
+    "/api/services/monitoring/actions/refresh": {
+      "post": {
+        "description": "Recompute scrape targets from committed topology and the latest Prometheus observations.",
+        "operationId": "monitoring_refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitoringState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh monitoring status",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/services/monitoring/config": {
+      "get": {
+        "operationId": "monitoring_get_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitoringConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "monitoring"
+        ]
+      },
+      "put": {
+        "operationId": "monitoring_put_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MonitoringConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitoringConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/services/monitoring/state": {
+      "get": {
+        "operationId": "monitoring_get_state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonitoringStateSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Endpoint",
+        "tags": [
+          "monitoring"
         ]
       }
     },

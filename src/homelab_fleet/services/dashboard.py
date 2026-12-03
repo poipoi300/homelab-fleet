@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
+from homelab_fleet.domain.rack import management_ip_of
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
@@ -16,7 +17,9 @@ from homelab_fleet.domain.topology import (
     CloudflareEdgeConfig,
     CloudflareRouteEdgeData,
     FleetNode,
+    HttpUpstreamEdgeData,
     PiholeDnsConfig,
+    PrometheusServerConfig,
     TopologyGraph,
     TrueNasBladeConfig,
     UniFiSwitchConfig,
@@ -309,6 +312,25 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         candidates.sort()
         return f"https://{candidates[0][2]}"
 
+    @staticmethod
+    def _prometheus_launch_url(node: FleetNode, graph: TopologyGraph) -> str:
+        """Prefer the Caddy hostname routed to Prometheus; otherwise its direct listen address."""
+        cfg = node.config
+        assert isinstance(cfg, PrometheusServerConfig)
+        routed = sorted(
+            edge.data.hostname
+            for edge in graph.edges
+            if edge.target_node == node.id and isinstance(edge.data, HttpUpstreamEdgeData)
+        )
+        if routed:
+            return f"https://{routed[0]}"
+        host_ip = cfg.bind_host
+        if host_ip in {"0.0.0.0", "::"}:
+            host = graph.node_map().get(cfg.host_node_id)
+            host_ip = (management_ip_of(host) if host is not None else None) or "127.0.0.1"
+        host_fmt = f"[{host_ip}]" if ":" in host_ip else host_ip
+        return f"http://{host_fmt}:{cfg.port}/"
+
     def _rebuild(self, graph: TopologyGraph) -> None:
         nodes = graph.node_map()
         self._prune_pending_transitions(set(nodes))
@@ -475,6 +497,29 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         controllable=False,
                         enabled=True,
                         runtime="authelia",
+                        tags=list(node.tags),
+                    )
+                )
+            elif isinstance(cfg, PrometheusServerConfig):
+                host = nodes.get(cfg.host_node_id)
+                # Containerized: the driver's direct `/-/ready` probe wins over host socket listings.
+                status, source, _drift = self._app_status(
+                    node.id, cfg.host_node_id, cfg.port, node.lifecycle, True, runtime="docker"
+                )
+                cards.append(
+                    ServiceCard(
+                        node_id=node.id,
+                        title=node.label,
+                        category="Monitoring",
+                        host_label=host.label if host else cfg.host_node_id,
+                        launch_url=self._prometheus_launch_url(node, graph),
+                        public_url=self._resolve_public_url(node, graph),
+                        port=cfg.port,
+                        status=status,
+                        status_source=source,
+                        controllable=False,
+                        enabled=True,
+                        runtime="prometheus",
                         tags=list(node.tags),
                     )
                 )

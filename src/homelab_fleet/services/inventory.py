@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import time
@@ -329,6 +330,12 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         current_mono = time.monotonic() if mono_now is None else mono_now
         targets: list[tuple[str, asyncio.Task[NodeObservation]]] = []
         probed_fingerprints: dict[str, str] = {}
+        # Drivers probing loopback-bound services need to know which host this control plane runs on.
+        probe_ctx = (
+            self._driver_ctx
+            if self._driver_ctx.local_host_node_id is not None
+            else dataclasses.replace(self._driver_ctx, local_host_node_id=self.config.local_host_node_id)
+        )
         for node in graph.nodes:
             if node.lifecycle != "live" or node.id == self.config.local_host_node_id:
                 continue
@@ -341,7 +348,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                     continue
             self._last_node_poll[node.id] = current_mono
             probed_fingerprints[node.id] = _node_probe_fingerprint(node)
-            targets.append((node.id, asyncio.create_task(driver.observe(node, graph, self._driver_ctx))))
+            targets.append((node.id, asyncio.create_task(driver.observe(node, graph, probe_ctx))))
         if not targets:
             return {}, [], valid_ids, probed_fingerprints
         results = await asyncio.gather(*(task for _, task in targets), return_exceptions=True)

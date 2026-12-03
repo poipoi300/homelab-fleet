@@ -274,7 +274,7 @@ def test_cli_plan_text_approve_and_apply_commands(tmp_path: Path, capsys: pytest
     assert cli_main(["openapi", "--output", str(out_openapi)]) == 0
     assert cli_main(["descriptors", "--output", str(out_desc)]) == 0
     assert json.loads(out_openapi.read_text(encoding="utf-8"))["info"]["title"] == "homelab-fleet"
-    assert len(json.loads(out_desc.read_text(encoding="utf-8"))) == 9
+    assert len(json.loads(out_desc.read_text(encoding="utf-8"))) == 10
 
     cli_data = tmp_path / "cli-data"
     assert cli_main(["--data-dir", str(cli_data), "plan", "--format", "text"]) == 0

@@ -20,9 +20,18 @@ from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
 from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, VerificationSpec, build_plan
 from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier, scrub_secrets_in_text
-from homelab_fleet.domain.topology import AppServiceConfig, Draft, FleetNode, TopologyGraph, bounded_slug, validate_slug
+from homelab_fleet.domain.topology import (
+    AppServiceConfig,
+    Draft,
+    FleetNode,
+    PrometheusServerConfig,
+    TopologyGraph,
+    bounded_slug,
+    validate_slug,
+)
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.brain import AppServiceDriver
+from homelab_fleet.drivers.prometheus import promtool_preflight
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
@@ -353,7 +362,30 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             profiles=profiles_map,
             mixins=mixins_map,
         )
+        plan = await self._with_promtool_diagnostics(plan, draft)
         return committed, draft, plan, profile_version
+
+    async def _with_promtool_diagnostics(self, plan: ExecutionPlan, draft: Draft) -> ExecutionPlan:
+        """Append `promtool check config` results for every Prometheus whose rendered config this plan changes."""
+        nodes = draft.graph.node_map()
+        extra = []
+        for step in plan.all_steps():
+            node = nodes.get(step.node_id)
+            if node is None or not isinstance(node.config, PrometheusServerConfig):
+                continue
+            if not any(change.field == "rendered:prometheus.yml" for change in step.changes):
+                continue
+            diag = await promtool_preflight(node, draft.graph, self._base_driver_ctx.cmd)
+            if diag is not None:
+                extra.append(diag)
+        if not extra:
+            return plan
+        return plan.model_copy(
+            update={
+                "diagnostics": [*plan.diagnostics, *extra],
+                "blocked": plan.blocked or any(diag.severity == "error" for diag in extra),
+            }
+        )
 
     def _contract_scan_roots(self) -> tuple[Path, ...]:
         if self._base_driver_ctx.contract_scan_roots:

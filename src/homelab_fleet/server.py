@@ -19,6 +19,7 @@ from homelab_fleet.services.capabilities import CapabilitiesService
 from homelab_fleet.services.dashboard import DashboardService
 from homelab_fleet.services.drivers import DriversService
 from homelab_fleet.services.inventory import InventoryService
+from homelab_fleet.services.monitoring import MonitoringService
 from homelab_fleet.services.planner import PlannerService
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.rack import RackService
@@ -62,9 +63,12 @@ def build_runtime(
         planner,
         user_bus_override=ctx.user_bus_available,
     )
+    monitoring = MonitoringService(runtime, topology, inventory)
     drivers = DriversService(runtime)
     audit = AuditService(runtime)
-    runtime.register([topology, rack, dashboard, capabilities, profiles, planner, inventory, drivers, audit])
+    runtime.register(
+        [topology, rack, dashboard, capabilities, monitoring, profiles, planner, inventory, drivers, audit]
+    )
     return runtime
 
 

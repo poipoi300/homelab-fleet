@@ -1,0 +1,474 @@
+"""Fleet-managed Prometheus driver: `/-/ready` health, scrape-target health, and config deploy with rollback."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import sys
+import tempfile
+import time
+from collections.abc import Iterable
+from pathlib import Path
+
+import httpx
+from pydantic import JsonValue
+
+from homelab_fleet.domain.monitoring import (
+    CONTROL_PLANE_CREDENTIALS_RELPATH,
+    PROMETHEUS_COMPOSE_FILENAME,
+    PROMETHEUS_CONFIG_FILENAME,
+    PROMETHEUS_CONTAINER_CONFIG_DIR,
+    render_prometheus_compose,
+    render_prometheus_config,
+)
+from homelab_fleet.domain.planner import PlanStep, PreflightDiagnostic
+from homelab_fleet.domain.rack import management_ip_of
+from homelab_fleet.domain.secrets import scrub_secrets_in_text
+from homelab_fleet.domain.topology import FleetNode, NodeKind, PrometheusServerConfig, TopologyGraph
+from homelab_fleet.drivers.base import NodeObservation
+from homelab_fleet.drivers.protocol import (
+    ApplySnapshot,
+    CommandRunner,
+    DriverContext,
+    DriverError,
+    StepOutcome,
+    host_identity_matches,
+)
+from homelab_fleet.drivers.secret_resolver import SecretResolutionError
+
+_BACKUP_SUFFIX = ".fleet-rollback"
+_MAX_TARGETS = 256
+_LOOPBACK_BINDS = frozenset({"127.0.0.1", "::1"})
+_WILDCARD_BINDS = frozenset({"0.0.0.0", "::"})
+
+
+def _fmt_host(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def prometheus_probe_url(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> str | None:
+    """Return the base URL the control plane can reach Prometheus at, or None for a remote loopback bind."""
+    cfg = node.config
+    assert isinstance(cfg, PrometheusServerConfig)
+    is_local = ctx.local_host_node_id is not None and cfg.host_node_id == ctx.local_host_node_id
+    if cfg.bind_host in _LOOPBACK_BINDS:
+        return f"http://{_fmt_host(cfg.bind_host)}:{cfg.port}" if is_local else None
+    if cfg.bind_host in _WILDCARD_BINDS:
+        if is_local:
+            return f"http://127.0.0.1:{cfg.port}"
+        host = graph.node_map().get(cfg.host_node_id)
+        host_ip = management_ip_of(host) if host is not None else None
+        return f"http://{_fmt_host(host_ip)}:{cfg.port}" if host_ip else None
+    return f"http://{_fmt_host(cfg.bind_host)}:{cfg.port}"
+
+
+def _clean_text(value: object, *, limit: int) -> str:
+    return scrub_secrets_in_text(str(value))[:limit] if value is not None else ""
+
+
+def parse_active_targets(doc: object) -> list[dict[str, JsonValue]]:
+    """Reduce a `/api/v1/targets` response to scrubbed `{job, instance, health, last_scrape, ...}` records."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), dict):
+        return []
+    active = doc["data"].get("activeTargets")
+    if not isinstance(active, list):
+        return []
+    targets: list[dict[str, JsonValue]] = []
+    for item in active[:_MAX_TARGETS]:
+        if not isinstance(item, dict):
+            continue
+        labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+        assert isinstance(labels, dict)
+        health = item.get("health")
+        duration = item.get("lastScrapeDuration")
+        targets.append(
+            {
+                "job": _clean_text(labels.get("job") or item.get("scrapePool"), limit=64),
+                "instance": _clean_text(labels.get("instance"), limit=128),
+                "fleet_node_id": _clean_text(labels.get("fleet_node_id"), limit=63),
+                "health": health if health in {"up", "down"} else "unknown",
+                "last_scrape": _clean_text(item.get("lastScrape"), limit=40),
+                "last_scrape_duration_s": float(duration) if isinstance(duration, int | float) else None,
+                "last_error": _clean_text(item.get("lastError"), limit=240),
+            }
+        )
+    targets.sort(key=lambda entry: (str(entry["job"]), str(entry["instance"])))
+    return targets
+
+
+class _ManagedFiles:
+    """Atomic writer for the Prometheus config directory with on-disk rollback copies (never in snapshots)."""
+
+    def __init__(self, config_dir: str) -> None:
+        self.root = Path(config_dir)
+        self.config = self.root / PROMETHEUS_CONFIG_FILENAME
+        self.compose = self.root / PROMETHEUS_COMPOSE_FILENAME
+        self.credentials = self.root / CONTROL_PLANE_CREDENTIALS_RELPATH
+
+    def all(self) -> tuple[Path, ...]:
+        return (self.config, self.compose, self.credentials)
+
+    @staticmethod
+    def _backup_of(path: Path) -> Path:
+        return path.with_name(path.name + _BACKUP_SUFFIX)
+
+    @staticmethod
+    def _write_bytes(path: Path, data: bytes, mode: int) -> None:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp.chmod(mode)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def backup(self) -> None:
+        """Copy every existing managed file aside so rollback restores the exact previous bytes."""
+        for path in self.all():
+            backup = self._backup_of(path)
+            backup.unlink(missing_ok=True)
+            if path.is_file():
+                self._write_bytes(backup, path.read_bytes(), path.stat().st_mode & 0o777)
+
+    def restore(self) -> None:
+        """Restore backed-up files; files that did not exist before the apply are removed."""
+        for path in self.all():
+            backup = self._backup_of(path)
+            if backup.is_file():
+                backup.replace(path)
+            else:
+                path.unlink(missing_ok=True)
+
+    def write(
+        self,
+        *,
+        config_text: str,
+        compose_text: str,
+        credentials: str | None,
+        owner: tuple[int, int] | None,
+    ) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._write_bytes(self.config, config_text.encode("utf-8"), 0o644)
+        self._write_bytes(self.compose, compose_text.encode("utf-8"), 0o644)
+        if credentials is None:
+            self.credentials.unlink(missing_ok=True)
+            return
+        secrets_dir = self.credentials.parent
+        secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        secrets_dir.chmod(0o700)
+        self._write_bytes(self.credentials, credentials.encode("utf-8"), 0o600)
+        if owner is not None and sys.platform != "win32":
+            os.chown(secrets_dir, *owner)
+            os.chown(self.credentials, *owner)
+
+    def config_sha256(self) -> str | None:
+        return hashlib.sha256(self.config.read_bytes()).hexdigest() if self.config.is_file() else None
+
+
+def _credentials_owner(cfg: PrometheusServerConfig) -> tuple[int, int] | None:
+    """Return the chown target for the credentials file, failing closed when the container could not read it."""
+    if sys.platform == "win32":
+        return None
+    uid_text, gid_text = cfg.run_as_user.split(":", 1)
+    uid, gid = int(uid_text), int(gid_text)
+    euid = os.geteuid()
+    if euid == 0:
+        return uid, gid
+    if euid != uid:
+        raise DriverError(
+            f"refusing to write a 0600 credentials file owned by UID {euid} that Prometheus (run_as_user "
+            f"{cfg.run_as_user}) cannot read; set run_as_user to the control plane's UID"
+        )
+    return None
+
+
+class PrometheusDriver:
+    """Deploys rendered prometheus.yml + compose.yaml on the local host and observes `/-/ready` and targets."""
+
+    node_kinds: tuple[NodeKind, ...] = ("prometheus_server",)
+    supports_apply: bool = True
+
+    def __init__(self) -> None:
+        # step_id -> (node, graph) applied by this process, so rollback of a create knows what it deployed.
+        self._applied: dict[str, tuple[FleetNode, TopologyGraph]] = {}
+
+    async def observe(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> NodeObservation:
+        if not isinstance(node.config, PrometheusServerConfig):
+            raise DriverError(f"PrometheusDriver cannot observe node kind {node.kind!r}")
+        now = time.time()
+        base = prometheus_probe_url(node, graph, ctx)
+        if base is None:
+            return NodeObservation(
+                node_id=node.id,
+                status="unknown",
+                observed_at=now,
+                detail=f"Prometheus binds loopback on remote host {node.config.host_node_id!r}; not probeable",
+            )
+        try:
+            async with ctx.http_client() as client:
+                ready = await client.get(f"{base}/-/ready")
+                if ready.status_code != 200:
+                    return NodeObservation(
+                        node_id=node.id,
+                        status="degraded",
+                        observed_at=now,
+                        detail=f"Prometheus /-/ready returned HTTP {ready.status_code}",
+                        metrics={"ready": False},
+                    )
+                targets: list[dict[str, JsonValue]] = []
+                resp = await client.get(f"{base}/api/v1/targets", params={"state": "active"})
+                if resp.status_code == 200:
+                    targets = parse_active_targets(resp.json())
+        except (httpx.HTTPError, ValueError) as error:
+            return NodeObservation(
+                node_id=node.id,
+                status="offline",
+                observed_at=now,
+                detail=f"Prometheus unreachable: {type(error).__name__}",
+            )
+        up = sum(1 for target in targets if target["health"] == "up")
+        scrape_targets: list[JsonValue] = list(targets)
+        return NodeObservation(
+            node_id=node.id,
+            status="online",
+            observed_at=now,
+            detail=f"Prometheus ready ({up}/{len(targets)} targets up)",
+            listening_ports=[node.config.port],
+            metrics={"ready": True, "targets_up": up, "targets_total": len(targets), "scrape_targets": scrape_targets},
+        )
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        if not isinstance(node.config, PrometheusServerConfig):
+            raise DriverError(f"PrometheusDriver cannot snapshot node kind {node.kind!r}")
+        # File contents stay on disk (`*.fleet-rollback`); only non-secret metadata enters the snapshot.
+        return ApplySnapshot(
+            node_id=node.id,
+            driver_kind="prometheus_server",
+            payload={
+                "config_dir": node.config.config_dir,
+                "compose_project": node.config.compose_project,
+                "config_sha256": _ManagedFiles(node.config.config_dir).config_sha256(),
+            },
+        )
+
+    @staticmethod
+    def _check_local_execution(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> None:
+        assert isinstance(node.config, PrometheusServerConfig)
+        host_id = node.config.host_node_id
+        if ctx.local_host_node_id is None or host_id != ctx.local_host_node_id:
+            raise DriverError(
+                f"refusing to deploy Prometheus {node.id!r} on remote host {host_id!r} "
+                f"(local host is {ctx.local_host_node_id!r}); remote placement is desired-state only"
+            )
+        if not host_identity_matches(graph.node_map().get(host_id), ctx.observed_hostname):
+            raise DriverError(
+                f"refusing to deploy Prometheus {node.id!r}: observed host {ctx.observed_hostname!r} "
+                f"does not match {host_id!r}"
+            )
+
+    @staticmethod
+    def _compose_argv(cfg: PrometheusServerConfig, *args: str) -> list[str]:
+        compose = str(Path(cfg.config_dir) / PROMETHEUS_COMPOSE_FILENAME)
+        return ["docker", "compose", "-p", cfg.compose_project, "-f", compose, *args]
+
+    @staticmethod
+    async def _run(ctx: DriverContext, argv: list[str], label: str) -> None:
+        rc, _out, err = await ctx.cmd.run(argv, timeout_s=max(ctx.timeout_s, 60.0))
+        if rc != 0:
+            raise DriverError(f"{label} exited {rc}: {_clean_text(err.strip(), limit=200)}")
+
+    async def _promtool_check(self, cfg: PrometheusServerConfig, ctx: DriverContext) -> None:
+        await self._run(
+            ctx,
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                cfg.run_as_user,
+                "-v",
+                f"{cfg.config_dir}:{PROMETHEUS_CONTAINER_CONFIG_DIR}:ro",
+                "--entrypoint",
+                "promtool",
+                cfg.image,
+                "check",
+                "config",
+                f"{PROMETHEUS_CONTAINER_CONFIG_DIR}/{PROMETHEUS_CONFIG_FILENAME}",
+            ],
+            "promtool check config",
+        )
+
+    async def _start_and_reload(self, cfg: PrometheusServerConfig, ctx: DriverContext) -> list[str]:
+        await self._run(ctx, self._compose_argv(cfg, "up", "-d"), "docker compose up")
+        # SIGHUP reloads prometheus.yml without restarting (a recreated container already read it).
+        await self._run(ctx, self._compose_argv(cfg, "kill", "-s", "SIGHUP", "prometheus"), "prometheus reload")
+        return [f"compose:up:{cfg.compose_project}", "prometheus:reload"]
+
+    async def _deploy(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> list[str]:
+        cfg = node.config
+        assert isinstance(cfg, PrometheusServerConfig)
+        credentials: str | None = None
+        owner: tuple[int, int] | None = None
+        if cfg.control_plane_credentials is not None and cfg.control_plane_url is not None:
+            owner = _credentials_owner(cfg)
+            try:
+                credentials = (await ctx.secrets.resolve(cfg.control_plane_credentials)).reveal()
+            except SecretResolutionError as error:
+                raise DriverError(f"control plane credentials unavailable: {error}") from error
+        files = _ManagedFiles(cfg.config_dir)
+        try:
+            files.root.mkdir(parents=True, exist_ok=True)
+            files.backup()
+            files.write(
+                config_text=render_prometheus_config(node, graph),
+                compose_text=render_prometheus_compose(node),
+                credentials=credentials,
+                owner=owner,
+            )
+        except OSError as error:
+            files.restore()
+            raise DriverError(
+                f"writing Prometheus config under {cfg.config_dir} failed: {type(error).__name__}"
+            ) from error
+        try:
+            await self._promtool_check(cfg, ctx)
+            return [f"files:{cfg.config_dir}", *await self._start_and_reload(cfg, ctx)]
+        except DriverError:
+            files.restore()
+            raise
+
+    async def apply_step(
+        self,
+        step: PlanStep,
+        before_graph: TopologyGraph,
+        after_graph: TopologyGraph,
+        ctx: DriverContext,
+    ) -> StepOutcome:
+        started = time.perf_counter()
+        node = after_graph.node_map().get(step.node_id)
+        if node is None:
+            before = before_graph.node_map().get(step.node_id)
+            if before is None or not isinstance(before.config, PrometheusServerConfig) or before.lifecycle != "live":
+                return StepOutcome(
+                    step_id=step.step_id, node_id=step.node_id, status="skipped", detail="No live Prometheus to stop"
+                )
+            self._check_local_execution(before, before_graph, ctx)
+            await self._run(ctx, self._compose_argv(before.config, "down"), "docker compose down")
+            return StepOutcome(
+                step_id=step.step_id,
+                node_id=step.node_id,
+                status="ok",
+                detail="Stopped Prometheus stack (data volume and config kept for rollback)",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                changes=[f"compose:down:{before.config.compose_project}"],
+            )
+        if not isinstance(node.config, PrometheusServerConfig) or node.lifecycle != "live":
+            return StepOutcome(
+                step_id=step.step_id,
+                node_id=step.node_id,
+                status="skipped",
+                detail="Prometheus node is not live (desired state only)",
+            )
+        self._check_local_execution(node, after_graph, ctx)
+        changes = await self._deploy(node, after_graph, ctx)
+        self._applied[step.step_id] = (node, after_graph)
+        return StepOutcome(
+            step_id=step.step_id,
+            node_id=node.id,
+            status="ok",
+            detail=f"Deployed rendered prometheus.yml and reloaded {node.config.compose_project}",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            changes=changes,
+        )
+
+    async def rollback_step(
+        self,
+        step: PlanStep,
+        snapshot: ApplySnapshot,
+        before_graph: TopologyGraph,
+        ctx: DriverContext,
+    ) -> StepOutcome:
+        started = time.perf_counter()
+        applied = self._applied.pop(step.step_id, None)
+        before = before_graph.node_map().get(snapshot.node_id)
+        changes: list[str]
+        if step.operation == "delete":
+            if before is None or not isinstance(before.config, PrometheusServerConfig):
+                return self._skipped(step, "Prometheus absent in before_graph")
+            self._check_local_execution(before, before_graph, ctx)
+            changes = await self._start_and_reload(before.config, ctx)
+        elif before is not None and isinstance(before.config, PrometheusServerConfig) and before.lifecycle == "live":
+            self._check_local_execution(before, before_graph, ctx)
+            _ManagedFiles(before.config.config_dir).restore()
+            changes = ["files:restored", *await self._start_and_reload(before.config, ctx)]
+        elif applied is not None:
+            node, graph = applied
+            assert isinstance(node.config, PrometheusServerConfig)
+            self._check_local_execution(node, graph, ctx)
+            await self._run(ctx, self._compose_argv(node.config, "down"), "docker compose down")
+            _ManagedFiles(node.config.config_dir).restore()
+            changes = [f"compose:down:{node.config.compose_project}", "files:restored"]
+        else:
+            return self._skipped(step, "No Prometheus deployment recorded for this step")
+        return StepOutcome(
+            step_id=step.step_id,
+            node_id=snapshot.node_id,
+            status="rolled_back",
+            detail="Restored previous Prometheus config and reloaded",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            changes=changes,
+        )
+
+    @staticmethod
+    def _skipped(step: PlanStep, detail: str) -> StepOutcome:
+        return StepOutcome(step_id=step.step_id, node_id=step.node_id, status="skipped", detail=detail)
+
+
+def scrape_target_records(observation: NodeObservation | None) -> Iterable[dict[str, JsonValue]]:
+    """Yield the scrubbed scrape-target records a PrometheusDriver observation carries."""
+    raw = observation.metrics.get("scrape_targets") if observation is not None else None
+    if isinstance(raw, list):
+        yield from (item for item in raw if isinstance(item, dict))
+
+
+async def promtool_preflight(node: FleetNode, graph: TopologyGraph, cmd: CommandRunner) -> PreflightDiagnostic | None:
+    """Run the control plane's `promtool check config` on the rendered config when the binary is available.
+
+    The config is rendered against a scratch root holding a placeholder credentials file, so the check covers
+    structure without resolving any secret. Apply re-checks with the promtool shipped in the pinned image.
+    """
+    binary = shutil.which("promtool")
+    if binary is None:
+        return PreflightDiagnostic(
+            code="PROMETHEUS_PROMTOOL_UNAVAILABLE",
+            severity="info",
+            message=(
+                f"promtool is not on PATH; {node.id!r} prometheus.yml passed schema validation only "
+                "(live apply re-checks it with the image's promtool)."
+            ),
+            node_ids=[node.id],
+        )
+    with tempfile.TemporaryDirectory(prefix="fleet-promtool-") as scratch:
+        root = Path(scratch)
+        config_path = root / PROMETHEUS_CONFIG_FILENAME
+        config_path.write_text(render_prometheus_config(node, graph, config_root=root.as_posix()), encoding="utf-8")
+        placeholder = root / CONTROL_PLANE_CREDENTIALS_RELPATH
+        placeholder.parent.mkdir(parents=True)
+        placeholder.write_text("placeholder", encoding="utf-8")
+        rc, out, err = await cmd.run([binary, "check", "config", str(config_path)], timeout_s=30.0)
+    if rc == 0:
+        return None
+    return PreflightDiagnostic(
+        code="PROMETHEUS_PROMTOOL_FAILED",
+        severity="error",
+        message=f"promtool rejected {node.id!r} prometheus.yml: {_clean_text((err or out).strip(), limit=300)}",
+        node_ids=[node.id],
+    )

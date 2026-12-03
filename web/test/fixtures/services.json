@@ -32003,6 +32003,452 @@
   {
     "actions": [
       {
+        "confirm": false,
+        "danger": false,
+        "description": "Recompute scrape targets from committed topology and the latest Prometheus observations.",
+        "id": "refresh",
+        "input_schema": {
+          "description": "Empty action input model.",
+          "properties": {},
+          "title": "NoInput",
+          "type": "object"
+        },
+        "interactive_only": false,
+        "min_tier": "read_only",
+        "output_schema": {
+          "$defs": {
+            "PrometheusServerStatus": {
+              "additionalProperties": false,
+              "properties": {
+                "detail": {
+                  "default": "",
+                  "title": "Detail",
+                  "type": "string"
+                },
+                "host_node_id": {
+                  "title": "Host Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "label": {
+                  "title": "Label",
+                  "type": "string"
+                },
+                "lifecycle": {
+                  "enum": [
+                    "live",
+                    "planned",
+                    "decommissioned"
+                  ],
+                  "title": "Lifecycle",
+                  "type": "string"
+                },
+                "listen": {
+                  "title": "Listen",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "node_id": {
+                  "title": "Node Id",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "observed_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Observed At",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "ready": {
+                  "default": "unknown",
+                  "enum": [
+                    "online",
+                    "degraded",
+                    "offline",
+                    "planned",
+                    "unknown"
+                  ],
+                  "title": "Ready",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "degraded": "warn",
+                      "offline": "bad",
+                      "online": "good",
+                      "planned": "info",
+                      "unknown": "neutral"
+                    }
+                  }
+                },
+                "targets": {
+                  "items": {
+                    "$ref": "#/$defs/ScrapeTargetStatus"
+                  },
+                  "title": "Targets",
+                  "type": "array",
+                  "x-ui": {
+                    "columns": [
+                      "job",
+                      "address",
+                      "node_id",
+                      "health",
+                      "last_scrape",
+                      "last_error"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "node_id",
+                "label",
+                "host_node_id",
+                "lifecycle",
+                "listen"
+              ],
+              "title": "PrometheusServerStatus",
+              "type": "object"
+            },
+            "ScrapeTargetStatus": {
+              "additionalProperties": false,
+              "description": "One scrape target: modeled from topology, with health from the last Prometheus observation.",
+              "properties": {
+                "address": {
+                  "title": "Address",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "health": {
+                  "default": "unknown",
+                  "enum": [
+                    "up",
+                    "down",
+                    "unknown"
+                  ],
+                  "title": "Health",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "down": "bad",
+                      "unknown": "neutral",
+                      "up": "good"
+                    }
+                  }
+                },
+                "job": {
+                  "title": "Job",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "last_error": {
+                  "default": "",
+                  "title": "Last Error",
+                  "type": "string"
+                },
+                "last_scrape": {
+                  "default": "",
+                  "title": "Last Scrape",
+                  "type": "string"
+                },
+                "last_scrape_duration_s": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Scrape Duration S"
+                },
+                "modeled": {
+                  "default": true,
+                  "title": "Modeled",
+                  "type": "boolean"
+                },
+                "node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Node Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "job",
+                "address"
+              ],
+              "title": "ScrapeTargetStatus",
+              "type": "object"
+            }
+          },
+          "properties": {
+            "servers": {
+              "items": {
+                "$ref": "#/$defs/PrometheusServerStatus"
+              },
+              "title": "Servers",
+              "type": "array"
+            }
+          },
+          "title": "MonitoringState",
+          "type": "object"
+        },
+        "query": true,
+        "title": "Refresh monitoring status"
+      }
+    ],
+    "config_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "title": "MonitoringConfig",
+      "type": "object"
+    },
+    "description": "Read-only fleet Prometheus servers, their topology-derived scrape targets, and last-scrape health.",
+    "events": [],
+    "id": "monitoring",
+    "state_schema": {
+      "$defs": {
+        "PrometheusServerStatus": {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "default": "",
+              "title": "Detail",
+              "type": "string"
+            },
+            "host_node_id": {
+              "title": "Host Node Id",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "lifecycle": {
+              "enum": [
+                "live",
+                "planned",
+                "decommissioned"
+              ],
+              "title": "Lifecycle",
+              "type": "string"
+            },
+            "listen": {
+              "title": "Listen",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "node_id": {
+              "title": "Node Id",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "ready": {
+              "default": "unknown",
+              "enum": [
+                "online",
+                "degraded",
+                "offline",
+                "planned",
+                "unknown"
+              ],
+              "title": "Ready",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "degraded": "warn",
+                  "offline": "bad",
+                  "online": "good",
+                  "planned": "info",
+                  "unknown": "neutral"
+                }
+              }
+            },
+            "targets": {
+              "items": {
+                "$ref": "#/$defs/ScrapeTargetStatus"
+              },
+              "title": "Targets",
+              "type": "array",
+              "x-ui": {
+                "columns": [
+                  "job",
+                  "address",
+                  "node_id",
+                  "health",
+                  "last_scrape",
+                  "last_error"
+                ]
+              }
+            }
+          },
+          "required": [
+            "node_id",
+            "label",
+            "host_node_id",
+            "lifecycle",
+            "listen"
+          ],
+          "title": "PrometheusServerStatus",
+          "type": "object"
+        },
+        "ScrapeTargetStatus": {
+          "additionalProperties": false,
+          "description": "One scrape target: modeled from topology, with health from the last Prometheus observation.",
+          "properties": {
+            "address": {
+              "title": "Address",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "health": {
+              "default": "unknown",
+              "enum": [
+                "up",
+                "down",
+                "unknown"
+              ],
+              "title": "Health",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "down": "bad",
+                  "unknown": "neutral",
+                  "up": "good"
+                }
+              }
+            },
+            "job": {
+              "title": "Job",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "last_error": {
+              "default": "",
+              "title": "Last Error",
+              "type": "string"
+            },
+            "last_scrape": {
+              "default": "",
+              "title": "Last Scrape",
+              "type": "string"
+            },
+            "last_scrape_duration_s": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Scrape Duration S"
+            },
+            "modeled": {
+              "default": true,
+              "title": "Modeled",
+              "type": "boolean"
+            },
+            "node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Node Id",
+              "x-ui": {
+                "format": "code"
+              }
+            }
+          },
+          "required": [
+            "job",
+            "address"
+          ],
+          "title": "ScrapeTargetStatus",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "servers": {
+          "items": {
+            "$ref": "#/$defs/PrometheusServerStatus"
+          },
+          "title": "Servers",
+          "type": "array"
+        }
+      },
+      "title": "MonitoringState",
+      "type": "object"
+    },
+    "title": "Monitoring"
+  },
+  {
+    "actions": [
+      {
         "confirm": true,
         "danger": false,
         "description": "Compile and verify a zero-secret USB bundle, then persist its hashed single-use token.",
