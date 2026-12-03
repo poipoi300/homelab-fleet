@@ -63,7 +63,14 @@ from homelab_fleet.drivers.prometheus import (
     promtool_preflight,
     scrape_target_records,
 )
-from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError, LiveDriverRegistry, StepOutcome
+from homelab_fleet.drivers.protocol import (
+    ApplySnapshot,
+    DriverContext,
+    DriverError,
+    LiveDriverRegistry,
+    LiveNodeDriver,
+    StepOutcome,
+)
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver
 from homelab_fleet.server import build_runtime
 from homelab_fleet.services.dashboard import DashboardService
@@ -1233,12 +1240,14 @@ async def test_failed_rollback_release_is_reported_without_failing_committed_run
         await rt.stop()
 
 
-async def _live_planner(tmp_path: Path, *drivers: _StubDriver) -> tuple[Runtime, TopologyService, PlannerService]:
+async def _live_planner(
+    tmp_path: Path, *drivers: LiveNodeDriver, graph: TopologyGraph | None = None
+) -> tuple[Runtime, TopologyService, PlannerService]:
     rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry(drivers))
     await rt.start()
     topo, planner = rt.services["topology"], rt.services["planner"]
     assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
-    await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=_graph(), label="seed")
+    await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=graph or _graph(), label="seed")
     await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
     return rt, topo, planner
 
@@ -1353,6 +1362,33 @@ async def test_failed_rerender_is_replanned_from_the_deployed_config_until_it_co
         await _stage(topo, "after", topo.committed)
         assert (await planner.simulate(SimulateInput(draft_id="after"))).all_steps() == []
     finally:
+        await rt.stop()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX modes that bind a non-root reader"
+)
+async def test_unreadable_deployed_config_warns_without_blocking_spine_plan(managed_root: Path, tmp_path: Path) -> None:
+    graph = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    await PrometheusDriver().apply_step(_live_step("create"), graph, graph, _driver_ctx(_Runner()))
+    deployed_config = managed_root / "a" / "prometheus.yml"
+    deployed_config.chmod(0o000)
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    rt, topo, planner = await _live_planner(tmp_path / "rt", spine, PrometheusDriver(), graph=graph)
+    try:
+        inventory = rt.services["inventory"]
+        assert isinstance(inventory, InventoryService)
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
+        planner._base_driver_ctx = _driver_ctx(_Runner(), local_host_node_id=None)
+        await _stage(topo, "spine", _e1_spine_draft(topo.committed))
+
+        plan = await planner.simulate(SimulateInput(draft_id="spine"))
+
+        assert not plan.blocked
+        warning = next(diag for diag in plan.diagnostics if diag.code == "PROMETHEUS_DEPLOYED_CONFIG_UNREADABLE")
+        assert warning.severity == "warning" and warning.node_ids == ["prometheus-1"]
+    finally:
+        deployed_config.chmod(0o644)
         await rt.stop()
 
 

@@ -7,7 +7,7 @@ import contextlib
 import hashlib
 import secrets
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, override
@@ -22,6 +22,7 @@ from homelab_fleet.domain.planner import (
     MONITORING_KINDS,
     ExecutionPlan,
     PlanStep,
+    PreflightDiagnostic,
     VerificationSpec,
     build_plan,
     revert_nodes,
@@ -42,6 +43,7 @@ from homelab_fleet.drivers.prometheus import promtool_preflight
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
+    DriverError,
     LiveDriverRegistry,
     RollbackReleasingDriver,
     StepOutcome,
@@ -371,26 +373,32 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         draft = drafts.get(draft_id)
         if draft is None:
             raise ActionError(f"unknown draft {scrub_identifier(draft_id)}", status=404)
+        deployed, unreadable = await self._deployed_prometheus_configs(committed)
         plan = build_plan(
             committed,
             draft,
             profiles=profiles_map,
             mixins=mixins_map,
-            deployed_prometheus_configs=await self._deployed_prometheus_configs(committed),
+            deployed_prometheus_configs=deployed,
         )
-        plan = await self._with_promtool_diagnostics(plan, committed, draft)
+        plan = await self._with_monitoring_diagnostics(plan, committed, draft, unreadable)
         return committed, draft, plan, profile_version
 
-    async def _deployed_prometheus_configs(self, committed: TopologyGraph) -> dict[str, str | None]:
+    async def _deployed_prometheus_configs(
+        self, committed: TopologyGraph
+    ) -> tuple[dict[str, str | None], list[PreflightDiagnostic]]:
         """Return the deployed prometheus.yml digest of each live local Prometheus, as its driver snapshot reports it.
 
         Plans diff against these, so a re-render that failed and was rolled back is planned again until it lands.
+        A node whose snapshot fails is left out (it plans against the committed render) and gets a warning, so an
+        unreadable monitoring file never blocks a plan.
         """
         local_host = self._local_host_node_id()
         driver = self._drivers.get("prometheus_server") if self._drivers is not None else None
         if self.config.execution_mode != "live_driver_apply" or driver is None or local_host is None:
-            return {}
+            return {}, []
         deployed: dict[str, str | None] = {}
+        unreadable: list[PreflightDiagnostic] = []
         for node in committed.nodes:
             cfg = node.config
             if (
@@ -399,23 +407,41 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 or cfg.host_node_id != local_host
             ):
                 continue
-            payload = (await driver.snapshot(node, committed, self._base_driver_ctx)).payload
+            try:
+                payload = (await driver.snapshot(node, committed, self._base_driver_ctx)).payload
+            except (DriverError, OSError) as error:
+                unreadable.append(
+                    PreflightDiagnostic(
+                        code="PROMETHEUS_DEPLOYED_CONFIG_UNREADABLE",
+                        severity="warning",
+                        message=(
+                            f"could not read {node.id!r}'s deployed prometheus.yml ({type(error).__name__}); "
+                            "planning against the committed render instead"
+                        ),
+                        node_ids=[node.id],
+                    )
+                )
+                continue
             if "config_sha256" in payload:
                 digest = payload["config_sha256"]
                 deployed[node.id] = digest if isinstance(digest, str) else None
-        return deployed
+        return deployed, unreadable
 
-    async def _with_promtool_diagnostics(
-        self, plan: ExecutionPlan, committed: TopologyGraph, draft: Draft
+    async def _with_monitoring_diagnostics(
+        self,
+        plan: ExecutionPlan,
+        committed: TopologyGraph,
+        draft: Draft,
+        extra: Iterable[PreflightDiagnostic],
     ) -> ExecutionPlan:
-        """Append `promtool check config` results for every Prometheus whose rendered config this plan changes.
+        """Append `extra` and the `promtool check config` result of every Prometheus whose rendered config changes.
 
         A rejection blocks only drafts that edit the Prometheus node itself; a derived re-render warns instead, so
         a bad monitoring config never blocks an unrelated (e.g. spine) apply.
         """
         nodes = draft.graph.node_map()
         committed_nodes = committed.node_map()
-        extra = []
+        extra = list(extra)
         for step in plan.all_steps():
             node = nodes.get(step.node_id)
             if node is None or not isinstance(node.config, PrometheusServerConfig):
@@ -478,7 +504,6 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         sha = node.config.descriptor_sha256
         if cid is None or sha is None:
             return 180
-        from homelab_fleet.drivers.protocol import DriverError
         from homelab_fleet.drivers.service_contract import resolve_verified_contract
 
         try:
