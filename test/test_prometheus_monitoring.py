@@ -667,6 +667,49 @@ async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_se
 
 
 @POSIX_ONLY
+@pytest.mark.parametrize("change", ["config_dir", "compose_project"])
+async def test_rollback_of_moved_stack_tears_down_new_one_and_keeps_previous_files(
+    managed_root: Path, change: str
+) -> None:
+    old_dir, new_dir = managed_root / "a", managed_root / "b"
+    before = _replace_node(_graph(), _owned_prometheus(old_dir))
+    moved = (
+        _owned_prometheus(new_dir)
+        if change == "config_dir"
+        else _owned_prometheus(old_dir, compose_project="other-prometheus")
+    )
+    after = _replace_node(before, moved)
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    previous = {path.name: path.read_bytes() for path in (old_dir / "prometheus.yml", old_dir / "compose.yaml")}
+    ctx = _driver_ctx(_Runner())
+    snap = await driver.snapshot(before.node_map()["prometheus-1"], before, ctx)
+    await driver.apply_step(_live_step(), before, after, ctx)
+
+    runner = _Runner()
+    rolled = await driver.rollback_step(_live_step(), snap, before, _driver_ctx(runner))
+
+    assert rolled.status == "rolled_back"
+    assert {name: (old_dir / name).read_bytes() for name in previous} == previous
+    assert (old_dir / "secrets" / "control-plane.credentials").read_text(encoding="utf-8") == SECRET
+    assert not new_dir.exists()
+    assert not list(old_dir.glob("**/*.fleet-rollback"))
+    moved_cfg = moved.config
+    assert isinstance(moved_cfg, PrometheusServerConfig)
+    down, up = runner.calls[0], runner.calls[1]
+    assert down[:7] == [
+        "docker",
+        "compose",
+        "-p",
+        moved_cfg.compose_project,
+        "-f",
+        f"{moved_cfg.config_dir}/compose.yaml",
+        "down",
+    ]
+    assert up[:8] == ["docker", "compose", "-p", "fleet-prometheus", "-f", f"{old_dir}/compose.yaml", "up", "-d"]
+
+
+@POSIX_ONLY
 @pytest.mark.parametrize("escape", ["config_dir", "secrets"])
 async def test_driver_refuses_config_dir_symlinked_outside_managed_root(
     managed_root: Path, tmp_path_factory: pytest.TempPathFactory, escape: str

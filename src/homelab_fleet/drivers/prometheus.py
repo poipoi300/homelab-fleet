@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
@@ -145,6 +146,12 @@ class _ManagedFiles:
                 backup.replace(path)
             else:
                 path.unlink(missing_ok=True)
+
+    def remove_empty_dirs(self) -> None:
+        """Remove the secrets directory and the config directory when nothing else is left in them."""
+        for directory in (self.credentials.parent, self.root):
+            with contextlib.suppress(OSError):
+                directory.rmdir()
 
     def write(
         self,
@@ -423,8 +430,8 @@ class PrometheusDriver:
             changes = await self._start_and_reload(before.config, ctx)
         elif before is not None and isinstance(before.config, PrometheusServerConfig) and before.lifecycle == "live":
             self._check_local_execution(before, before_graph, ctx)
-            _managed_files(before.config).restore()
-            changes = ["files:restored", *await self._start_and_reload(before.config, ctx)]
+            changes = [*await self._undo_moved_stack(before.config, applied, ctx), "files:restored"]
+            changes.extend(await self._start_and_reload(before.config, ctx))
         elif applied is not None:
             node, graph = applied
             assert isinstance(node.config, PrometheusServerConfig)
@@ -442,6 +449,28 @@ class PrometheusDriver:
             duration_ms=int((time.perf_counter() - started) * 1000),
             changes=changes,
         )
+
+    async def _undo_moved_stack(
+        self,
+        previous: PrometheusServerConfig,
+        applied: tuple[FleetNode, TopologyGraph] | None,
+        ctx: DriverContext,
+    ) -> list[str]:
+        """Restore the directory the update backed up; stop the new project and drop a new directory it created."""
+        deployed = applied[0].config if applied is not None else None
+        if not isinstance(deployed, PrometheusServerConfig):
+            _managed_files(previous).restore()
+            return []
+        moved_dir = deployed.config_dir != previous.config_dir
+        changes: list[str] = []
+        if moved_dir or deployed.compose_project != previous.compose_project:
+            await self._run(ctx, self._compose_argv(deployed, "down"), "docker compose down")
+            changes.append(f"compose:down:{deployed.compose_project}")
+        files = _managed_files(deployed)
+        files.restore()
+        if moved_dir:
+            files.remove_empty_dirs()
+        return changes
 
     @staticmethod
     def _skipped(step: PlanStep, detail: str) -> StepOutcome:
