@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from homelab_fleet.api.app import create_app
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.runtime import Runtime
-from homelab_fleet.core.service import NoInput
+from homelab_fleet.core.service import ActionError, NoInput
 from homelab_fleet.domain.monitoring import (
     control_plane_credentials_path,
     prometheus_scrape_targets,
@@ -43,6 +43,7 @@ from homelab_fleet.domain.topology import (
     GatewayConfig,
     HostsWorkloadEdgeData,
     LinuxHostConfig,
+    NodeKind,
     NodeLifecycle,
     PiholeDnsConfig,
     PrometheusServerConfig,
@@ -59,14 +60,21 @@ from homelab_fleet.drivers.prometheus import (
     promtool_preflight,
     scrape_target_records,
 )
-from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError
+from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError, LiveDriverRegistry, StepOutcome
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver
 from homelab_fleet.server import build_runtime
 from homelab_fleet.services.dashboard import DashboardService
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService
 from homelab_fleet.services.monitoring import MonitoringService
-from homelab_fleet.services.planner import ApplyPlanInput, PlannerConfig, PlannerService, SimulateInput
-from homelab_fleet.services.topology import CreateDraftInput, TopologyService, UpsertNodeInput
+from homelab_fleet.services.planner import (
+    ApplyPlanInput,
+    MintApprovalInput,
+    PlannerConfig,
+    PlannerService,
+    RunRef,
+    SimulateInput,
+)
+from homelab_fleet.services.topology import CreateDraftInput, DeleteNodeInput, TopologyService, UpsertNodeInput
 
 CREDENTIALS_REF = SecretRef(provider="env", ref="FLEET_METRICS_TOKEN")
 
@@ -389,6 +397,32 @@ def test_node_exporter_port_collision_is_rejected() -> None:
     current = _graph(with_prometheus=False)
     clash = _replace_node(_graph(), _prometheus(bind_host="0.0.0.0", port=9100))
     assert "HOST_PORT_CONFLICT" in _codes(_plan(current, clash), "error")
+
+
+def _e1_spine_draft(current: TopologyGraph) -> TopologyGraph:
+    """Widen the gateway LAN (critical spine update), enable node_exporter on host-c, and delete host-b."""
+    gateway = current.node_map()["gateway-1"]
+    assert isinstance(gateway.config, GatewayConfig)
+    after = _replace_node(
+        current,
+        gateway.model_copy(update={"config": gateway.config.model_copy(update={"lan_cidr": "192.0.2.0/23"})}),
+    )
+    after = _replace_node(after, _host("host-c", "192.0.2.12", node_exporter=True))
+    return after.model_copy(
+        update={
+            "nodes": [node for node in after.nodes if node.id != "host-b"],
+            "edges": [edge for edge in after.edges if "host-b" not in (edge.source_node, edge.target_node)],
+        }
+    )
+
+
+def test_monitoring_steps_run_after_every_spine_step_including_deletes() -> None:
+    current = _graph()
+    plan = _plan(current, _e1_spine_draft(current))
+
+    order = [(step.node_id, step.operation) for step in plan.all_steps()]
+    assert order[-1] == ("prometheus-1", "update")
+    assert order.index(("host-b", "delete")) < order.index(("prometheus-1", "update"))
 
 
 # --- Provisioning (arcus worker path) -------------------------------------------------------------------------------
@@ -789,5 +823,131 @@ async def test_dashboard_card_and_monitoring_api_report_ready_probe_and_targets(
         assert by_address["192.0.2.11:9100"]["health"] == "down"
         assert "connection refused" in by_address["192.0.2.11:9100"]["last_error"]
         assert by_address["198.51.100.9:9100"]["modeled"] is False
+    finally:
+        await rt.stop()
+
+
+# --- Live apply: a monitoring failure never undoes the spine ----------------------------------------------------------
+
+
+class _StubDriver:
+    """In-memory live driver recording applies and rollbacks; raises on `fail_on` node IDs."""
+
+    supports_apply = True
+
+    def __init__(self, *kinds: NodeKind, fail_on: Sequence[str] = ()) -> None:
+        self.node_kinds: tuple[NodeKind, ...] = kinds
+        self.fail_on = set(fail_on)
+        self.applied: list[str] = []
+        self.rolled_back: list[str] = []
+
+    async def observe(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> Any:
+        raise DriverError("not observed in these tests")
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        return ApplySnapshot(node_id=node.id, driver_kind=node.kind)
+
+    async def apply_step(
+        self, step: PlanStep, _b: TopologyGraph, _a: TopologyGraph, _ctx: DriverContext
+    ) -> StepOutcome:
+        if step.node_id in self.fail_on:
+            raise DriverError(f"injected failure on {step.node_id}")
+        self.applied.append(step.node_id)
+        return StepOutcome(step_id=step.step_id, node_id=step.node_id, status="ok", detail="applied")
+
+    async def rollback_step(
+        self, step: PlanStep, snapshot: ApplySnapshot, _b: TopologyGraph, _ctx: DriverContext
+    ) -> StepOutcome:
+        self.rolled_back.append(snapshot.node_id)
+        return StepOutcome(step_id=step.step_id, node_id=snapshot.node_id, status="rolled_back", detail="restored")
+
+
+async def _live_planner(tmp_path: Path, *drivers: _StubDriver) -> tuple[Runtime, TopologyService, PlannerService]:
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry(drivers))
+    await rt.start()
+    topo, planner = rt.services["topology"], rt.services["planner"]
+    assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+    await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=_graph(), label="seed")
+    await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+    return rt, topo, planner
+
+
+async def _stage(topo: TopologyService, draft_id: str, after: TopologyGraph) -> None:
+    await topo.create_draft(CreateDraftInput(draft_id=draft_id, title=draft_id))
+    before = topo.committed.node_map()
+    for node in after.nodes:
+        if before.get(node.id) != node:
+            await topo.upsert_node(UpsertNodeInput(draft_id=draft_id, node=node))
+    # Hosted workloads go before their hosts, which refuse deletion while still referenced.
+    for node_id in sorted(
+        set(before) - set(after.node_map()),
+        key=lambda nid: (getattr(before[nid].config, "host_node_id", None) is None, nid),
+    ):
+        await topo.delete_node(DeleteNodeInput(draft_id=draft_id, node_id=node_id))
+
+
+async def _approved_apply(planner: PlannerService, draft_id: str) -> Any:
+    plan = await planner.simulate(SimulateInput(draft_id=draft_id))
+    assert not plan.blocked, plan.diagnostics
+    receipt = await planner.mint_approval(
+        MintApprovalInput(draft_id=draft_id, expected_topology_hash=plan.topology_hash)
+    )
+    return await planner.apply(
+        ApplyPlanInput(
+            draft_id=draft_id, expected_topology_hash=plan.topology_hash, approval_token=receipt.approval_token
+        )
+    )
+
+
+async def test_failing_prometheus_step_keeps_spine_changes_and_commits_without_monitoring(tmp_path: Path) -> None:
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    monitoring = _StubDriver("prometheus_server", fail_on=["prometheus-1"])
+    rt, topo, planner = await _live_planner(tmp_path, spine, monitoring)
+    try:
+        before_prometheus = topo.committed.node_map()["prometheus-1"]
+        await _stage(topo, "spine", _e1_spine_draft(topo.committed))
+
+        armed = await _approved_apply(planner, "spine")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+        assert {"gateway-1", "host-b", "host-c"} <= set(spine.applied)
+        assert spine.rolled_back == []
+        assert planner.state.active_run is not None
+        results = {outcome.node_id: outcome.status for outcome in planner.state.active_run.step_results}
+        assert results["prometheus-1"] == "failed" and results["gateway-1"] == "ok"
+
+        done = await planner.confirm_run(RunRef(run_id=armed.run_id))
+        assert done.status == "monitoring_rolled_back"
+        run = planner.state.recent_runs[-1]
+        assert run.status == "monitoring_rolled_back"
+        assert run.rollback_reason is not None and "update-prometheus-1" in run.rollback_reason
+        committed = topo.committed.node_map()
+        gateway = committed["gateway-1"].config
+        assert isinstance(gateway, GatewayConfig) and gateway.lan_cidr == "192.0.2.0/23"
+        assert "host-b" not in committed
+        assert committed["prometheus-1"] == before_prometheus
+        assert spine.rolled_back == []
+    finally:
+        await rt.stop()
+
+
+async def test_failing_spine_step_still_rolls_back_monitoring_that_already_ran(tmp_path: Path) -> None:
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host", fail_on=["host-a"])
+    monitoring = _StubDriver("prometheus_server")
+    rt, topo, planner = await _live_planner(tmp_path, spine, monitoring)
+    try:
+        current = topo.committed
+        # Prometheus is stopped before its host is removed, so the spine delete depends on the monitoring step.
+        after = current.model_copy(
+            update={
+                "nodes": [node for node in current.nodes if node.id not in {"host-a", "prometheus-1"}],
+                "edges": [edge for edge in current.edges if "host-a" not in (edge.source_node, edge.target_node)],
+            }
+        )
+        await _stage(topo, "drop-host-a", after)
+        with pytest.raises(ActionError, match="rolled back"):
+            await _approved_apply(planner, "drop-host-a")
+        assert monitoring.applied == ["prometheus-1"] and monitoring.rolled_back == ["prometheus-1"]
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        assert "prometheus-1" in topo.committed.node_map()
     finally:
         await rt.stop()

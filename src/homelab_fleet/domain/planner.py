@@ -6,7 +6,7 @@ import heapq
 import ipaddress
 import time
 from collections import defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -97,7 +97,7 @@ _CREATE_STAGE_ORDER: dict[StepKind, tuple[int, str]] = {
     "prometheus_server": (9, "monitoring"),
 }
 
-_MONITORING_KINDS: frozenset[StepKind] = frozenset({"prometheus_server"})
+MONITORING_KINDS: frozenset[StepKind] = frozenset({"prometheus_server"})
 
 # Monitoring containers never forward traffic: keeping them off the underlay means they can neither be stranded
 # nor turn their host into a cut vertex, so monitoring edits stay non-control-plane-critical.
@@ -319,7 +319,7 @@ def _live_connectivity(graph: TopologyGraph) -> tuple[set[str], dict[str, set[st
     regardless of the host's OS lifecycle (NC-SI runs independently of host OS state; the switch,
     not the blade, is the articulation point). Dedicated BMCs still require their own `ethernet` edge.
     """
-    live_ids = {node.id for node in graph.nodes if node.lifecycle == "live" and node.kind not in _MONITORING_KINDS}
+    live_ids = {node.id for node in graph.nodes if node.lifecycle == "live" and node.kind not in MONITORING_KINDS}
     adjacency: dict[str, set[str]] = {node_id: set() for node_id in live_ids}
     eth_sources_by_target: dict[str, set[str]] = defaultdict(set)
     for edge in graph.edges:
@@ -425,6 +425,26 @@ def _underlay_component(graph: TopologyGraph, start: str) -> set[str]:
         seen.add(current_id)
         queue.extend(sorted(adjacency[current_id] - seen))
     return seen
+
+
+def revert_nodes(graph: TopologyGraph, before: TopologyGraph, node_ids: Iterable[str]) -> TopologyGraph:
+    """Return `graph` with `node_ids` (and the edges touching them) reset to their state in `before`.
+
+    Nodes absent from `before` are dropped; restored edges whose other endpoint no longer exists are dropped too.
+    """
+    reverted = set(node_ids)
+    before_nodes = before.node_map()
+    nodes = [node for node in graph.nodes if node.id not in reverted]
+    nodes.extend(before_nodes[node_id] for node_id in sorted(reverted) if node_id in before_nodes)
+    present = {node.id for node in nodes}
+    edges = [edge for edge in graph.edges if reverted.isdisjoint((edge.source_node, edge.target_node))]
+    edges.extend(
+        edge
+        for edge in before.edges
+        if not reverted.isdisjoint((edge.source_node, edge.target_node))
+        and {edge.source_node, edge.target_node} <= present
+    )
+    return graph.model_copy(update={"nodes": nodes, "edges": edges})
 
 
 def monitoring_artifacts(node: FleetNode, graph: TopologyGraph) -> dict[str, str]:
@@ -1692,9 +1712,7 @@ def _step_dependencies(
     # 3. Expand-before-contract: creates finish before critical spine updates / deletes unless transitive dep exists.
     # Monitoring is never a prerequisite for the spine, so its creates stay out of this rule.
     create_steps = [
-        step
-        for step in steps_by_node.values()
-        if step.operation == "create" and step.node_kind not in _MONITORING_KINDS
+        step for step in steps_by_node.values() if step.operation == "create" and step.node_kind not in MONITORING_KINDS
     ]
     for step in steps_by_node.values():
         if step.operation == "delete":
@@ -1728,12 +1746,13 @@ def _toposort_layers(
 
     def sort_key(step: PlanStep) -> tuple[int, int, str]:
         stage_num, _stage_name = _CREATE_STAGE_ORDER[step.node_kind]
+        if step.node_kind in MONITORING_KINDS:
+            # After every other ready step, deletes included, so a failing monitoring step can be rolled back on
+            # its own without touching spine changes (only a step that depends on monitoring can follow it).
+            return (3, stage_num, step.step_id)
         if step.operation == "delete":
             return (2, 100 - stage_num, step.step_id)
         if step.operation == "update" and step.risk == "control_plane_critical":
-            return (1, stage_num, step.step_id)
-        if step.node_kind in _MONITORING_KINDS:
-            # After critical spine updates: a failing monitoring step must not stop spine changes from landing.
             return (1, stage_num, step.step_id)
         return (0, stage_num, step.step_id)
 

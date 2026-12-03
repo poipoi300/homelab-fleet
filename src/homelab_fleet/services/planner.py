@@ -18,7 +18,14 @@ from homelab_fleet.core.db import ApprovalConsumedError
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.runtime import current_invocation
 from homelab_fleet.core.service import ActionError, Service, action
-from homelab_fleet.domain.planner import ExecutionPlan, PlanStep, VerificationSpec, build_plan
+from homelab_fleet.domain.planner import (
+    MONITORING_KINDS,
+    ExecutionPlan,
+    PlanStep,
+    VerificationSpec,
+    build_plan,
+    revert_nodes,
+)
 from homelab_fleet.domain.secrets import redact_sensitive, scrub_identifier, scrub_secrets_in_text
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
@@ -47,7 +54,9 @@ if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
 ExecutionMode = Literal["desired_state_commit_only", "live_driver_apply"]
-RunStatus = Literal["running", "awaiting_dead_man_confirm", "completed", "rolled_back", "failed"]
+RunStatus = Literal[
+    "running", "awaiting_dead_man_confirm", "completed", "monitoring_rolled_back", "rolled_back", "failed"
+]
 
 
 class PlannerConfig(BaseModel):
@@ -96,6 +105,7 @@ class ExecutionRun(BaseModel):
                 "running": "info",
                 "awaiting_dead_man_confirm": "warn",
                 "completed": "good",
+                "monitoring_rolled_back": "warn",
                 "rolled_back": "warn",
                 "failed": "bad",
             },
@@ -231,7 +241,7 @@ class ApplyResult(BaseModel):
     highest_risk: str
     execution_mode: str = "desired_state_commit_only"
     run_id: str | None = None
-    status: Literal["completed", "awaiting_dead_man_confirm"] = "completed"
+    status: Literal["completed", "monitoring_rolled_back", "awaiting_dead_man_confirm"] = "completed"
     dead_man_deadline: float | None = None
 
 
@@ -241,6 +251,7 @@ class _PendingDeadManRun:
     draft: Draft
     plan: ExecutionPlan
     before_graph: TopologyGraph
+    commit_graph: TopologyGraph
     profile_version: int | None
     token_hash: str | None
     forbid_actor_norm: str | None
@@ -916,6 +927,43 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 )
         return rollback_results
 
+    async def _roll_back_monitoring_only(
+        self,
+        remaining: Sequence[PlanStep],
+        error: str,
+        executed_pairs: list[tuple[PlanStep, ApplySnapshot]],
+        step_results: list[StepOutcome],
+        draft_graph: TopologyGraph,
+        before_graph: TopologyGraph,
+        driver_ctx: DriverContext,
+    ) -> tuple[str, TopologyGraph]:
+        """Undo executed monitoring steps after `remaining[0]` failed; return the run reason and graph to commit.
+
+        Mutates `executed_pairs` (monitoring pairs removed) and `step_results` (unrun steps and rollbacks added).
+        The committed graph keeps every monitoring node that was not deployed at its pre-apply state.
+        """
+        failed = remaining[0]
+        monitoring_pairs = [pair for pair in executed_pairs if pair[0].node_kind in MONITORING_KINDS]
+        executed_pairs[:] = [pair for pair in executed_pairs if pair[0].node_kind not in MONITORING_KINDS]
+        step_results.extend(
+            StepOutcome(
+                step_id=step.step_id,
+                node_id=step.node_id,
+                status="skipped",
+                detail=f"Not run: monitoring step {failed.step_id} failed",
+            )
+            for step in remaining[1:]
+        )
+        rb_outcomes = await self._rollback_executed_steps(monitoring_pairs, before_graph, driver_ctx)
+        step_results.extend(rb_outcomes)
+        rb_note = "rolled back" if self._rollback_succeeded(rb_outcomes) else "rollback FAILED"
+        reason = (
+            f"monitoring step {failed.step_id} failed ({error}); monitoring changes {rb_note} and left out of "
+            "the commit, all other steps applied"
+        )
+        reverted = {step.node_id for step, _snap in monitoring_pairs} | {step.node_id for step in remaining}
+        return reason, revert_nodes(draft_graph, before_graph, reverted)
+
     async def _dead_man_watchdog(self, run_id: str, grace_s: float) -> None:
         try:
             await asyncio.sleep(grace_s)
@@ -1164,7 +1212,9 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
 
             before_nodes = before_graph.node_map()
             after_nodes = draft.graph.node_map()
-            for step in all_steps:
+            commit_graph = draft.graph
+            monitoring_failure: str | None = None
+            for index, step in enumerate(all_steps):
                 if step.node_kind == "rack":
                     step_results.append(
                         StepOutcome(
@@ -1210,6 +1260,14 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     step_results.append(
                         StepOutcome(step_id=step.step_id, node_id=step.node_id, status="failed", detail=err_msg)
                     )
+                    remaining = all_steps[index:]
+                    if all(item.node_kind in MONITORING_KINDS for item in remaining):
+                        # Monitoring runs last, so nothing still pending depends on it: undo only monitoring and
+                        # keep the spine changes, committing the draft without its monitoring edits.
+                        monitoring_failure, commit_graph = await self._roll_back_monitoring_only(
+                            remaining, err_msg, executed_pairs, step_results, draft.graph, before_graph, driver_ctx
+                        )
+                        break
                     rb_outcomes = await self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx)
                     failed_run = ExecutionRun(
                         run_id=run_id,
@@ -1249,12 +1307,14 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     started_at=now,
                     dead_man_deadline=deadline,
                     step_results=step_results,
+                    rollback_reason=monitoring_failure,
                 )
                 pending = _PendingDeadManRun(
                     run=armed_run,
                     draft=draft,
                     plan=plan,
                     before_graph=before_graph,
+                    commit_graph=commit_graph,
                     profile_version=profile_version,
                     token_hash=None,
                     forbid_actor_norm=None,
@@ -1280,7 +1340,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 committed = await self._topology.commit_draft(
                     draft.draft_id,
                     expected_revision=plan.committed_revision,
-                    expected_graph=draft.graph,
+                    expected_graph=commit_graph,
                     expected_topology_hash=plan.topology_hash,
                     expected_profile_version=profile_version,
                 )
@@ -1315,15 +1375,19 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 elif isinstance(error, ActionError):
                     raise ActionError(f"{error.message}; compensating rollback FAILED", status=error.status) from error
                 raise
+            done_status: Literal["completed", "monitoring_rolled_back"] = (
+                "completed" if monitoring_failure is None else "monitoring_rolled_back"
+            )
             done_run = ExecutionRun(
                 run_id=run_id,
                 plan_id=plan.plan_id,
                 draft_id=draft.draft_id,
                 execution_mode="live_driver_apply",
-                status="completed",
+                status=done_status,
                 started_at=now,
                 finished_at=time.time(),
                 step_results=step_results,
+                rollback_reason=monitoring_failure,
             )
             self._applied_count += 1
             self._active_run = None
@@ -1337,7 +1401,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 highest_risk=plan.highest_risk,
                 execution_mode="live_driver_apply",
                 run_id=run_id,
-                status="completed",
+                status=done_status,
             )
 
     @action(title="Confirm dead-man run & commit", confirm=True, min_tier="full_operator", interactive_only=True)
@@ -1355,7 +1419,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 committed = await self._topology.commit_draft(
                     pending.draft.draft_id,
                     expected_revision=pending.plan.committed_revision,
-                    expected_graph=pending.draft.graph,
+                    expected_graph=pending.commit_graph,
                     expected_topology_hash=pending.plan.topology_hash,
                     expected_profile_version=pending.profile_version,
                     approval_token_hash=pending.token_hash,
@@ -1370,9 +1434,13 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 )
                 raise
             confirmed_at = time.time()
+            # An armed run carries a rollback_reason only when its monitoring steps failed and were undone.
+            done_status: Literal["completed", "monitoring_rolled_back"] = (
+                "completed" if pending.run.rollback_reason is None else "monitoring_rolled_back"
+            )
             completed = pending.run.model_copy(
                 update={
-                    "status": "completed",
+                    "status": done_status,
                     "finished_at": confirmed_at,
                     "dead_man_confirmed_at": confirmed_at,
                 }
@@ -1396,7 +1464,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 highest_risk=pending.plan.highest_risk,
                 execution_mode="live_driver_apply",
                 run_id=completed.run_id,
-                status="completed",
+                status=done_status,
             )
 
     @action(

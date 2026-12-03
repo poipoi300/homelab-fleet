@@ -1242,7 +1242,7 @@ export interface components {
              * @default completed
              * @enum {string}
              */
-            status: "completed" | "awaiting_dead_man_confirm";
+            status: "completed" | "monitoring_rolled_back" | "awaiting_dead_man_confirm";
         };
         /** ApprovalReceipt */
         ApprovalReceipt: {
@@ -1992,7 +1992,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "running" | "awaiting_dead_man_confirm" | "completed" | "rolled_back" | "failed";
+            status: "running" | "awaiting_dead_man_confirm" | "completed" | "monitoring_rolled_back" | "rolled_back" | "failed";
             /** Step Results */
             step_results: components["schemas"]["StepOutcome"][];
         };

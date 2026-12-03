@@ -73,6 +73,7 @@ const RUN_STATUS_TONE: Record<ExecutionRun["status"], Tone> = {
   running: "info",
   awaiting_dead_man_confirm: "warn",
   completed: "good",
+  monitoring_rolled_back: "warn",
   rolled_back: "warn",
   failed: "bad",
 };
@@ -479,10 +480,13 @@ export function PlanView({
                           return next;
                         });
                         setSelectedDraftId(null);
+                        const applied = `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`;
                         setApplyBanner(
                           result.status === "awaiting_dead_man_confirm"
                             ? `Live apply ${result.plan_id} armed dead-man rollback (run ${result.run_id ?? "pending"}, ${result.executed_steps} steps). Confirm reachability before the timer expires.`
-                            : `Applied ${result.plan_id} -> revision ${result.new_revision} (${result.executed_steps} steps, mode: ${result.execution_mode}).`,
+                            : result.status === "monitoring_rolled_back"
+                              ? `${applied} Monitoring failed and was rolled back; see run ${result.run_id ?? "details"}.`
+                              : applied,
                         );
                       })
                       .catch((err: unknown) => setPlanError(String(err)));

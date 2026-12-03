@@ -695,6 +695,49 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     unmount();
   });
 
+  test("PlanView reports a monitoring rollback after an otherwise applied plan", async () => {
+    const demoPlan = SAMPLE_STATES.planner?.state.last_plan as
+      | { plan_id: string; topology_hash: string }
+      | undefined;
+    const drafts = (SAMPLE_STATES.topology?.state.drafts ?? []) as unknown[];
+    render(
+      <PlanView
+        drafts={drafts.slice(0, 1) as never}
+        lastPlan={demoPlan as never}
+        onSimulate={async () => demoPlan as never}
+        onMintApproval={async () => ({
+          approval_token: "apr_monitoring1234567890",
+          plan_id: demoPlan?.plan_id ?? "",
+          topology_hash: demoPlan?.topology_hash ?? "",
+          issued_by: "operator",
+          expires_at: 9999999999,
+        })}
+        onApply={async () => ({
+          plan_id: "plan-demo",
+          new_revision: 2,
+          executed_steps: 3,
+          highest_risk: "high",
+          execution_mode: "live_driver_apply",
+          run_id: "run-abc123",
+          status: "monitoring_rolled_back",
+          dead_man_deadline: null,
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Run fleet plan" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Plan" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Mint Approval Token" }));
+    const applyBtn = screen.getByRole("button", { name: "Apply Plan" }) as HTMLButtonElement;
+    await waitFor(() => expect(applyBtn.disabled).toBe(false));
+    fireEvent.click(applyBtn);
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain(
+        "Monitoring failed and was rolled back; see run run-abc123.",
+      ),
+    );
+    cleanup();
+  });
+
   test("validates dev proxy origin guard, draft save merge, SecretRef reset, PlanView reuse, and dotted provenance paths", async () => {
     // 1. Dev server Origin guard enforces loopback-only HOST and exact loopback origins
     expect(isLoopbackHost("127.0.0.1")).toBe(true);

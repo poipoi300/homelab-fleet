@@ -2948,6 +2948,7 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
             draft=topo.drafts_map()["arm-dm"],
             plan=dm_plan,
             before_graph=topo.committed,
+            commit_graph=topo.drafts_map()["arm-dm"].graph,
             profile_version=None,
             token_hash=None,
             forbid_actor_norm=None,
