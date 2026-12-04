@@ -44,6 +44,7 @@ from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, LiveDri
 from homelab_fleet.drivers.truenas import TrueNasDriver
 from homelab_fleet.drivers.unifi import UniFiSwitchDriver
 from homelab_fleet.server import build_runtime
+from homelab_fleet.services import inventory as inventory_mod
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService
 
 
@@ -1133,3 +1134,425 @@ async def test_cross_runtime_stale_probe_cannot_restore_removed_or_delete_replac
     finally:
         await rt_api.stop()
         await rt_mcp.stop()
+
+
+def _brain_host_observation(node_id: str, *, observed_at: float | None = None) -> NodeObservation:
+    """Synthetic local-host observation mirroring a brain server (`brain-1`)."""
+    return NodeObservation(
+        node_id=node_id,
+        status="online",
+        observed_at=time.time() if observed_at is None else observed_at,
+        detail="brain-1 (2.6% RAM)",
+        listening_ports=[8780],
+        metrics={
+            "cpu_count": 16,
+            "cpu_physical_cores": 8,
+            "cpu_model": "Intel(R) Xeon(R) CPU X5570 @ 2.93GHz",
+            "cpu_percent": 1.2,
+            "ram_used_bytes": 2_875_625_472,
+            "ram_total_bytes": 109_762_912_256,
+            "ram_percent": 2.6,
+            "disk_total_bytes": 76_307_902_464,
+            "disk_used_bytes": 59_190_124_544,
+            "disk_percent": 81.8,
+            "hostname": "brain-1",
+            "os": "Linux",
+            "os_pretty": "Debian GNU/Linux 12 (bookworm)",
+            "kernel": "Linux 5.4.0-216-generic",
+            "arch": "x86_64",
+            "uptime_s": 5_000_000,
+            "load_1m": 0.05,
+        },
+    )
+
+
+async def test_changing_local_host_node_id_reassigns_misattributed_specs_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reassigning local_host_node_id moves the old node's misattributed local specs, series, and gauges."""
+    monkeypatch.setattr(inventory_mod, "observe_local_host", lambda nid: _brain_host_observation(nid))
+    paths = DataPaths(tmp_path / "rebind-local-host")
+    rt = build_runtime(paths, driver_registry=LiveDriverRegistry(), enable_background_sampler=True)
+    await rt.start()
+    try:
+        inv = rt.services["inventory"]
+        assert isinstance(inv, InventoryService)
+
+        before = await inv.query_metrics(MetricsQueryInput(window="1h"))
+        assert [c.node_id for c in before.node_specs] == ["workstation-1"]
+        assert "workstation-1" in before.available_nodes
+
+        # Reassign local_host_node_id from default workstation-1 to brain-1.
+        await inv.update_config(
+            InventoryConfig(
+                local_host_node_id="brain-1",
+                enable_remote_probes=False,
+                enable_background_polling=False,
+            )
+        )
+
+        after = await inv.query_metrics(MetricsQueryInput(window="1h"))
+        assert [c.node_id for c in after.node_specs] == ["brain-1"]
+        assert after.node_specs[0].specs["hostname"] == "brain-1"
+        assert after.node_specs[0].live["load"] == "0.05"
+        assert "workstation-1" not in after.available_nodes
+        assert all(s.node_id != "workstation-1" for s in after.series)
+        assert all(s.node_id != "workstation-1" for s in await rt.metrics_db.latest_static_gauges(max_age_s=600.0))
+    finally:
+        await rt.stop()
+
+
+async def test_startup_reconciles_existing_misattributed_local_host_specs_without_dropping_legitimate_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup cleans up prior duplicate local-host specs while preserving real history on other nodes."""
+    monkeypatch.setattr(inventory_mod, "observe_local_host", lambda nid: _brain_host_observation(nid))
+    paths = DataPaths(tmp_path / "startup-reconcile")
+
+    # Seed an already-affected database matching a server that booted as workstation-1 then switched to brain-1.
+    rt_seed = build_runtime(paths, driver_registry=LiveDriverRegistry(), enable_background_sampler=False)
+    await rt_seed.start()
+    try:
+        inv_seed = rt_seed.services["inventory"]
+        assert isinstance(inv_seed, InventoryService)
+        await inv_seed.update_config(
+            InventoryConfig(
+                local_host_node_id="brain-1",
+                enable_remote_probes=False,
+                enable_background_polling=False,
+            )
+        )
+        t0 = time.time() - 3600.0
+        brain_bundle = extract_node_specs_bundle(_brain_host_observation("brain-1").metrics)
+        # 1. Exact duplicate under workstation-1 (recorded 15s before brain-1).
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "workstation-1",
+            brain_bundle.display,
+            canonical_specs=brain_bundle.canonical,
+            recorded_at=t0,
+        )
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "brain-1",
+            brain_bundle.display,
+            canonical_specs=brain_bundle.canonical,
+            recorded_at=t0 + 15.0,
+        )
+        # 2. Remote appliance history + accidental local-host revision + upgrade on truenas-r1-c1,
+        #    plus mixed remote and local-host metrics/gauges (remote preserved, local dropped).
+        nas_bundle_v1 = extract_node_specs_bundle({"version": "TrueNAS-SCALE-24.10", "pools_total": 2, "vms_total": 3})
+        nas_bundle_v2 = extract_node_specs_bundle({"version": "TrueNAS-SCALE-24.10", "pools_total": 2, "vms_total": 4})
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "truenas-r1-c1",
+            nas_bundle_v1.display,
+            canonical_specs=nas_bundle_v1.canonical,
+            recorded_at=t0 - 100.0,
+        )
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "truenas-r1-c1",
+            brain_bundle.display,
+            canonical_specs=brain_bundle.canonical,
+            recorded_at=t0 - 50.0,
+        )
+        # Re-recorded v1 after the accidental local-host row (should collapse cleanly back into v1) then real v2.
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "truenas-r1-c1",
+            nas_bundle_v1.display,
+            canonical_specs=nas_bundle_v1.canonical,
+            recorded_at=t0 - 25.0,
+        )
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "truenas-r1-c1",
+            nas_bundle_v2.display,
+            canonical_specs=nas_bundle_v2.canonical,
+            recorded_at=t0 - 10.0,
+        )
+        await rt_seed.metrics_db.record_batch(
+            [
+                ("truenas-r1-c1", "vms_running", t0, 2.0),
+                ("truenas-r1-c1", "cpu_percent", t0, 1.2),
+            ]
+        )
+        await rt_seed.metrics_db.commit_observation_batch(
+            metric_rows=[],
+            static_samples=[
+                LatestSample(node_id="truenas-r1-c1", metric="pools_total", ts=t0, value=2.0),
+                LatestSample(node_id="truenas-r1-c1", metric="ram_total_bytes", ts=t0, value=109_762_912_256.0),
+            ],
+            spec_snapshots=[],
+            now=t0,
+        )
+        # 3. Legitimate distinct Linux host history on pihole-host (must remain untouched).
+        pihole_bundle = extract_node_specs_bundle(
+            {
+                "hostname": "pihole-1",
+                "os_pretty": "Debian GNU/Linux 12 (bookworm)",
+                "kernel": "Linux 6.1.0-18-amd64",
+                "arch": "x86_64",
+                "cpu_model": "Intel N100",
+                "cpu_physical_cores": 4,
+                "cpu_count": 4,
+                "ram_total_bytes": 16 * 1024**3,
+                "disk_total_bytes": 128 * 1024**3,
+            }
+        )
+        await rt_seed.metrics_db.record_spec_snapshot(
+            "pihole-host",
+            pihole_bundle.display,
+            canonical_specs=pihole_bundle.canonical,
+            recorded_at=t0 - 200.0,
+        )
+    finally:
+        await rt_seed.stop()
+
+    # Boot fresh serving runtime with background sampler enabled -> startup self-heals metrics.sqlite.
+    rt = build_runtime(paths, enable_background_sampler=True)
+    await rt.start()
+    try:
+        inv = rt.services["inventory"]
+        assert isinstance(inv, InventoryService)
+        res = await inv.query_metrics(MetricsQueryInput(window="1h"))
+        cards = {c.node_id: c for c in res.node_specs}
+        assert "workstation-1" not in cards
+        assert "workstation-1" not in res.available_nodes
+        assert "brain-1" in cards and cards["brain-1"].specs["hostname"] == "brain-1"
+        assert "pihole-host" in cards and cards["pihole-host"].specs["hostname"] == "pihole-1"
+        assert "truenas-r1-c1" in cards
+        assert cards["truenas-r1-c1"].revision == 2
+        assert cards["truenas-r1-c1"].specs["version"] == "TrueNAS-SCALE-24.10"
+        assert cards["truenas-r1-c1"].specs["vms"] == "4 VMs"
+        assert "hostname" not in cards["truenas-r1-c1"].specs
+        # Re-chained diff reflects 3 VMs -> 4 VMs (not a diff against the deleted local-host snapshot).
+        assert [(c.field, c.before, c.after) for c in cards["truenas-r1-c1"].history[0].changes] == [
+            ("vms", "3 VMs", "4 VMs")
+        ]
+        # Remote static/dynamic metrics stay intact while local-host-only metrics are removed.
+        gauges = {(s.node_id, s.metric) for s in await rt.metrics_db.latest_static_gauges(max_age_s=7200.0)}
+        assert ("truenas-r1-c1", "pools_total") in gauges
+        assert ("truenas-r1-c1", "ram_total_bytes") not in gauges
+        nas_q = await rt.metrics_db.query_series(MetricsQueryInput(window="6h", node_id="truenas-r1-c1"))
+        assert [s.metric for s in nas_q.series] == ["vms_running"]
+
+        # Generic 'localhost' hostname never triggers hostname-only reassignment of another node with distinct specs.
+        other_localhost = extract_node_specs_bundle({"hostname": "localhost", "os_pretty": "Alpine Linux"})
+        await rt.metrics_db.record_spec_snapshot(
+            "other-localhost",
+            other_localhost.display,
+            canonical_specs=other_localhost.canonical,
+            recorded_at=time.time(),
+        )
+        moved_generic = await rt.metrics_db.reassign_misattributed_local_host_data(
+            local_node_id="brain-1",
+            local_hostname="localhost",
+            local_spec_hash="0" * 64,
+        )
+        assert moved_generic == 0
+        assert await rt.metrics_db.list_node_specs(node_id="other-localhost")
+
+        # DB failure during reassignment logs and never breaks update_config().
+        orig_reassign = rt.metrics_db.reassign_misattributed_local_host_data
+        rt.metrics_db.reassign_misattributed_local_host_data = AsyncMock(  # type: ignore[method-assign]
+            side_effect=sqlite3.OperationalError("readonly")
+        )
+        try:
+            await inv.update_config(
+                InventoryConfig(
+                    local_host_node_id="pihole-host",
+                    enable_remote_probes=False,
+                    enable_background_polling=False,
+                )
+            )
+            assert inv.config.local_host_node_id == "pihole-host"
+        finally:
+            rt.metrics_db.reassign_misattributed_local_host_data = orig_reassign  # type: ignore[method-assign]
+    finally:
+        await rt.stop()
+
+
+async def test_stale_default_boot_preserves_real_node_and_config_flip_is_reversible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fallback default boot keeps real node history, mistaken config flip is lossless, watermark stays monotonic."""
+    current_kernel = "Linux 5.4.0-216-generic"
+
+    def _obs_factory(nid: str, *, observed_at: float | None = None) -> NodeObservation:
+        obs = _brain_host_observation(nid, observed_at=observed_at)
+        return obs.model_copy(update={"metrics": {**obs.metrics, "kernel": current_kernel}})
+
+    monkeypatch.setattr(inventory_mod, "observe_local_host", _obs_factory)
+
+    # 1. Startup case: brain-1 has 2 revisions and stored inventory config is invalid -> default workstation-1 boot
+    #    must NOT erase or move brain-1's history!
+    stale_paths = DataPaths(tmp_path / "stale-default-boot")
+    rt_init = build_runtime(stale_paths, driver_registry=LiveDriverRegistry(), enable_background_sampler=False)
+    await rt_init.start()
+    try:
+        t0 = time.time() - 1000.0
+        b1 = extract_node_specs_bundle(_obs_factory("brain-1", observed_at=t0).metrics)
+        current_kernel = "Linux 6.1.0-28-amd64"
+        b2 = extract_node_specs_bundle(_obs_factory("brain-1", observed_at=t0 + 60.0).metrics)
+        await rt_init.metrics_db.record_spec_snapshot(
+            "brain-1", b1.display, canonical_specs=b1.canonical, recorded_at=t0
+        )
+        await rt_init.metrics_db.record_spec_snapshot(
+            "brain-1", b2.display, canonical_specs=b2.canonical, recorded_at=t0 + 60.0
+        )
+        # Even when workstation-1 already has an old row, invalid persisted config keeps brain-1 intact.
+        await rt_init.metrics_db.record_spec_snapshot(
+            "workstation-1", b1.display, canonical_specs=b1.canonical, recorded_at=t0 - 15.0
+        )
+        await rt_init.db.kv_put("config", "inventory", {"local_host_node_id": "invalid slug!"})
+    finally:
+        await rt_init.stop()
+
+    rt_boot = build_runtime(stale_paths, driver_registry=LiveDriverRegistry(), enable_background_sampler=True)
+    await rt_boot.start()
+    try:
+        brain_cards = await rt_boot.metrics_db.list_node_specs(node_id="brain-1")
+        assert len(brain_cards) == 1
+        assert brain_cards[0].revision == 2
+        assert brain_cards[0].specs["kernel"] == "Linux 6.1.0-28-amd64"
+        await rt_boot.db.kv_delete("config", "inventory")
+        inv_boot = rt_boot.services["inventory"]
+        assert isinstance(inv_boot, InventoryService)
+        assert await inv_boot._has_valid_persisted_config() is False
+    finally:
+        await rt_boot.stop()
+
+    # 2. R1 reversible config flip: brain-1 (2 revisions + metrics) -> mistakenly workstation-1 -> back to brain-1.
+    flip_paths = DataPaths(tmp_path / "reversible-flip")
+    rt_flip = build_runtime(flip_paths, driver_registry=LiveDriverRegistry(), enable_background_sampler=True)
+    await rt_flip.start()
+    try:
+        inv = rt_flip.services["inventory"]
+        assert isinstance(inv, InventoryService)
+        await inv.update_config(
+            InventoryConfig(local_host_node_id="brain-1", enable_remote_probes=False, enable_background_polling=False)
+        )
+        # Record a second revision on brain-1 (kernel upgrade).
+        current_kernel = "Linux 6.6.0-1-amd64"
+        await inv._sample_once()
+        before = await inv.query_metrics(MetricsQueryInput(window="1h"))
+        assert [c.node_id for c in before.node_specs] == ["brain-1"]
+        assert before.node_specs[0].revision == 2
+
+        # Mistakenly flip brain-1 -> workstation-1, then immediately flip back workstation-1 -> brain-1.
+        await inv.update_config(
+            InventoryConfig(local_host_node_id="workstation-1", enable_remote_probes=False, enable_background_polling=False)
+        )
+        await inv.update_config(
+            InventoryConfig(local_host_node_id="brain-1", enable_remote_probes=False, enable_background_polling=False)
+        )
+        restored = await inv.query_metrics(MetricsQueryInput(window="1h"))
+        assert [c.node_id for c in restored.node_specs] == ["brain-1"]
+        assert restored.node_specs[0].revision == 2
+        assert [(c.field, c.before, c.after) for c in restored.node_specs[0].history[0].changes] == [
+            ("kernel", "Linux 6.1.0-28-amd64", "Linux 6.6.0-1-amd64")
+        ]
+        assert any(s.node_id == "brain-1" and s.metric == "cpu_percent" for s in restored.series)
+        assert "workstation-1" not in restored.available_nodes
+    finally:
+        await rt_flip.stop()
+
+    # 3. R2 monotonic watermark: removing a newer misattributed revision from a node with surviving revisions
+    #    never moves its watermark backwards, so a delayed stale probe between rev 1 and the old watermark is rejected.
+    wm_db = await MetricsDatabase.open(tmp_path / "monotonic-wm.sqlite")
+    try:
+        nas_v1 = extract_node_specs_bundle({"version": "TrueNAS-SCALE-24.10", "pools_total": 2})
+        brain_v = extract_node_specs_bundle(_obs_factory("brain-1").metrics)
+        await wm_db.record_spec_snapshot(
+            "truenas-r1-c1", nas_v1.display, canonical_specs=nas_v1.canonical, recorded_at=100.0
+        )
+        await wm_db.record_spec_snapshot(
+            "truenas-r1-c1", brain_v.display, canonical_specs=brain_v.canonical, recorded_at=200.0
+        )
+        moved = await wm_db.reassign_misattributed_local_host_data(
+            local_node_id="brain-1",
+            local_hostname="brain-1",
+            remote_driver_node_ids=("truenas-r1-c1",),
+        )
+        assert moved == 1
+        # Delayed probe at t=150 (> surviving rev 1 at 100, < prior watermark 200) MUST still be rejected!
+        delayed = extract_node_specs_bundle({"version": "TrueNAS-SCALE-23.10", "pools_total": 1})
+        assert (
+            await wm_db.record_spec_snapshot(
+                "truenas-r1-c1", delayed.display, canonical_specs=delayed.canonical, recorded_at=150.0
+            )
+            is None
+        )
+        nas_cards = await wm_db.list_node_specs(node_id="truenas-r1-c1")
+        assert len(nas_cards) == 1 and nas_cards[0].revision == 1
+        assert nas_cards[0].specs["version"] == "TrueNAS-SCALE-24.10"
+    finally:
+        await wm_db.close()
+
+
+async def test_inflight_scan_cannot_resurrect_previous_local_host_node_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan started before local_host_node_id changes never writes the old local_host_node_id back."""
+    monkeypatch.setattr(inventory_mod, "observe_local_host", lambda nid: _brain_host_observation(nid))
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowNasDriver:
+        node_kinds: tuple[NodeKind, ...] = ("truenas_blade",)
+        supports_apply = False
+
+        async def observe(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> NodeObservation:
+            started.set()
+            await release.wait()
+            return NodeObservation(
+                node_id=node.id,
+                status="online",
+                observed_at=time.time(),
+                detail="ok",
+                metrics={"pools_total": 1, "pools_online": 1},
+            )
+
+        async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+            return ApplySnapshot(node_id=node.id, driver_kind=node.kind, payload={})
+
+        async def apply_step(
+            self, _step: object, _before: TopologyGraph, _after: TopologyGraph, _ctx: DriverContext
+        ) -> StepOutcome:
+            return StepOutcome(step_id="s", node_id="n", status="skipped", detail="noop")
+
+        async def rollback_step(
+            self, _step: object, _snap: ApplySnapshot, _before: TopologyGraph, _ctx: DriverContext
+        ) -> StepOutcome:
+            return StepOutcome(step_id="s", node_id="n", status="skipped", detail="noop")
+
+    reg = LiveDriverRegistry()
+    reg.register(_SlowNasDriver())
+    rt = build_runtime(DataPaths(tmp_path / "inflight-rebind"), driver_registry=reg, enable_background_sampler=True)
+    await rt.start()
+    try:
+        inv = rt.services["inventory"]
+        assert isinstance(inv, InventoryService)
+        await inv.update_config(
+            InventoryConfig(
+                local_host_node_id="workstation-1",
+                enable_remote_probes=True,
+                enable_background_polling=False,
+            )
+        )
+        scan_task = asyncio.create_task(inv.scan(NoInput()))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        await inv.update_config(
+            InventoryConfig(
+                local_host_node_id="brain-1",
+                enable_remote_probes=True,
+                enable_background_polling=False,
+            )
+        )
+        release.set()
+        await scan_task
+
+        res = await inv.query_metrics(MetricsQueryInput(window="1h"))
+        assert "workstation-1" not in {c.node_id for c in res.node_specs}
+        assert "workstation-1" not in inv.state.node_observations
+        assert "brain-1" in {c.node_id for c in res.node_specs}
+        assert "truenas-r1-c1" in inv.state.node_observations
+    finally:
+        await rt.stop()

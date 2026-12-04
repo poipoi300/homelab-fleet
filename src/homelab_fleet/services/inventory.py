@@ -20,6 +20,7 @@ from homelab_fleet.core.metrics_db import (
     MetricsQueryInput,
     MetricsQueryResult,
     SpecSnapshotInput,
+    compute_spec_hash,
     extract_live_spec_summary,
     extract_node_specs_bundle,
     extract_numeric_metrics,
@@ -42,7 +43,7 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import DiscoveredService, NodeObservation
 from homelab_fleet.drivers.catalog import discover_forge_projects, observe_local_host
-from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry
+from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry, host_identity_matches
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
@@ -374,6 +375,9 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     ) -> InventoryState:
         """Atomically serialize DB writes, target-config checks, pruning, and state publication."""
         async with self._obs_commit_lock:
+            active_local_obs = (
+                local_obs if local_obs is not None and local_obs.node_id == self.config.local_host_node_id else None
+            )
             valid_ids: set[str] | None = None
             current_fps: dict[str, str] = {}
             committed_rev: int | None = None
@@ -393,13 +397,14 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                     surviving_remote = {
                         nid: item
                         for nid, item in remote_obs.items()
-                        if (node := committed_map.get(nid)) is not None
+                        if nid != self.config.local_host_node_id
+                        and (node := committed_map.get(nid)) is not None
                         and node.lifecycle == "live"
                         and current_fps[nid] == probed_fingerprints.get(nid)
                     }
                 batch = []
-                if local_obs is not None:
-                    batch.append(local_obs)
+                if active_local_obs is not None:
+                    batch.append(active_local_obs)
                 batch.extend(surviving_remote.values())
                 accepted = await self._record_observations(
                     batch,
@@ -418,7 +423,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                     committed_map = committed.node_map()
                     valid_ids = set(committed_map)
                     current_fps = {nid: _node_probe_fingerprint(node) for nid, node in committed_map.items()}
-                batch = [local_obs] if local_obs is not None else []
+                batch = [active_local_obs] if active_local_obs is not None else []
 
             # Re-verify committed topology right before state publication so a post-commit topology swap
             # in another runtime cannot publish a removed or re-targeted node into InventoryState.
@@ -453,8 +458,9 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             merged = self._merge_observation_map(merged, batch)
             prev_local = self.state.local_observation
             next_local = (
-                local_obs
-                if local_obs is not None and (prev_local is None or local_obs.observed_at >= prev_local.observed_at)
+                active_local_obs
+                if active_local_obs is not None
+                and (prev_local is None or active_local_obs.observed_at >= prev_local.observed_at)
                 else prev_local
             )
             updates: dict[str, object] = {
@@ -528,12 +534,66 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 if current is not None and current.cancelling() > 0:
                     raise
 
+    def _remote_driver_node_ids(self) -> set[str]:
+        if self._drivers is None:
+            return set()
+        return {node.id for node in self._topology.committed.nodes if self._drivers.get(node.kind) is not None}
+
+    async def _has_valid_persisted_config(self) -> bool:
+        stored = await self.runtime.db.kv_get("config", self.id)
+        if stored is None:
+            return False
+        try:
+            loaded = self.Config.model_validate(stored)
+            assert_no_inline_secrets(loaded.model_dump(mode="json"), f"{self.id}.config")
+        except (ValidationError, ValueError):
+            return False
+        return loaded.local_host_node_id == self.config.local_host_node_id
+
+    async def _reassign_misattributed_local_host(
+        self,
+        obs: NodeObservation,
+        *,
+        local_node_id: str,
+        target_node_ids: Iterable[str] | None = None,
+    ) -> None:
+        bundle = extract_node_specs_bundle(obs.metrics)
+        local_hostname = bundle.display.get("hostname")
+        local_spec_hash = compute_spec_hash(bundle.display, bundle.canonical)
+        excluded: set[str] = set()
+        if target_node_ids is None:
+            excluded = {
+                node.id for node in self._topology.committed.nodes if host_identity_matches(node, local_hostname)
+            }
+        try:
+            await self.runtime.metrics_db.reassign_misattributed_local_host_data(
+                local_node_id=local_node_id,
+                target_node_ids=target_node_ids,
+                excluded_node_ids=excluded,
+                local_hostname=local_hostname,
+                local_spec_hash=local_spec_hash,
+                remote_driver_node_ids=self._remote_driver_node_ids(),
+            )
+        except Exception:
+            self.runtime.log.exception("failed to reassign misattributed local host telemetry in metrics.sqlite")
+
     @override
     async def start(self) -> None:
         obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
         self._cache_static_samples([obs])
         if self._enable_background_sampler:
+            had_local_specs = False
+            try:
+                had_local_specs = await self.runtime.metrics_db.has_node_specs(obs.node_id)
+            except Exception:
+                self.runtime.log.exception("failed to check existing local specs in metrics.sqlite")
             await self._record_observations([obs])
+            local_node = self._topology.committed.node_map().get(obs.node_id)
+            local_hostname = extract_node_specs_bundle(obs.metrics).display.get("hostname")
+            if host_identity_matches(local_node, local_hostname) or (
+                had_local_specs and await self._has_valid_persisted_config()
+            ):
+                await self._reassign_misattributed_local_host(obs, local_node_id=obs.node_id)
         self._last_prune_at = time.monotonic()
         self.set_state(
             InventoryState(
@@ -553,21 +613,47 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
     @override
     async def on_config_changed(self, previous: InventoryConfig) -> None:
         if previous.local_host_node_id != self.config.local_host_node_id:
-            obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
-            self._last_static_samples = {
-                k: v for k, v in self._last_static_samples.items() if k[0] != previous.local_host_node_id
-            }
-            self._cache_static_samples([obs])
-            if self._enable_background_sampler:
-                await self._record_observations([obs])
-            merged = {k: v for k, v in self.state.node_observations.items() if k != previous.local_host_node_id}
-            merged[obs.node_id] = obs
-            self.set_state(
-                self.state.model_copy(
-                    update={"local_observation": obs, "node_observations": merged, "last_scanned_at": obs.observed_at}
-                )
-            )
-            self._notify(obs)
+            target_id = self.config.local_host_node_id
+            obs = await asyncio.to_thread(observe_local_host, target_id)
+            should_notify = False
+            async with self._obs_commit_lock:
+                current_id = self.config.local_host_node_id
+                if previous.local_host_node_id != current_id:
+                    self._last_static_samples = {
+                        k: v for k, v in self._last_static_samples.items() if k[0] != previous.local_host_node_id
+                    }
+                    self._obs_fingerprints.pop(previous.local_host_node_id, None)
+                    self._last_node_poll.pop(previous.local_host_node_id, None)
+                if current_id == obs.node_id:
+                    self._cache_static_samples([obs])
+                    if self._enable_background_sampler:
+                        await self._record_observations([obs])
+                    if previous.local_host_node_id != current_id:
+                        await self._reassign_misattributed_local_host(
+                            obs,
+                            local_node_id=current_id,
+                            target_node_ids=(previous.local_host_node_id,),
+                        )
+                    merged = {k: v for k, v in self.state.node_observations.items() if k != previous.local_host_node_id}
+                    merged[obs.node_id] = obs
+                    self.set_state(
+                        self.state.model_copy(
+                            update={
+                                "local_observation": obs,
+                                "node_observations": merged,
+                                "last_scanned_at": obs.observed_at,
+                            }
+                        )
+                    )
+                    should_notify = True
+                elif previous.local_host_node_id != current_id:
+                    await self._reassign_misattributed_local_host(
+                        obs,
+                        local_node_id=current_id,
+                        target_node_ids=(previous.local_host_node_id,),
+                    )
+            if should_notify:
+                self._notify(obs)
         if (
             previous.enable_background_polling != self.config.enable_background_polling
             or previous.poll_interval_s != self.config.poll_interval_s

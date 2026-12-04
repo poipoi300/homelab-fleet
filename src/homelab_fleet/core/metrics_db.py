@@ -91,6 +91,27 @@ STATIC_SPEC_METRICS: frozenset[str] = frozenset(
         "vms_total",
     }
 )
+# Local-host-exclusive gauges/metrics emitted only by `observe_local_host` (never by remote appliance drivers).
+LOCAL_HOST_STATIC_METRICS: frozenset[str] = frozenset(
+    {
+        "cpu_count",
+        "cpu_physical_cores",
+        "ram_total_bytes",
+        "disk_total_bytes",
+        "disk_used_bytes",
+        "uptime_s",
+    }
+)
+LOCAL_HOST_DYNAMIC_METRICS: frozenset[str] = frozenset(
+    {
+        "cpu_percent",
+        "ram_used_bytes",
+        "ram_percent",
+        "disk_percent",
+        "load_1m",
+    }
+)
+_GENERIC_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain"})
 
 
 @dataclass(frozen=True)
@@ -406,6 +427,157 @@ class SpecFieldChange(BaseModel):
     field: str = Field(json_schema_extra=ui(format="code"))
     before: str | None = None
     after: str | None = None
+
+
+def _clean_spec_maps(
+    specs: Mapping[str, str],
+    canonical_specs: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    clean_display: dict[str, str] = {}
+    clean_canonical: dict[str, str] = {}
+    for key, value in sorted(specs.items()):
+        if not METRIC_NAME_RE.fullmatch(key) or is_sensitive_key(key) or find_secret_violation(key) is not None:
+            continue
+        cleaned_val = _clean_spec_text(value)
+        if cleaned_val is not None:
+            clean_display[key] = cleaned_val
+            raw_canon = canonical_specs.get(key) if canonical_specs is not None else None
+            cleaned_canon = _clean_spec_text(raw_canon) if raw_canon is not None else cleaned_val
+            clean_canonical[key] = cleaned_canon if cleaned_canon is not None else cleaned_val
+    return clean_display, clean_canonical
+
+
+def _serialize_canonical_specs(clean_canonical: Mapping[str, str]) -> tuple[str, str]:
+    """Serialize cleaned canonical specs and return `(canonical_json, sha256_hex)`."""
+    canonical_json = json.dumps(clean_canonical, sort_keys=True, separators=(",", ":"))
+    return canonical_json, hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def compute_spec_hash(
+    specs: Mapping[str, str],
+    canonical_specs: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return the canonical SHA-256 spec hash matching `node_specs_history.spec_hash`, or None when empty."""
+    _display, clean_canonical = _clean_spec_maps(specs, canonical_specs)
+    if not clean_canonical:
+        return None
+    _canonical_json, spec_hash = _serialize_canonical_specs(clean_canonical)
+    return spec_hash
+
+
+def _normalize_spec_hostname(hostname: str | None) -> str | None:
+    if not isinstance(hostname, str):
+        return None
+    norm = hostname.strip().lower()
+    if not norm or norm in _GENERIC_HOSTNAMES:
+        return None
+    return norm
+
+
+@dataclass(frozen=True)
+class _StoredSpecRow:
+    recorded_at: float
+    spec_hash: str
+    display: dict[str, str]
+    canonical: dict[str, str]
+    raw_display: str
+    raw_canonical: str
+    orig_revision: int
+
+
+def _parse_stored_spec_row(row: sqlite3.Row) -> _StoredSpecRow:
+    raw_disp = str(row["specs_json"])
+    raw_canon = str(row["canonical_json"] or "{}")
+    parsed_disp = json.loads(raw_disp)
+    disp = {str(k): str(v) for k, v in parsed_disp.items()} if isinstance(parsed_disp, dict) else {}
+    parsed_canon = json.loads(raw_canon)
+    canon = (
+        {str(k): str(v) for k, v in parsed_canon.items()}
+        if isinstance(parsed_canon, dict) and parsed_canon
+        else dict(disp)
+    )
+    return _StoredSpecRow(
+        recorded_at=float(row["recorded_at"]),
+        spec_hash=str(row["spec_hash"]),
+        display=disp,
+        canonical=canon,
+        raw_display=raw_disp,
+        raw_canonical=raw_canon,
+        orig_revision=int(row["revision"]),
+    )
+
+
+def _rebuild_spec_chain(
+    node_id: str,
+    rows: Sequence[_StoredSpecRow],
+) -> list[tuple[str, int, str, float, str, str, str]]:
+    """Renumber surviving/merged spec snapshots `1..N`, recomputing diffs and collapsing unchanged duplicates."""
+    rebuilt: list[tuple[str, int, str, float, str, str, str]] = []
+    prev_disp: dict[str, str] | None = None
+    prev_canon: dict[str, str] | None = None
+    for row in rows:
+        if prev_disp is None or prev_canon is None:
+            changes: list[SpecFieldChange] = []
+        else:
+            changes = _diff_spec_maps(prev_disp, prev_canon, row.display, row.canonical)
+            if not changes:
+                # Preserve exact-canonical backfill if an earlier legacy row (`{}`) is followed by an exact row.
+                prev_entry = rebuilt[-1]
+                if prev_entry[5] == "{}" and row.raw_canonical != "{}":
+                    rebuilt[-1] = (
+                        prev_entry[0],
+                        prev_entry[1],
+                        row.spec_hash,
+                        prev_entry[3],
+                        prev_entry[4],
+                        row.raw_canonical,
+                        prev_entry[6],
+                    )
+                    prev_canon = row.canonical
+                continue
+        rebuilt.append(
+            (
+                node_id,
+                len(rebuilt) + 1,
+                row.spec_hash,
+                row.recorded_at,
+                row.raw_display,
+                row.raw_canonical,
+                json.dumps([c.model_dump(mode="json") for c in changes], separators=(",", ":")),
+            )
+        )
+        prev_disp = row.display
+        prev_canon = row.canonical
+    return rebuilt
+
+
+def _diff_spec_maps(
+    prev_display: Mapping[str, str],
+    prev_canonical: Mapping[str, str],
+    cur_display: Mapping[str, str],
+    cur_canonical: Mapping[str, str],
+) -> list[SpecFieldChange]:
+    changes: list[SpecFieldChange] = []
+    for key in sorted(set(prev_canonical) | set(cur_canonical)):
+        before_raw = prev_canonical.get(key)
+        after_raw = cur_canonical.get(key)
+        if before_raw == after_raw:
+            continue
+        before_disp = prev_display.get(key)
+        after_disp = cur_display.get(key)
+        # Per-field legacy backfill: upgrading a carried-forward/legacy display string to exact bytes
+        # with identical display text is NOT a hardware change.
+        if (
+            before_disp is not None
+            and before_disp == after_disp
+            and _is_legacy_display_canonical(key, before_raw, after_raw)
+        ):
+            continue
+        if before_disp is not None and after_disp is not None and before_disp == after_disp:
+            before_disp = _format_exact_capacity(key, before_raw, before_disp)
+            after_disp = _format_exact_capacity(key, after_raw, after_disp)
+        changes.append(SpecFieldChange(field=key, before=before_disp, after=after_disp))
+    return changes
 
 
 class SpecRevisionEntry(BaseModel):
@@ -993,17 +1165,7 @@ class MetricsDatabase:
         preserve_missing: bool = False,
         recorded_at: float | None = None,
     ) -> SpecRevisionEntry | None:
-        clean_display: dict[str, str] = {}
-        clean_canonical: dict[str, str] = {}
-        for key, value in sorted(specs.items()):
-            if not METRIC_NAME_RE.fullmatch(key) or is_sensitive_key(key) or find_secret_violation(key) is not None:
-                continue
-            cleaned_val = _clean_spec_text(value)
-            if cleaned_val is not None:
-                clean_display[key] = cleaned_val
-                raw_canon = canonical_specs.get(key) if canonical_specs is not None else None
-                cleaned_canon = _clean_spec_text(raw_canon) if raw_canon is not None else cleaned_val
-                clean_canonical[key] = cleaned_canon if cleaned_canon is not None else cleaned_val
+        clean_display, clean_canonical = _clean_spec_maps(specs, canonical_specs)
         unavail_set = {k for k in unavailable_fields if METRIC_NAME_RE.fullmatch(k)}
         ts = time.time() if recorded_at is None else float(recorded_at)
         if not math.isfinite(ts):
@@ -1073,32 +1235,13 @@ class MetricsDatabase:
                     clean_canonical[key] = prev_canonical.get(key, prev_val)
 
         display_json = json.dumps(clean_display, sort_keys=True, separators=(",", ":"))
-        canonical_json = json.dumps(clean_canonical, sort_keys=True, separators=(",", ":"))
-        spec_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        canonical_json, spec_hash = _serialize_canonical_specs(clean_canonical)
 
         changes: list[SpecFieldChange] = []
         if latest is not None:
             if str(latest["spec_hash"]) == spec_hash and raw_prev_canon_str == canonical_json:
                 return None
-            for key in sorted(set(prev_canonical) | set(clean_canonical)):
-                before_raw = prev_canonical.get(key)
-                after_raw = clean_canonical.get(key)
-                if before_raw == after_raw:
-                    continue
-                before_disp = prev_display.get(key)
-                after_disp = clean_display.get(key)
-                # Per-field legacy backfill: upgrading a carried-forward/legacy display string to exact bytes
-                # with identical display text is NOT a hardware change.
-                if (
-                    before_disp is not None
-                    and before_disp == after_disp
-                    and _is_legacy_display_canonical(key, before_raw, after_raw)
-                ):
-                    continue
-                if before_disp is not None and after_disp is not None and before_disp == after_disp:
-                    before_disp = _format_exact_capacity(key, before_raw, before_disp)
-                    after_disp = _format_exact_capacity(key, after_raw, after_disp)
-                changes.append(SpecFieldChange(field=key, before=before_disp, after=after_disp))
+            changes = _diff_spec_maps(prev_display, prev_canonical, clean_display, clean_canonical)
 
             if not changes:
                 # Backfill exact canonical baseline onto the existing latest revision without creating a false rev.
@@ -1135,6 +1278,188 @@ class MetricsDatabase:
             specs=clean_display,
             changes=changes,
         )
+
+    async def has_node_specs(self, node_id: str) -> bool:
+        """Return True when `node_specs_history` already contains at least one revision for `node_id`."""
+        async with (
+            self._reading,
+            self._reader.execute(
+                "SELECT 1 FROM node_specs_history WHERE node_id = ? LIMIT 1",
+                (node_id,),
+            ) as cur,
+        ):
+            return await cur.fetchone() is not None
+
+    async def reassign_misattributed_local_host_data(
+        self,
+        *,
+        local_node_id: str,
+        target_node_ids: Iterable[str] | None = None,
+        excluded_node_ids: Iterable[str] = (),
+        local_hostname: str | None = None,
+        local_spec_hash: str | None = None,
+        remote_driver_node_ids: Iterable[str] = (),
+    ) -> int:
+        """Reassign local-host specs, static gauges, and samples previously recorded under another `node_id`.
+
+        Matching spec revisions are merged chronologically into `local_node_id` rather than dropped, so a mistaken
+        config change can be reversed without losing hardware changelog history. When `target_node_ids` is set
+        (config change), local-host gauges and samples for those nodes are also moved immediately. When omitted
+        (startup reconciliation), scans other nodes in `node_specs_history` and moves only rows matching this
+        machine's spec hash or non-generic hostname.
+        """
+        excluded = {local_node_id, *excluded_node_ids}
+        remote_set = set(remote_driver_node_ids)
+        norm_hostname = _normalize_spec_hostname(local_hostname)
+        static_sorted = sorted(LOCAL_HOST_STATIC_METRICS)
+        static_placeholders = ", ".join("?" for _ in static_sorted)
+        dynamic_sorted = sorted(LOCAL_HOST_DYNAMIC_METRICS)
+        dynamic_placeholders = ", ".join("?" for _ in dynamic_sorted)
+        non_remote_dynamic_sorted = sorted(LOCAL_HOST_DYNAMIC_METRICS | {"up"})
+        non_remote_dynamic_placeholders = ", ".join("?" for _ in non_remote_dynamic_sorted)
+
+        moved_revs = 0
+        async with self._write_transaction():
+            async with self._writer.execute(
+                """
+                SELECT revision, spec_hash, recorded_at, specs_json, canonical_json
+                FROM node_specs_history
+                WHERE node_id = ?
+                ORDER BY revision ASC
+                """,
+                (local_node_id,),
+            ) as cur:
+                dest_rows = [_parse_stored_spec_row(r) for r in await cur.fetchall()]
+
+            local_hashes: set[str] = {local_spec_hash} if local_spec_hash else set()
+            local_hashes.update(r.spec_hash for r in dest_rows)
+
+            if target_node_ids is not None:
+                candidates = sorted(nid for nid in set(target_node_ids) if nid not in excluded)
+            else:
+                if not local_hashes and norm_hostname is None:
+                    return 0
+                async with self._writer.execute(
+                    "SELECT DISTINCT node_id FROM node_specs_history WHERE node_id != ?",
+                    (local_node_id,),
+                ) as cur:
+                    candidates = sorted(str(r[0]) for r in await cur.fetchall() if str(r[0]) not in excluded)
+
+            incoming_for_dest: list[_StoredSpecRow] = []
+            for nid in candidates:
+                async with self._writer.execute(
+                    """
+                    SELECT revision, spec_hash, recorded_at, specs_json, canonical_json
+                    FROM node_specs_history
+                    WHERE node_id = ?
+                    ORDER BY revision ASC
+                    """,
+                    (nid,),
+                ) as cur:
+                    parsed_rows = [_parse_stored_spec_row(r) for r in await cur.fetchall()]
+
+                surviving: list[_StoredSpecRow] = []
+                matched: list[_StoredSpecRow] = []
+                for row in parsed_rows:
+                    row_host = _normalize_spec_hostname(row.display.get("hostname"))
+                    if row.spec_hash in local_hashes or (norm_hostname is not None and row_host == norm_hostname):
+                        matched.append(row)
+                    else:
+                        surviving.append(row)
+
+                if matched:
+                    moved_revs += len(matched)
+                    incoming_for_dest.extend(matched)
+                    await self._writer.execute("DELETE FROM node_specs_history WHERE node_id = ?", (nid,))
+                    if not surviving:
+                        await self._writer.execute("DELETE FROM node_specs_watermarks WHERE node_id = ?", (nid,))
+                    else:
+                        # Keep `node_specs_watermarks` monotonic when revisions survive so stale probes stay rejected.
+                        rebuilt_src = _rebuild_spec_chain(nid, surviving)
+                        await self._writer.executemany(
+                            """
+                            INSERT INTO node_specs_history (
+                                node_id, revision, spec_hash, recorded_at, specs_json, canonical_json, changes_json
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            rebuilt_src,
+                        )
+
+                if target_node_ids is not None or matched:
+                    await self._writer.execute(
+                        f"""
+                        INSERT INTO latest_static_gauges (node_id, metric, ts, value, target_fp)
+                        SELECT ?, metric, ts, value, ''
+                        FROM latest_static_gauges
+                        WHERE node_id = ? AND metric IN ({static_placeholders})
+                        ON CONFLICT(node_id, metric) DO UPDATE
+                        SET ts = excluded.ts, value = excluded.value, target_fp = excluded.target_fp
+                        WHERE excluded.ts > latest_static_gauges.ts
+                        """,
+                        (local_node_id, nid, *static_sorted),
+                    )
+                    if nid in remote_set:
+                        await self._writer.execute(
+                            f"""
+                            INSERT OR IGNORE INTO metric_samples (node_id, metric, ts, value)
+                            SELECT ?, metric, ts, value
+                            FROM metric_samples
+                            WHERE node_id = ? AND metric IN ({dynamic_placeholders})
+                            """,
+                            (local_node_id, nid, *dynamic_sorted),
+                        )
+                        await self._writer.execute(
+                            f"DELETE FROM latest_static_gauges WHERE node_id = ? AND metric IN ({static_placeholders})",
+                            (nid, *static_sorted),
+                        )
+                        await self._writer.execute(
+                            f"DELETE FROM metric_samples WHERE node_id = ? AND metric IN ({dynamic_placeholders})",
+                            (nid, *dynamic_sorted),
+                        )
+                    else:
+                        await self._writer.execute(
+                            f"""
+                            INSERT OR IGNORE INTO metric_samples (node_id, metric, ts, value)
+                            SELECT ?, metric, ts, value
+                            FROM metric_samples
+                            WHERE node_id = ? AND metric IN ({non_remote_dynamic_placeholders})
+                            """,
+                            (local_node_id, nid, *non_remote_dynamic_sorted),
+                        )
+                        await self._writer.execute("DELETE FROM latest_static_gauges WHERE node_id = ?", (nid,))
+                        await self._writer.execute("DELETE FROM metric_samples WHERE node_id = ?", (nid,))
+
+            if incoming_for_dest:
+                merged_sources: list[tuple[float, int, int, _StoredSpecRow]] = [
+                    *((r.recorded_at, 0, r.orig_revision, r) for r in dest_rows),
+                    *((r.recorded_at, 1, r.orig_revision, r) for r in incoming_for_dest),
+                ]
+                merged_sources.sort(key=lambda item: (item[0], item[1], item[2]))
+                ordered_dest = [item[3] for item in merged_sources]
+                rebuilt_dest = _rebuild_spec_chain(local_node_id, ordered_dest)
+                await self._writer.execute("DELETE FROM node_specs_history WHERE node_id = ?", (local_node_id,))
+                await self._writer.executemany(
+                    """
+                    INSERT INTO node_specs_history (
+                        node_id, revision, spec_hash, recorded_at, specs_json, canonical_json, changes_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rebuilt_dest,
+                )
+                max_dest_ts = max(r.recorded_at for r in ordered_dest)
+                await self._writer.execute(
+                    """
+                    INSERT INTO node_specs_watermarks (node_id, last_observed_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(node_id) DO UPDATE
+                    SET last_observed_at = MAX(last_observed_at, excluded.last_observed_at)
+                    """,
+                    (local_node_id, max_dest_ts),
+                )
+
+        return moved_revs
 
     async def list_node_specs(
         self,
