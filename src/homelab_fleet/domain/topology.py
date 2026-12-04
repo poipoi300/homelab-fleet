@@ -1202,6 +1202,17 @@ class HttpUpstreamEdgeData(BaseModel):
 
     kind: Literal["http_upstream"] = "http_upstream"
     hostname: str = Field(min_length=1)
+    entrypoint: Literal["https", "lan_http"] = Field(
+        default="https",
+        json_schema_extra=ui(
+            widget="select",
+            help=(
+                "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, "
+                "served only to clients from private address ranges such as the LAN or WireGuard (for example "
+                "`.box` names); keep that port closed to the WAN, since NAT can make outside clients look private."
+            ),
+        ),
+    )
     upstream_port: int = Field(ge=1, le=65535)
     tls_upstream: bool = False
     websocket: bool = False

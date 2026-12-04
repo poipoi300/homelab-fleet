@@ -1218,6 +1218,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -3732,6 +3745,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -6161,6 +6187,19 @@
                   "default": true,
                   "title": "Auth Required",
                   "type": "boolean"
+                },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
                 },
                 "hostname": {
                   "minLength": 1,
@@ -8641,6 +8680,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -11090,6 +11142,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -13496,6 +13561,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -15019,6 +15097,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -16390,6 +16481,19 @@
                   "default": true,
                   "title": "Auth Required",
                   "type": "boolean"
+                },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
                 },
                 "hostname": {
                   "minLength": 1,
@@ -20712,6 +20816,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -23254,6 +23371,19 @@
               "default": true,
               "title": "Auth Required",
               "type": "boolean"
+            },
+            "entrypoint": {
+              "default": "https",
+              "enum": [
+                "https",
+                "lan_http"
+              ],
+              "title": "Entrypoint",
+              "type": "string",
+              "x-ui": {
+                "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                "widget": "select"
+              }
             },
             "hostname": {
               "minLength": 1,
@@ -27773,6 +27903,19 @@
                   "title": "Auth Required",
                   "type": "boolean"
                 },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
+                },
                 "hostname": {
                   "minLength": 1,
                   "title": "Hostname",
@@ -30248,6 +30391,19 @@
                   "default": true,
                   "title": "Auth Required",
                   "type": "boolean"
+                },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
                 },
                 "hostname": {
                   "minLength": 1,
@@ -36545,6 +36701,19 @@
                   "default": true,
                   "title": "Auth Required",
                   "type": "boolean"
+                },
+                "entrypoint": {
+                  "default": "https",
+                  "enum": [
+                    "https",
+                    "lan_http"
+                  ],
+                  "title": "Entrypoint",
+                  "type": "string",
+                  "x-ui": {
+                    "help": "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, served only to clients from private address ranges such as the LAN or WireGuard (for example `.box` names); keep that port closed to the WAN, since NAT can make outside clients look private.",
+                    "widget": "select"
+                  }
                 },
                 "hostname": {
                   "minLength": 1,

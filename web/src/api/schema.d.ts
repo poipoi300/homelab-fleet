@@ -2176,6 +2176,12 @@ export interface components {
              * @default true
              */
             auth_required: boolean;
+            /**
+             * Entrypoint
+             * @default https
+             * @enum {string}
+             */
+            entrypoint: "https" | "lan_http";
             /** Hostname */
             hostname: string;
             /**
