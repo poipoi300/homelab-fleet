@@ -813,21 +813,22 @@ def test_usb_bundle_sanitizes_hardware_allowlist_and_validates_zfs_pools() -> No
 def test_cidata_mount_script_unescapes_proc_mounts_octal_sequences(tmp_path: Path, bash: str) -> None:
     from homelab_fleet.domain.provisioning import _cidata_copy_script
 
-    fake_mounts = tmp_path / "mounts"
-    fake_mounts.write_bytes(b"/dev/sdb1 /mnt/ci\\040data\\011tab\\134dir vfat ro 0 0\n")
     script = _cidata_copy_script("/target")
     assert "\\040" in script and "\\011" in script and "\\134" in script
-    # Execute the exact awk extraction from `_cidata_copy_script` against `fake_mounts`
     start = script.index("awk -v d=")
     end = script.index(" /proc/mounts", start)
-    awk_out = subprocess.run(
-        [bash, "--posix", "-c", f'REAL_DEV=/dev/sdb1; {script[start:end]} "$1"', "cidata-test", fake_mounts.as_posix()],
-        check=True,
+    # A script file preserves the awk backslashes through Windows argument processing.
+    probe = tmp_path / "cidata.sh"
+    probe.write_bytes(f"REAL_DEV=/dev/sdb1\n{script[start:end]}\n".encode())
+    result = subprocess.run(
+        [bash, "--posix", probe.as_posix()],
+        input=b"/dev/sdb1 /mnt/ci\\040data\\011tab\\134dir vfat ro 0 0\n",
+        check=False,
         capture_output=True,
-        text=True,
-    ).stdout
-    assert awk_out == "/mnt/ci data\ttab\\dirX"
-    assert awk_out.removesuffix("X") == "/mnt/ci data\ttab\\dir"
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout == b"/mnt/ci data\ttab\\dirX"
+    assert result.stdout.removesuffix(b"X") == b"/mnt/ci data\ttab\\dir"
 
 
 def test_typed_node_config_precedence_in_planner_and_debian_usb_bundles() -> None:
