@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
+
 import pytest
 from pydantic import ValidationError
 
+from homelab_fleet.core.paths import scrub_path
 from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, resolve_profile
 from homelab_fleet.domain.provisioning import (
     BundleRequest,
@@ -25,6 +28,19 @@ from homelab_fleet.domain.ui import ui, with_hints
 
 DUMMY_SHA = "a" * 64
 DUMMY_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestsOnly operator@test"
+
+
+@pytest.mark.parametrize("root", [PurePosixPath("/fleet"), PureWindowsPath("C:/fleet")])
+def test_path_redaction_handles_secret_values_across_components(root: PurePath) -> None:
+    manifest = "forge.project.toml"
+    marker = "example-fixture-secret"
+    clean = root / "ordinary" / manifest
+    assert scrub_path(clean) == clean.as_posix()
+
+    for raw in (root / "pass=" / marker / manifest, root / f"pass={marker}" / manifest):
+        redacted = scrub_path(raw)
+        assert marker not in redacted
+        assert "[REDACTED]" in redacted
 
 
 def test_secret_ref_inline_secret_rejection_and_real_redaction() -> None:

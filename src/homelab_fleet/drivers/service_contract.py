@@ -11,7 +11,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_violation, scrub_secrets_in_text
+from homelab_fleet.core.paths import scrub_path
+from homelab_fleet.domain.secrets import assert_no_inline_secrets
 from homelab_fleet.domain.service_contract import (
     ServiceDescriptorDocument,
     canonical_descriptor_hash,
@@ -36,15 +37,6 @@ class LoadedServiceContract(BaseModel):
         return f"LoadedServiceContract(id={self.descriptor.id!r}, sha256={self.descriptor_sha256[:12]}...)"
 
 
-def _sanitize_path(path: Path) -> str:
-    parts = [part if find_secret_violation(part) is None else "[REDACTED]" for part in path.parts]
-    joined = str(Path(*parts)) if parts else str(path)
-    if find_secret_violation(joined) is None:
-        return joined
-    scrubbed = scrub_secrets_in_text(joined)
-    return scrubbed if find_secret_violation(scrubbed) is None else "[REDACTED]"
-
-
 def _relative_display_path(path: Path, resolved_root: Path) -> str:
     """Render a root-relative descriptor label (never leaking absolute host paths like `/home/...`)."""
     try:
@@ -52,7 +44,7 @@ def _relative_display_path(path: Path, resolved_root: Path) -> str:
         display = f"{resolved_root.name}/{rel.as_posix()}"
     except (OSError, ValueError):
         display = path.name or SERVICE_CONTRACT_FILENAME
-    return _sanitize_path(Path(display))
+    return scrub_path(Path(display))
 
 
 def _check_safe_descriptor_file(
@@ -164,7 +156,7 @@ def discover_service_contracts(
                 continue
         except OSError as error:
             if warnings is not None:
-                root_label = _sanitize_path(Path(root.name or "scan-root"))
+                root_label = scrub_path(Path(root.name or "scan-root"))
                 warnings.append(f"skipped unreadable contract root {root_label}: {type(error).__name__}")
             continue
         resolved_root = root.resolve()

@@ -20,7 +20,8 @@ from typing import Any, Literal
 import psutil
 from pydantic import BaseModel, JsonValue
 
-from homelab_fleet.domain.secrets import find_secret_violation, redact_sensitive, scrub_secrets_in_text
+from homelab_fleet.core.paths import scrub_path as _sanitize_source_path
+from homelab_fleet.domain.secrets import find_secret_violation, redact_sensitive
 from homelab_fleet.domain.topology import (
     NODE_SOCKETS,
     AppServiceConfig,
@@ -528,18 +529,6 @@ def _safe_id_part(raw: str) -> str:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
         return f"redacted-{digest}"
     return raw
-
-
-def _sanitize_source_path(path: Path) -> str:
-    """Redact any single or cross-component filesystem path segment that matches secret-shaped material."""
-    parts = [part if find_secret_violation(part) is None else "[REDACTED]" for part in path.parts]
-    joined = str(Path(*parts)) if parts else str(path)
-    if find_secret_violation(joined) is None:
-        return joined
-    scrubbed = scrub_secrets_in_text(joined)
-    if find_secret_violation(scrubbed) is None:
-        return scrubbed
-    return f"[REDACTED]/{path.name}" if path.name and find_secret_violation(path.name) is None else "[REDACTED]"
 
 
 def _slugify(raw: str) -> str:
