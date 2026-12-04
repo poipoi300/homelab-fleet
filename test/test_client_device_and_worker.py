@@ -247,7 +247,7 @@ def test_truenas_worker_vm_and_t3_environment_plan_and_arcus_bootstrap() -> None
         expected_kind="linux_host",
     )
     req = BundleRequest(ssh_authorized_keys=[DUMMY_PUBKEY], arcus_sha256=DUMMY_SHA)
-    assert req.arcus_version == "v0.14.0"
+    assert req.arcus_version == "v0.21.0"
     ticket = EnrollmentTicket(
         token_id="enr-worker-r1c1",
         node_id="worker-r1-c1",

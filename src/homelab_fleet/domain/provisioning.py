@@ -124,7 +124,7 @@ class BundleRequest(BaseModel):
     dns_ip: str = "192.168.2.3"
     prefix_length: int = Field(default=24, ge=8, le=30)
     ssh_authorized_keys: list[str] = Field(min_length=1)
-    arcus_version: str = Field(default="v0.14.0")
+    arcus_version: str = Field(default="v0.21.0")
     arcus_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     dotfiles_repo_url: str = "https://github.com/poipoi300/dotfiles.git"
 
@@ -141,7 +141,7 @@ class BundleRequest(BaseModel):
     @classmethod
     def _check_version(cls, value: str) -> str:
         if not _SEMVER_TAG_RE.fullmatch(value):
-            raise ValueError("arcus_version must be a pinned semver tag like 'v0.14.0' (never 'latest')")
+            raise ValueError("arcus_version must be a pinned semver tag like 'v0.21.0' (never 'latest')")
         return value
 
     @field_validator("dotfiles_repo_url")

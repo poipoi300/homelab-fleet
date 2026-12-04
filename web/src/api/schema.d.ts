@@ -1405,7 +1405,7 @@ export interface components {
             arcus_sha256: string;
             /**
              * Arcus Version
-             * @default v0.14.0
+             * @default v0.21.0
              */
             arcus_version: string;
             /**

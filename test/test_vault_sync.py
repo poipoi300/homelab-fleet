@@ -106,7 +106,7 @@ def test_vault_sync_usb_bundle_emits_manifest_and_installs_it() -> None:
     )
     req = BundleRequest(
         ssh_authorized_keys=[DUMMY_PUBKEY],
-        arcus_version="v0.14.0",
+        arcus_version="v0.21.0",
         arcus_sha256=DUMMY_SHA,
     )
     ticket = EnrollmentTicket(
