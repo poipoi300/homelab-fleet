@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -60,8 +62,79 @@ def _policy_sort_key(item: tuple[str, AuthPolicyEdgeData]) -> tuple[int, int, in
     return (-tier, -depth, -length, 0 if pol.policy == "bypass" else 1, pol.domain_pattern.lower(), eid)
 
 
-def render_caddy_config(node: FleetNode, graph: TopologyGraph) -> dict[str, JsonValue]:
-    """Deterministically compile Caddy Admin JSON config from `http_upstream` and `auth_policy` edges."""
+CADDY_MANAGED_SERVER_PREFIX = "homelab_fleet_"
+CADDY_MANAGED_ROUTE_ID_PREFIX = "homelab-fleet:"
+_CADDY_SERVER_NAMES: dict[str, str] = {"https": "homelab_fleet_https", "lan_http": "homelab_fleet_lan_http"}
+# Identity headers Authelia sets; clients must never be able to supply them to an upstream.
+_IDENTITY_HEADERS = ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"]
+# Caddy's `private_ranges` shorthand, which its JSON `remote_ip` matcher does not accept unexpanded.
+_PRIVATE_RANGES = ["192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8", "127.0.0.0/8", "fd00::/8", "::1"]
+_UNMANAGED_PREVIEW_LIMIT = 5
+
+
+def _forward_auth_handler(authelia_addr: str) -> JsonValue:
+    """Authelia check in the JSON shape `caddy adapt` emits for the Caddyfile `forward_auth` directive.
+
+    A 2xx answer copies each non-empty `Remote-*` header from Authelia onto the request and lets the chain continue
+    to the upstream; any other answer (a login redirect or 401) is sent to the client as is.
+    """
+    copy_routes: list[JsonValue] = [{"handle": [{"handler": "vars"}]}]
+    for header in _IDENTITY_HEADERS:
+        placeholder = f"{{http.reverse_proxy.header.{header}}}"
+        copy_routes.append(
+            {
+                "handle": [{"handler": "headers", "request": {"set": {header: [placeholder]}}}],
+                "match": [{"not": [{"vars": {placeholder: [""]}}]}],
+            }
+        )
+    return {
+        "handler": "reverse_proxy",
+        "upstreams": [{"dial": authelia_addr}],
+        "rewrite": {"method": "GET", "uri": "/api/authz/forward-auth"},
+        "headers": {
+            "request": {
+                "set": {"X-Forwarded-Method": ["{http.request.method}"], "X-Forwarded-Uri": ["{http.request.uri}"]}
+            }
+        },
+        "handle_response": [{"match": {"status_code": [2]}, "routes": copy_routes}],
+    }
+
+
+def _caddy_route(edge_id: str, data: HttpUpstreamEdgeData, dial: str, authelia_addr: str | None) -> JsonValue:
+    handlers: list[JsonValue] = [{"handler": "headers", "request": {"delete": list(_IDENTITY_HEADERS)}}]
+    if authelia_addr is not None:
+        handlers.append({"handler": "subroute", "routes": [{"handle": [_forward_auth_handler(authelia_addr)]}]})
+    handlers.append(
+        {
+            "handler": "reverse_proxy",
+            "upstreams": [{"dial": dial}],
+            "transport": {"protocol": "http", **({"tls": {}} if data.tls_upstream else {})},
+        }
+    )
+    matcher: dict[str, JsonValue] = {"host": [data.hostname]}
+    if data.entrypoint == "lan_http":
+        matcher["remote_ip"] = {"ranges": list(_PRIVATE_RANGES)}
+    return {
+        "@id": f"{CADDY_MANAGED_ROUTE_ID_PREFIX}{edge_id}",
+        "match": [matcher],
+        "handle": handlers,
+        "terminal": True,
+    }
+
+
+def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, JsonValue]:
+    """Compile the homelab-fleet-owned Caddy servers from `http_upstream` and `auth_policy` edges.
+
+    `https` routes land on a TLS server on the proxy's HTTPS port and `lan_http` routes on a plain-HTTP server on its
+    HTTP port, mirroring a Caddyfile's `https://` and `http://` site blocks. `lan_http` routes match only clients
+    from private ranges (LAN, WireGuard), and TLS and plain HTTP are set explicitly so non-default ports behave the
+    same as 443 and 80. A server is emitted only when it has routes, so an instance never binds a port homelab-fleet
+    has nothing to serve on. Every route carries an `@id` under `CADDY_MANAGED_ROUTE_ID_PREFIX` so ownership can be
+    checked on the live instance.
+
+    Raises:
+        DriverError: A route requires authentication but the graph has no live Authelia node to enforce it.
+    """
     assert isinstance(node.config, CaddyProxyConfig)
     node_map = graph.node_map()
     authelia_node = next(
@@ -84,7 +157,7 @@ def render_caddy_config(node: FleetNode, graph: TopologyGraph) -> dict[str, Json
         key=_policy_sort_key,
     )
 
-    routes: list[JsonValue] = []
+    routes_by_entrypoint: dict[str, list[JsonValue]] = {name: [] for name in _CADDY_SERVER_NAMES}
     for edge in sorted(graph.edges, key=lambda e: e.id):
         if edge.source_node != node.id or not isinstance(edge.data, HttpUpstreamEdgeData):
             continue
@@ -99,52 +172,125 @@ def render_caddy_config(node: FleetNode, graph: TopologyGraph) -> dict[str, Json
             None,
         )
         bypass = (not edge.data.auth_required) or (matched_policy is not None and matched_policy.policy == "bypass")
-        handlers: list[JsonValue] = []
-        if not bypass and authelia_node is not None:
-            handlers.append(
-                {
-                    "handler": "subroute",
-                    "routes": [
-                        {
-                            "handle": [
-                                {
-                                    "handler": "reverse_proxy",
-                                    "upstreams": [{"dial": authelia_addr}],
-                                    "rewrite": {"uri": "/api/authz/forward-auth"},
-                                    "copy_headers": ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"],
-                                }
-                            ]
-                        }
-                    ],
-                }
+        if not bypass and authelia_node is None:
+            raise DriverError(
+                f"Caddy route {edge.data.hostname!r} requires authentication but no live Authelia node enforces it"
             )
-        handlers.append(
-            {
-                "handler": "reverse_proxy",
-                "upstreams": [{"dial": dial}],
-                "transport": {"protocol": "http", **({"tls": {}} if edge.data.tls_upstream else {})},
-            }
-        )
-        routes.append(
-            {
-                "match": [{"host": [edge.data.hostname]}],
-                "handle": handlers,
-                "terminal": True,
-            }
-        )
+        forward_auth = None if bypass else authelia_addr
+        routes_by_entrypoint[edge.data.entrypoint].append(_caddy_route(edge.id, edge.data, dial, forward_auth))
 
-    return {
-        "apps": {
-            "http": {
-                "servers": {
-                    "homelab_https": {
-                        "listen": [":443"],
-                        "routes": routes,
-                    }
-                }
-            }
+    servers: dict[str, JsonValue] = {}
+    if routes_by_entrypoint["https"]:
+        servers[_CADDY_SERVER_NAMES["https"]] = {
+            "listen": [f":{node.config.https_port}"],
+            "routes": routes_by_entrypoint["https"],
+            "tls_connection_policies": [{}],
         }
-    }
+    if routes_by_entrypoint["lan_http"]:
+        servers[_CADDY_SERVER_NAMES["lan_http"]] = {
+            "listen": [f":{node.config.http_port}"],
+            "routes": routes_by_entrypoint["lan_http"],
+            "automatic_https": {"disable": True},
+        }
+    return servers
+
+
+def render_caddy_config(node: FleetNode, graph: TopologyGraph) -> dict[str, JsonValue]:
+    """Deterministically compile the Caddy Admin JSON config a fresh instance would run for `node`."""
+    return merge_managed_caddy_servers({}, render_caddy_servers(node, graph))
+
+
+def _route_hosts(route: JsonValue) -> list[str]:
+    matchers = route.get("match") if isinstance(route, dict) else None
+    if not isinstance(matchers, list):
+        return []
+    hosts: list[str] = []
+    for matcher in matchers:
+        names = matcher.get("host") if isinstance(matcher, dict) else None
+        if isinstance(names, list):
+            hosts.extend(name for name in names if isinstance(name, str))
+    return hosts
+
+
+def _is_managed_route(route: JsonValue) -> bool:
+    route_id = route.get("@id") if isinstance(route, dict) else None
+    return isinstance(route_id, str) and route_id.startswith(CADDY_MANAGED_ROUTE_ID_PREFIX)
+
+
+def _describe_unmanaged(server_name: str, routes: list[JsonValue]) -> str:
+    hosts = sorted({host for route in routes for host in _route_hosts(route)})
+    return f"server {server_name!r} ({', '.join(hosts) if hosts else f'{len(routes)} route(s) without host matcher'})"
+
+
+def partition_caddy_config(doc: JsonValue) -> tuple[dict[str, JsonValue], list[str]]:
+    """Split a live Caddy config into homelab-fleet-owned servers and descriptions of everything it does not own.
+
+    A server is owned when its name starts with `CADDY_MANAGED_SERVER_PREFIX`; any route inside it without a managed
+    `@id` (for example one added by hand through the Admin API) is reported as unmanaged. Non-HTTP apps and top-level
+    settings (`admin`, `logging`, `storage`) are neither owned nor sites, so they are not reported.
+    """
+    if doc is None:
+        return {}, []
+    if not isinstance(doc, dict):
+        return {}, ["non-object config document"]
+    apps = doc.get("apps", {})
+    http_app = apps.get("http", {}) if isinstance(apps, dict) else None
+    servers = http_app.get("servers", {}) if isinstance(http_app, dict) else None
+    if not isinstance(servers, dict):
+        return {}, ["unparseable apps.http.servers"]
+    managed: dict[str, JsonValue] = {}
+    unmanaged: list[str] = []
+    for name, server in sorted(servers.items()):
+        raw_routes = server.get("routes", []) if isinstance(server, dict) else None
+        routes: list[JsonValue] = raw_routes if isinstance(raw_routes, list) else []
+        if not name.startswith(CADDY_MANAGED_SERVER_PREFIX) or not isinstance(raw_routes, list):
+            unmanaged.append(_describe_unmanaged(name, routes))
+            continue
+        foreign = [route for route in routes if not _is_managed_route(route)]
+        if foreign:
+            unmanaged.append(_describe_unmanaged(name, foreign))
+        managed[name] = server
+    return managed, unmanaged
+
+
+def merge_managed_caddy_servers(live: JsonValue, managed: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """Return `live` with its homelab-fleet-owned servers replaced by `managed`, leaving everything else intact."""
+    doc: dict[str, JsonValue] = copy.deepcopy(live) if isinstance(live, dict) else {}
+    apps = doc.get("apps")
+    apps = apps if isinstance(apps, dict) else {}
+    http_app = apps.get("http")
+    http_app = http_app if isinstance(http_app, dict) else {}
+    servers = http_app.get("servers")
+    servers = servers if isinstance(servers, dict) else {}
+    kept = {name: srv for name, srv in servers.items() if not name.startswith(CADDY_MANAGED_SERVER_PREFIX)}
+    owned = {name: managed[name] for name in sorted(managed) if name.startswith(CADDY_MANAGED_SERVER_PREFIX)}
+    http_app["servers"] = {**kept, **owned}
+    apps["http"] = http_app
+    doc["apps"] = apps
+    return doc
+
+
+async def _read_caddy_config(client: httpx.AsyncClient, base: str) -> tuple[JsonValue, str]:
+    """GET the whole live config and its `Etag`, which later writes send back as `If-Match`."""
+    resp = await client.get(f"{base}/config/")
+    if resp.status_code >= 400:
+        raise DriverError(f"Caddy GET /config/ failed (HTTP {resp.status_code})")
+    etag = resp.headers.get("Etag")
+    if not etag:
+        raise DriverError(
+            "Caddy GET /config/ returned no Etag, so writes cannot be guarded with If-Match; check that nothing in "
+            "front of the Admin API strips response headers"
+        )
+    doc: JsonValue = resp.json()
+    return doc, etag
+
+
+async def _write_caddy_config(client: httpx.AsyncClient, base: str, doc: JsonValue, etag: str) -> None:
+    resp = await client.post(f"{base}/config/", json=doc, headers={"If-Match": etag})
+    if resp.status_code == 412:
+        raise DriverError("Caddy config changed during the write (HTTP 412); re-run the plan", retryable=True)
+    if resp.status_code >= 400:
+        raise DriverError(f"Caddy POST /config/ failed (HTTP {resp.status_code})")
 
 
 def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str:
@@ -175,7 +321,13 @@ def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str
 
 
 class CaddyDriver:
-    """Caddy Admin API driver with exact JSON snapshot and atomic `/load` rollback."""
+    """Caddy Admin API driver that owns only its `homelab_fleet_*` servers and refuses to overwrite anything else.
+
+    Writes go through `POST /config/` guarded by `If-Match` and carry every setting and app outside the managed
+    servers over verbatim. They are refused while the instance serves sites homelab-fleet does not manage (a
+    Caddyfile-managed host, for example): its servers would collide with those sites' listeners, and a Caddyfile reload
+    would discard the write anyway.
+    """
 
     node_kinds: tuple[NodeKind, ...] = ("caddy_proxy",)
     supports_apply: bool = True
@@ -202,13 +354,15 @@ class CaddyDriver:
                     for srv in servers.values()
                     if isinstance(srv, dict) and isinstance(srv.get("routes"), list)
                 )
+                _managed, unmanaged = partition_caddy_config(doc)
+                blocked = f"; live apply blocked by {len(unmanaged)} unmanaged site group(s)" if unmanaged else ""
                 return NodeObservation(
                     node_id=node.id,
                     status="online",
                     observed_at=now,
-                    detail=f"Caddy Admin API online ({route_count} routes)",
+                    detail=f"Caddy Admin API online ({route_count} routes{blocked})",
                     listening_ports=[node.config.http_port, node.config.https_port],
-                    metrics={"routes": route_count},
+                    metrics={"routes": route_count, "unmanaged_site_groups": len(unmanaged)},
                 )
         except (httpx.HTTPError, ValueError) as error:
             return NodeObservation(
@@ -219,19 +373,17 @@ class CaddyDriver:
             )
 
     async def snapshot(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> ApplySnapshot:
+        """Capture only the homelab-fleet-owned servers; rollback never needs, or touches, anything else."""
         if not isinstance(node.config, CaddyProxyConfig):
             raise DriverError(f"CaddyDriver cannot snapshot node kind {node.kind!r}")
         base = _caddy_admin_url(node, graph)
         try:
             async with ctx.http_client() as client:
-                resp = await client.get(f"{base}/config/")
-                if resp.status_code >= 400:
-                    raise DriverError(f"Caddy snapshot GET /config/ failed (HTTP {resp.status_code})")
-                doc = resp.json()
+                doc, _etag = await _read_caddy_config(client, base)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy snapshot failed: {type(error).__name__}", retryable=True) from error
-        payload: dict[str, JsonValue] = {"config": doc if isinstance(doc, dict) else {}}
-        return ApplySnapshot(node_id=node.id, driver_kind="caddy_proxy", payload=payload)
+        managed, _unmanaged = partition_caddy_config(doc)
+        return ApplySnapshot(node_id=node.id, driver_kind="caddy_proxy", payload={"managed_servers": managed})
 
     async def apply_step(
         self,
@@ -249,21 +401,42 @@ class CaddyDriver:
                 status="skipped",
                 detail="Caddy node absent in after_graph",
             )
-        rendered = render_caddy_config(node, after_graph)
+        rendered = render_caddy_servers(node, after_graph)
         base = _caddy_admin_url(node, after_graph)
         try:
             async with ctx.http_client() as client:
-                resp = await client.post(f"{base}/load", json=rendered)
-                if resp.status_code >= 400:
-                    raise DriverError(f"Caddy POST /load failed (HTTP {resp.status_code})")
-        except httpx.HTTPError as error:
+                live, etag = await _read_caddy_config(client, base)
+                _managed, unmanaged = partition_caddy_config(live)
+                if unmanaged:
+                    preview = "; ".join(unmanaged[:_UNMANAGED_PREVIEW_LIMIT])
+                    more = len(unmanaged) - _UNMANAGED_PREVIEW_LIMIT
+                    raise DriverError(
+                        f"Refusing to write Caddy config on {node.id}: it serves sites homelab-fleet does not manage "
+                        f"({preview}{f'; +{more} more' if more > 0 else ''}). The instance is likely "
+                        "Caddyfile-managed: homelab-fleet's servers would collide with those sites' listeners, and "
+                        "the next Caddyfile reload would discard any change made through the Admin API. Keep "
+                        "changing it through its Caddyfile, or model every site as an http_upstream edge and run "
+                        "Caddy from its Admin API config (no Caddyfile) before applying."
+                    )
+                desired = merge_managed_caddy_servers(live, rendered)
+                if desired == live:
+                    return StepOutcome(
+                        step_id=step.step_id,
+                        node_id=node.id,
+                        status="ok",
+                        detail="Caddy managed servers already match the desired config",
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                    )
+                await _write_caddy_config(client, base, desired, etag)
+        except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
             status="ok",
-            detail="Loaded deterministic Caddy JSON config via Admin API",
+            detail=f"Wrote {len(rendered)} homelab-fleet Caddy server(s) via Admin API",
             duration_ms=int((time.perf_counter() - started) * 1000),
+            changes=sorted(rendered),
         )
 
     async def rollback_step(
@@ -273,6 +446,7 @@ class CaddyDriver:
         before_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome:
+        """Restore the snapshot's managed servers (none for a node that was not live) and leave all else as it is."""
         started = time.perf_counter()
         node = before_graph.node_map().get(snapshot.node_id)
         if node is None or not isinstance(node.config, CaddyProxyConfig):
@@ -282,20 +456,21 @@ class CaddyDriver:
                 status="skipped",
                 detail="Caddy node absent in before_graph",
             )
-        prior_cfg = snapshot.payload.get("config", {})
+        prior = snapshot.payload.get("managed_servers", {})
+        if not isinstance(prior, dict):
+            raise DriverError("Caddy rollback snapshot has no managed_servers object")
         base = _caddy_admin_url(node, before_graph)
         try:
             async with ctx.http_client() as client:
-                resp = await client.post(f"{base}/load", json=prior_cfg)
-                if resp.status_code >= 400:
-                    raise DriverError(f"Caddy rollback POST /load failed (HTTP {resp.status_code})")
-        except httpx.HTTPError as error:
+                live, etag = await _read_caddy_config(client, base)
+                await _write_caddy_config(client, base, merge_managed_caddy_servers(live, prior), etag)
+        except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy rollback failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
             status="rolled_back",
-            detail="Restored prior Caddy Admin JSON config",
+            detail="Restored prior homelab-fleet Caddy servers",
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
