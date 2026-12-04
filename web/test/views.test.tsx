@@ -1286,8 +1286,8 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     const nodeSelect = screen.getByLabelText("Node for blade-truenas-scale provenance");
     fireEvent.change(nodeSelect, { target: { value: "truenas-r1-c2" } });
     fireEvent.click(screen.getByRole("button", { name: "Inspect provenance" }));
-    await waitFor(() => expect(resolvedCalls[0]?.nodeId).toBe("truenas-r1-c2"));
-    expect(screen.getByText(/\(truenas-r1-c2\)/)).toBeTruthy();
+    expect(await screen.findByText(/\(truenas-r1-c2\)/)).toBeTruthy();
+    expect(resolvedCalls[0]?.nodeId).toBe("truenas-r1-c2");
     expect(screen.getByText("default:schema").parentElement?.className).toContain(
       "--fleet-neutral",
     );
