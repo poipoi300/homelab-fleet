@@ -82,7 +82,9 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
         base, Draft(draft_id="strand-pc", title="Unplug PC", base_revision=1, created_at=1.0, graph=no_pc_eth)
     )
     assert pc_strand.blocked is True
-    assert any(diag.code == "CONTROL_PLANE_STRANDED" and "workstation-1" in diag.node_ids for diag in pc_strand.diagnostics)
+    assert any(
+        diag.code == "CONTROL_PLANE_STRANDED" and "workstation-1" in diag.node_ids for diag in pc_strand.diagnostics
+    )
 
     # Dedicated IPMI BMC without Ethernet edge -> CONTROL_PLANE_STRANDED even though manages_bmc exists!
     dedicated_bmc_nodes = [
@@ -270,7 +272,8 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
 
     # Split-brain multi-hub partition: unplugging brain-1 AND promoting workstation-1 to hub MUST still strand!
     split_nodes = [
-        node.model_copy(update={"control_plane_role": "hub"}) if node.id == "workstation-1" else node for node in base.nodes
+        node.model_copy(update={"control_plane_role": "hub"}) if node.id == "workstation-1" else node
+        for node in base.nodes
     ]
     split_graph = TopologyGraph(
         racks=base.racks,

@@ -211,7 +211,9 @@ def test_cloudflare_schema_preflight_and_seed_public_urls() -> None:
         source_socket="routes",
         target_node="bitwarden-app",
         target_socket="cloudflare-in",
-        data=CloudflareRouteEdgeData(hostname="vault.homelab.example", record_type="CNAME", target="home.homelab.example"),
+        data=CloudflareRouteEdgeData(
+            hostname="vault.homelab.example", record_type="CNAME", target="home.homelab.example"
+        ),
     )
     cf_node_2 = cf_node.model_copy(update={"id": "cf-edge-2"})
     cross_edge_dup = TopologyEdge(
@@ -220,7 +222,9 @@ def test_cloudflare_schema_preflight_and_seed_public_urls() -> None:
         source_socket="routes",
         target_node="wireguard-1",
         target_socket="cloudflare-in",
-        data=CloudflareRouteEdgeData(hostname="vpn.homelab.example", record_type="A", target="93.184.216.34", proxied=False),
+        data=CloudflareRouteEdgeData(
+            hostname="vpn.homelab.example", record_type="A", target="93.184.216.34", proxied=False
+        ),
     )
     err_plan = build_plan(
         ok_graph,

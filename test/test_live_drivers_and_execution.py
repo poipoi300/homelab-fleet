@@ -1467,7 +1467,10 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
         edges=graph.edges,
     )
     local_fail_cmd_ctx = DriverContext(
-        cmd=fail_cmd_ctx.cmd, local_host_node_id="workstation-1", observed_hostname="workstation-1.home.arpa", user_bus_available=True
+        cmd=fail_cmd_ctx.cmd,
+        local_host_node_id="workstation-1",
+        observed_hostname="workstation-1.home.arpa",
+        user_bus_available=True,
     )
     with pytest.raises(DriverError, match="exited 1"):
         await app_drv.apply_step(
@@ -2162,7 +2165,9 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         assert by_id3["forge-dashboard-app"].status == "online" and by_id3["forge-dashboard-app"].drift is True
 
         # Additional DashboardService status branches (local/direct/infra states)
-        dash._on_observation(NodeObservation(node_id="workstation-1", status="online", observed_at=3.0, listening_ports=[]))
+        dash._on_observation(
+            NodeObservation(node_id="workstation-1", status="online", observed_at=3.0, listening_ports=[])
+        )
         dash._on_observation(NodeObservation(node_id="sillytavern-app", status="degraded", observed_at=3.0))
         assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
         dash._on_observation(NodeObservation(node_id="sillytavern-app", status="offline", observed_at=3.1))
@@ -2840,7 +2845,9 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
     live_runner = _RecordingCommandRunner()
     rt = build_runtime(
         DataPaths(tmp_path / "step2-s5"),
-        driver_context=DriverContext(cmd=live_runner, observed_hostname="workstation-1.home.arpa", user_bus_available=True),
+        driver_context=DriverContext(
+            cmd=live_runner, observed_hostname="workstation-1.home.arpa", user_bus_available=True
+        ),
     )
     await rt.start()
     try:

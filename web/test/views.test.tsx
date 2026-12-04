@@ -2964,7 +2964,9 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(cfFigure.querySelector("polyline")).toBeTruthy();
 
     // Pointer + keyboard slider inspection exposed in accessibility tree (R6 + R11)
-    const overlay = screen.getByRole("slider", { name: "Inspect CPU Usage samples on workstation-1" });
+    const overlay = screen.getByRole("slider", {
+      name: "Inspect CPU Usage samples on workstation-1",
+    });
     expect(overlay.getAttribute("aria-valuetext")).toContain("34.2%");
     fireEvent.pointerDown(overlay, { clientX: 0 });
     fireEvent.pointerMove(overlay, { clientX: 0 });

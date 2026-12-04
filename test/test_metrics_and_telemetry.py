@@ -651,7 +651,9 @@ async def test_specs_reliability_cancellation_monotonic_exact_capacity_and_safe_
         # R1: Cancel a spec write while blocked on an external SQLite write lock -> subsequent writes still succeed!
         locker = sqlite3.connect(db_path, isolation_level=None)
         locker.execute("BEGIN IMMEDIATE")
-        blocked = asyncio.create_task(mdb.record_spec_snapshot("workstation-1", {"os": "Arch Linux"}, recorded_at=1000.0))
+        blocked = asyncio.create_task(
+            mdb.record_spec_snapshot("workstation-1", {"os": "Arch Linux"}, recorded_at=1000.0)
+        )
         await asyncio.sleep(0.05)
         blocked.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1437,7 +1439,9 @@ async def test_stale_default_boot_preserves_real_node_and_config_flip_is_reversi
 
         # Mistakenly flip brain-1 -> workstation-1, then immediately flip back workstation-1 -> brain-1.
         await inv.update_config(
-            InventoryConfig(local_host_node_id="workstation-1", enable_remote_probes=False, enable_background_polling=False)
+            InventoryConfig(
+                local_host_node_id="workstation-1", enable_remote_probes=False, enable_background_polling=False
+            )
         )
         await inv.update_config(
             InventoryConfig(local_host_node_id="brain-1", enable_remote_probes=False, enable_background_polling=False)
