@@ -595,9 +595,9 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         'openssl x509 -in "$TLS_DIR/leaf.pem" -pubkey -noout > "$TLS_DIR/pubkey.pem"\n'
         "PIN_MATCHED=0\n"
         "CURL_TLS_ARGS=()\n"
-        "LEAF_SHA=$(openssl x509 -in \"$TLS_DIR/leaf.pem\" -outform DER | sha256sum | awk '{print $1}')\n"
+        "LEAF_SHA=$(openssl x509 -in \"$TLS_DIR/leaf.pem\" -outform DER | openssl dgst -sha256 -r | awk '{print $1}')\n"
         'LEAF_SPKI_SHA=$(openssl pkey -pubin -in "$TLS_DIR/pubkey.pem" -outform DER '
-        "| sha256sum | awk '{print $1}')\n"
+        "| openssl dgst -sha256 -r | awk '{print $1}')\n"
         'if [[ "$LEAF_SHA" == "$HUB_CERT_SHA256" || "$LEAF_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
         "  PIN_MATCHED=1\n"
         '  CURL_TLS_ARGS=(--cacert "$TLS_DIR/chain.pem" --capath "$TLS_DIR/empty-capath" '
@@ -605,9 +605,10 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         "else\n"
         '  for cert_file in "$TLS_DIR"/cert-*.pem; do\n'
         '    [[ "$cert_file" == "$TLS_DIR/cert-1.pem" ]] && continue\n'
-        "    CERT_SHA=$(openssl x509 -in \"$cert_file\" -outform DER | sha256sum | awk '{print $1}')\n"
+        '    CERT_SHA=$(openssl x509 -in "$cert_file" -outform DER '
+        "| openssl dgst -sha256 -r | awk '{print $1}')\n"
         '    CERT_SPKI_SHA=$(openssl x509 -in "$cert_file" -pubkey -noout '
-        "| openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')\n"
+        "| openssl pkey -pubin -outform DER | openssl dgst -sha256 -r | awk '{print $1}')\n"
         '    if [[ "$CERT_SHA" == "$HUB_CERT_SHA256" || "$CERT_SPKI_SHA" == "$HUB_CERT_SHA256" ]]; then\n'
         '      cp "$cert_file" "$TLS_DIR/pinned-ca.pem"\n'
         '      : > "$TLS_DIR/untrusted.pem"\n'
@@ -615,7 +616,7 @@ def _tls_pin_snippet(hub_url: str, cert_sha256: str) -> str:
         '        [[ "$other_file" == "$TLS_DIR/cert-1.pem" || "$other_file" == "$cert_file" ]] && continue\n'
         '        cat "$other_file" >> "$TLS_DIR/untrusted.pem"\n'
         "      done\n"
-        '      VERIFY_ARGS=(-no-CApath -no-CAstore -partial_chain -CAfile "$TLS_DIR/pinned-ca.pem" '
+        '      VERIFY_ARGS=(-partial_chain -trusted "$TLS_DIR/pinned-ca.pem" '
         f'{verify_host_flag} "$HUB_TLS_HOST")\n'
         '      if [[ -s "$TLS_DIR/untrusted.pem" ]]; then\n'
         '        VERIFY_ARGS+=(-untrusted "$TLS_DIR/untrusted.pem")\n'
@@ -982,7 +983,12 @@ def build_usb_bundle(
             "  exit 1\n"
             "fi\n"
             'test -f "${BUNDLE_DIR}/SHA256SUMS"\n'
-            '(cd "$BUNDLE_DIR" && sha256sum -c SHA256SUMS >/dev/null)\n'
+            "if command -v sha256sum >/dev/null; then\n"
+            "  SHA256=(sha256sum)\n"
+            "else\n"
+            "  SHA256=(shasum -a 256)\n"
+            "fi\n"
+            '(cd "$BUNDLE_DIR" && "${SHA256[@]}" -c SHA256SUMS >/dev/null)\n'
             "TLS_DIR=$(mktemp -d)\n"
             "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
             f"{tls_pin_check}"
