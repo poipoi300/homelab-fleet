@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
+import stat
+import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -29,6 +34,7 @@ from homelab_fleet.domain.service_contract import (
     validate_systemd_unit,
 )
 from homelab_fleet.domain.topology import AppServiceConfig, Draft, HttpUpstreamEdgeData
+from homelab_fleet.drivers import service_contract
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.protocol import DriverContext, DriverError
 from homelab_fleet.drivers.service_contract import (
@@ -276,7 +282,9 @@ def test_service_contract_schema_validation_and_exposure_transforms() -> None:
     assert [e.id for e in remaining_http] == ["custom-alt-st"]
 
 
-def test_service_contract_loader_b2_security_and_user_bus_s7(tmp_path: Path) -> None:
+def test_service_contract_loader_b2_security_and_user_bus_s7(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, descriptor_chmod: Callable[[Path, int], None]
+) -> None:
     """B2: Reject symlinks, traversal, oversized, group/world-writable descriptors, and hash drift; S7 user bus."""
     root = tmp_path / "repos"
     root.mkdir(mode=0o755)
@@ -299,12 +307,12 @@ def test_service_contract_loader_b2_security_and_user_bus_s7(tmp_path: Path) -> 
     gw_dir.mkdir(mode=0o755)
     gw_file = gw_dir / "fleet.service.json"
     gw_file.write_text(json.dumps({**_sillytavern_contract_dict(), "id": "gw-svc"}), encoding="utf-8")
-    gw_file.chmod(0o664)
+    descriptor_chmod(gw_file, 0o664)
 
     # 4. Group-writable parent directory -> skipped
     gw_parent = root / "gw-dir"
     gw_parent.mkdir()
-    gw_parent.chmod(0o775)
+    descriptor_chmod(gw_parent, 0o775)
     gw_parent_file = gw_parent / "fleet.service.json"
     gw_parent_file.write_text(json.dumps({**_sillytavern_contract_dict(), "id": "gw-dir-svc"}), encoding="utf-8")
     gw_parent_file.chmod(0o644)
@@ -319,15 +327,19 @@ def test_service_contract_loader_b2_security_and_user_bus_s7(tmp_path: Path) -> 
     # 6. F1/R7: Unreadable subdirectory -> warning must NOT leak absolute host path
     locked_dir = root / "locked-sub"
     locked_dir.mkdir(mode=0o755)
-    locked_dir.chmod(0o000)
-    try:
-        warnings: list[str] = []
-        found = discover_service_contracts([root], warnings=warnings)
-    finally:
-        locked_dir.chmod(0o755)
+    real_scandir = os.scandir
+
+    def scandir(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        if path == locked_dir:
+            raise PermissionError(path)
+        return real_scandir(path)
+
+    monkeypatch.setattr("homelab_fleet.drivers.service_contract.os.scandir", scandir)
+    warnings: list[str] = []
+    found = discover_service_contracts([root], warnings=warnings)
     assert [item.descriptor.id for item in found] == ["sillytavern"]
     # R7/F1: source_path and warnings use root-relative paths, never leaking absolute host paths
-    assert found[0].source_path == "repos/sillytavern/fleet.service.json"
+    assert Path(found[0].source_path) == Path("repos/sillytavern/fleet.service.json")
     assert str(tmp_path) not in found[0].source_path
     assert all(str(tmp_path) not in w and "/home/" not in w for w in warnings)
     assert any("locked-sub" in w for w in warnings)
@@ -356,6 +368,8 @@ def test_service_contract_loader_b2_security_and_user_bus_s7(tmp_path: Path) -> 
     # S7: systemd_user_bus_available verifies real Unix domain socket
     assert systemd_user_bus_available({}) is False
     assert systemd_user_bus_available({"XDG_RUNTIME_DIR": str(tmp_path / "no-such-dir")}) is False
+    if sys.platform == "win32":
+        return
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="fl-") as short_tmp:
         sock_dir = Path(short_tmp)
         sock_dir.chmod(0o700)
@@ -605,7 +619,9 @@ async def test_capabilities_service_pin_ondemand_toggle_exposure_and_actions(tmp
         await rt.stop()
 
 
-def test_seed_corrections_migrates_legacy_sillytavern_and_loader_edge_cases(tmp_path: Path) -> None:
+def test_seed_corrections_migrates_legacy_sillytavern_and_loader_edge_cases(
+    tmp_path: Path, descriptor_chmod: Callable[[Path, int], None]
+) -> None:
     """Seed corrections upgrade legacy external SillyTavern; loader rejects malformed/ancestor-writable/missing."""
     from homelab_fleet.domain.seed import build_seed_corrections_graph
 
@@ -652,7 +668,7 @@ def test_seed_corrections_migrates_legacy_sillytavern_and_loader_edge_cases(tmp_
     )
     ancestor_gw = root / "gw-ancestor"
     ancestor_gw.mkdir()
-    ancestor_gw.chmod(0o775)
+    descriptor_chmod(ancestor_gw, 0o775)
     nested_ok = ancestor_gw / "nested"
     nested_ok.mkdir(mode=0o755)
     nested_file = nested_ok / "fleet.service.json"
@@ -725,3 +741,25 @@ async def test_driver_disabled_lifecycle_and_unpinned_action_refusal(tmp_path: P
         await driver.invoke_contract_action(unpinned_node, graph, "restart", ctx)
     with pytest.raises(DriverError, match="not an app_service"):
         await driver.invoke_contract_action(graph.node_map()["workstation-1"], graph, "restart", ctx)
+
+
+@pytest.fixture(autouse=True)
+def descriptor_chmod(monkeypatch: pytest.MonkeyPatch) -> Callable[[Path, int], None]:
+    if sys.platform != "win32":
+        return Path.chmod
+
+    # The loader's permission policy uses POSIX bits, which Windows chmod cannot set.
+    modes: dict[Path, int] = {}
+
+    def lstat(path: Path) -> os.stat_result:
+        result = os.lstat(path)
+        file_type = stat.S_IFMT(result.st_mode)
+        permissions = modes.get(path, 0o755 if stat.S_ISDIR(result.st_mode) else 0o644)
+        return os.stat_result((file_type | permissions, *result[1:]))
+
+    monkeypatch.setattr(service_contract, "os", Mock(wraps=os, lstat=lstat))
+
+    def set_mode(path: Path, mode: int) -> None:
+        modes[path.resolve()] = mode
+
+    return set_mode

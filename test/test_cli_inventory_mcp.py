@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +22,7 @@ from homelab_fleet.domain.topology import (
     FleetNode,
     LinuxHostConfig,
 )
+from homelab_fleet.drivers import catalog
 from homelab_fleet.mcp_server.server import FleetMcpServer
 from homelab_fleet.server import build_app, build_runtime
 from homelab_fleet.services.dashboard import DashboardService
@@ -909,15 +914,16 @@ async def test_mcp_cannot_override_t3_manual_only_without_approval(tmp_path: Pat
         await rt.stop()
 
 
-def test_inventory_scan_recovers_from_unreadable_directories_and_invalid_manifest_schemas(tmp_path: Path) -> None:
-    """Mode 000/0111 directories and malformed manifests emit scan_warnings without aborting sibling discovery."""
+def test_inventory_scan_recovers_from_unreadable_directories_and_invalid_manifest_schemas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unreadable directories and malformed manifests emit warnings without aborting sibling discovery."""
     scan_root = tmp_path / "scan-root"
     good_dir = scan_root / "good"
-    locked_000 = scan_root / "locked-000"
-    locked_0111 = scan_root / "locked-0111"
+    locked_dir = scan_root / "locked"
     missing_id_dir = scan_root / "missing-id"
     bad_services_dir = scan_root / "bad-services"
-    for folder in (good_dir, locked_000, locked_0111, missing_id_dir, bad_services_dir):
+    for folder in (good_dir, locked_dir, missing_id_dir, bad_services_dir):
         folder.mkdir(parents=True)
 
     (good_dir / "forge.project.toml").write_text(
@@ -930,28 +936,27 @@ def test_inventory_scan_recovers_from_unreadable_directories_and_invalid_manifes
         'schema = 1\nservices = "not-a-list"\n[project]\nid = "badsvc"\n', encoding="utf-8"
     )
 
-    locked_000.chmod(0o000)
-    locked_0111.chmod(0o111)
-    try:
-        app = build_app(paths=DataPaths(tmp_path / "inv-perm"), static_dir=Path("/nonexistent"))
-        with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
-            cfg = client.put(
-                "/api/services/inventory/config",
-                json={"local_host_node_id": "workstation-1", "forge_scan_roots": [str(scan_root)]},
-            )
-            assert cfg.status_code == 200
-            scan_resp = client.post("/api/services/inventory/actions/scan", json={})
-            assert scan_resp.status_code == 200
-            body = scan_resp.json()
-            assert [svc["suggested_id"] for svc in body["discovered_services"]] == ["goodapp-web"]
-            warnings = body["scan_warnings"]
-            assert any("locked-000" in w and "PermissionError" in w for w in warnings)
-            assert any("locked-0111" in w and "PermissionError" in w for w in warnings)
-            assert any("missing string project.id" in w for w in warnings)
-            assert any("non-list services" in w for w in warnings)
-    finally:
-        locked_000.chmod(0o755)
-        locked_0111.chmod(0o755)
+    def scandir(path: Path) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        if path == locked_dir:
+            raise PermissionError(path)
+        return os.scandir(path)
+
+    monkeypatch.setattr(catalog, "os", Mock(wraps=os, scandir=scandir))
+    app = build_app(paths=DataPaths(tmp_path / "inv-perm"), static_dir=Path("/nonexistent"))
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        cfg = client.put(
+            "/api/services/inventory/config",
+            json={"local_host_node_id": "workstation-1", "forge_scan_roots": [str(scan_root)]},
+        )
+        assert cfg.status_code == 200
+        scan_resp = client.post("/api/services/inventory/actions/scan", json={})
+        assert scan_resp.status_code == 200
+        body = scan_resp.json()
+        assert [svc["suggested_id"] for svc in body["discovered_services"]] == ["goodapp-web"]
+        warnings = body["scan_warnings"]
+        assert any("locked" in w and "PermissionError" in w for w in warnings)
+        assert any("missing string project.id" in w for w in warnings)
+        assert any("non-list services" in w for w in warnings)
 
 
 def test_inventory_scan_handles_split_component_secret_paths_and_symlink_manifests(tmp_path: Path) -> None:
@@ -1027,8 +1032,9 @@ def test_cli_apply_accepts_env_and_stdin_tokens_and_db_uses_owner_only_permissio
 
     # 1. Mint and apply via HOMELAB_FLEET_APPROVAL_TOKEN env var
     d1, h1 = asyncio.run(_prep_draft("env-apply", 2222))
-    assert (stat.S_IMODE(data_dir.stat().st_mode) & 0o077) == 0
-    assert (stat.S_IMODE((data_dir / "fleet.sqlite").stat().st_mode) & 0o077) == 0
+    if os.name == "posix":
+        assert (stat.S_IMODE(data_dir.stat().st_mode) & 0o077) == 0
+        assert (stat.S_IMODE((data_dir / "fleet.sqlite").stat().st_mode) & 0o077) == 0
 
     assert main(["--data-dir", str(data_dir), "approve", "--draft-id", d1, "--topology-hash", h1]) == 0
     tok1 = json.loads(capsys.readouterr().out)["approval_token"]
@@ -1179,7 +1185,8 @@ def test_cli_serve_rejects_out_of_range_port_and_db_ignores_bool_profile_version
     async def _check_bool_ver() -> None:
         paths = DataPaths(tmp_path / "bool-ver")
         paths.ensure()
-        assert (stat.S_IMODE(paths.bundles_dir.stat().st_mode) & 0o077) == 0
+        if os.name == "posix":
+            assert (stat.S_IMODE(paths.bundles_dir.stat().st_mode) & 0o077) == 0
         db = await Database.open(paths.database)
         try:
             await db.kv_put("profiles_meta", "version", True)

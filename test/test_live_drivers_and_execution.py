@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -123,7 +124,26 @@ def _mock_client_factory(handler: Any) -> Any:
     return lambda timeout_s, verify_tls: httpx.AsyncClient(transport=transport, timeout=timeout_s)
 
 
-async def test_secret_value_and_resolvers_never_leak_plaintext(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def secret_cli(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Run provider stubs in real subprocesses using the test's Python interpreter."""
+    scripts: dict[str, str] = {}
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(program: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        if program in {"bw", "op", "secret-tool"}:
+            if program not in scripts:
+                raise FileNotFoundError(program)
+            return await real_spawn(sys.executable, "-c", scripts[program], *args, **kwargs)
+        return await real_spawn(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    return scripts
+
+
+async def test_secret_value_and_resolvers_never_leak_plaintext(
+    monkeypatch: pytest.MonkeyPatch, secret_cli: dict[str, str]
+) -> None:
     """SecretValue masks str/repr, DictSecretResolver resolves refs, and RuntimeSecretResolver validates inputs."""
     secret = SecretValue("SuperSecretVal99")
     assert str(secret) == "[REDACTED]"
@@ -149,24 +169,14 @@ async def test_secret_value_and_resolvers_never_leak_plaintext(tmp_path: Path, m
     with pytest.raises(SecretResolutionError, match="invalid bitwarden"):
         await rt_res.resolve(SecretRef(provider="bitwarden", ref="--inject-flag"))
 
-    bin_dir = tmp_path / "stub-bin"
-    bin_dir.mkdir()
-    for tool, out in (
-        ("secret-tool", "keyring-val"),
-        ("bw", "bw-val"),
-        ("op", "op-val"),
-    ):
-        script = bin_dir / tool
-        script.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' '{out}'\n", encoding="utf-8")
-        script.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    secret_cli.update({"secret-tool": "print('keyring-val')", "bw": "print('bw-val')", "op": "print('op-val')"})
     assert (await rt_res.resolve(SecretRef(provider="keyring", ref="pihole-api"))).reveal() == "keyring-val"
     assert (await rt_res.resolve(SecretRef(provider="bitwarden", ref="truenas-key"))).reveal() == "bw-val"
     assert (await rt_res.resolve(SecretRef(provider="onepassword", ref="op://Homelab/UniFi/api"))).reveal() == "op-val"
 
     # SubprocessCommandRunner executes real argv cleanly and rejects empty argv
     runner = SubprocessCommandRunner()
-    rc, out, _err = await runner.run(["python3", "-c", "print('ok')"])
+    rc, out, _err = await runner.run([sys.executable, "-c", "print('ok')"])
     assert rc == 0 and out.strip() == "ok"
     with pytest.raises(DriverError):
         await runner.run([])
@@ -1098,7 +1108,9 @@ def test_cli_clone_blade_and_http_driver_edge_schemas(tmp_path: Path) -> None:
     assert cli_main(["--data-dir", str(data_dir), "clone-blade", "--draft-id", "bad", "--source", "missing-node"]) == 1
 
 
-async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_phase2_driver_error_paths_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret_cli: dict[str, str]
+) -> None:
     """Exercise HTTP errors, network failures, CNAMEs, timeouts, wrong node kinds, and clone validation errors."""
     from homelab_fleet.domain.topology import DnsRecordEdgeData
 
@@ -1120,31 +1132,21 @@ async def test_phase2_driver_error_paths_and_edge_cases(tmp_path: Path, monkeypa
     fail_cmd_ctx = DriverContext(cmd=fail_cmd, secrets=DictSecretResolver({"ipmi-k": "secret123"}))
 
     # 1. RuntimeSecretResolver missing binary, non-zero exit, empty output, and timeout
-    empty_bin = tmp_path / "err-bin"
-    empty_bin.mkdir()
-    for name, body in (
-        ("bw", "#!/usr/bin/env bash\necho 'failed' >&2\nexit 1\n"),
-        ("op", "#!/usr/bin/env bash\nprintf ''\n"),
-        ("secret-tool", "#!/usr/bin/env bash\nsleep 2\n"),
-    ):
-        p = empty_bin / name
-        p.write_text(body, encoding="utf-8")
-        p.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{empty_bin}:/usr/bin:/bin")
-    rt_res = RuntimeSecretResolver(timeout_s=0.15)
+    secret_cli.update(
+        {"bw": "import sys; sys.exit('failed')", "op": "pass", "secret-tool": "import time; time.sleep(30)"}
+    )
+    rt_res = RuntimeSecretResolver()
     with pytest.raises(SecretResolutionError, match="failed"):
         await rt_res.resolve(SecretRef(provider="bitwarden", ref="k1"))
     with pytest.raises(SecretResolutionError, match="empty"):
         await rt_res.resolve(SecretRef(provider="onepassword", ref="item-name"))
     with pytest.raises(SecretResolutionError, match="timed out"):
-        await rt_res.resolve(SecretRef(provider="keyring", ref="k1"))
-    monkeypatch.setenv("PATH", str(tmp_path / "nonexistent-dir"))
+        await RuntimeSecretResolver(timeout_s=0.15).resolve(SecretRef(provider="keyring", ref="k1"))
+    del secret_cli["bw"]
     with pytest.raises(SecretResolutionError, match="unavailable"):
         await rt_res.resolve(SecretRef(provider="bitwarden", ref="k1"))
 
     # SubprocessCommandRunner timeout and missing binary
-    import sys
-
     sub = SubprocessCommandRunner()
     with pytest.raises(DriverError, match="failed to start"):
         await sub.run(["definitely-not-a-real-binary-xyz"])
@@ -2043,7 +2045,7 @@ async def test_phase2_review_regressions_r1_to_r13(tmp_path: Path) -> None:
 
 
 async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_preflight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret_cli: dict[str, str]
 ) -> None:
     """Step 1: honest offline/drift statuses, Pi-hole UDP :53 probe, TTL secret cache, preflight, and seed diff."""
     from homelab_fleet.domain.planner import build_plan
@@ -2056,12 +2058,10 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
 
     # 1. RuntimeSecretResolver TTL cache avoids repeated CLI calls
     call_log = tmp_path / "bw-calls.txt"
-    bin_dir = tmp_path / "cache-bin"
-    bin_dir.mkdir()
-    bw_stub = bin_dir / "bw"
-    bw_stub.write_text(f"#!/usr/bin/env bash\necho hit >> '{call_log}'\nprintf 'cached-secret\\n'\n", encoding="utf-8")
-    bw_stub.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    secret_cli["bw"] = (
+        f"from pathlib import Path\nwith Path({str(call_log)!r}).open('a', encoding='utf-8') as log:\n"
+        "    log.write('hit\\n')\nprint('cached-secret')"
+    )
     cached_res = RuntimeSecretResolver(timeout_s=5.0, cache_ttl_s=60.0)
     ref = SecretRef(provider="bitwarden", ref="pihole-key")
     assert (await cached_res.resolve(ref)).reveal() == "cached-secret"
