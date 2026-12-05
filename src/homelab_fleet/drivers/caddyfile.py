@@ -136,17 +136,27 @@ def _route_hosts(route: JsonValue) -> set[str]:
     return hosts
 
 
+def _listener_ports(name: str, server: JsonValue) -> frozenset[str]:
+    """The ports a server listens on (`:80`, `192.0.2.1:80`, `udp/[::]:443` all give the port), or its own name."""
+    listen = server.get("listen") if isinstance(server, dict) else None
+    addresses = listen if isinstance(listen, list) else []
+    ports = {address.rsplit(":", 1)[-1] for address in addresses if isinstance(address, str)}
+    return frozenset(ports) if ports else frozenset({f"server {name}"})
+
+
 def shadowed_hosts(doc: JsonValue) -> list[str]:
-    """Return snippet hosts that another site block also serves on the same listener.
+    """Return snippet hosts that another site block also serves on the same port.
 
     Caddy rejects two site blocks with the same address, but `app.example` and `https://app.example:443` differ as
-    text: it merges them into one route whose first site silently wins, or keeps overlapping routes side by side.
+    text: it merges them into one route whose first site silently wins, or keeps overlapping routes side by side. A
+    site bound to one address (`bind`) gets a server of its own on the same port, which wins for that address.
     """
     apps = doc.get("apps") if isinstance(doc, dict) else None
     http_app = apps.get("http") if isinstance(apps, dict) else None
     servers = http_app.get("servers") if isinstance(http_app, dict) else None
     shadowed: set[str] = set()
-    for server in servers.values() if isinstance(servers, dict) else []:
+    listeners: list[tuple[frozenset[str], set[str], set[str]]] = []
+    for name, server in servers.items() if isinstance(servers, dict) else []:
         routes = server.get("routes") if isinstance(server, dict) else None
         ours: set[str] = set()
         theirs: set[str] = set()
@@ -158,7 +168,11 @@ def shadowed_hosts(doc: JsonValue) -> list[str]:
                 shadowed |= _route_hosts(route)
             else:
                 ours |= _route_hosts(route)
-        shadowed |= ours & theirs
+        listeners.append((_listener_ports(name, server), ours, theirs))
+    for ports, ours, _theirs in listeners:
+        for other_ports, _ours, theirs in listeners:
+            if ports & other_ports:
+                shadowed |= ours & theirs
     return sorted(shadowed)
 
 

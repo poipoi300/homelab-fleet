@@ -549,10 +549,18 @@ class CaddyDriver:
                         detail="Caddy managed servers already match the desired config",
                         duration_ms=int((time.perf_counter() - started) * 1000),
                     )
-                await _write_caddy_config(client, base, desired, etag)
+                try:
+                    await _write_caddy_config(client, base, desired, etag)
+                except DriverError:
+                    raise  # Caddy answered, and a refused load leaves its previous config running.
+                except BaseException as error:
+                    # Cut off mid-request (a lost response, or a cancelled apply): Caddy may run either config.
+                    await asyncio.shield(_recover_cut_off_load(ctx, base, live, desired, error))
+                    raise
+                # Recorded before the client closes, so a cancellation during the close cannot lose it.
+                self._applied[step.step_id] = _AdminChange(base, managed)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
-        self._applied[step.step_id] = _AdminChange(base, managed)
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
@@ -662,9 +670,10 @@ class CaddyDriver:
                 installed = await self._write_and_load(
                     ctx, client, base, cfg, desired, priors, running, etag, {route.edge_id for route in routes}
                 )
+                # Recorded before the client closes, so a cancellation during the close cannot lose it.
+                self._applied[step.step_id] = _SnippetChange(base, priors, running, installed)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
-        self._applied[step.step_id] = _SnippetChange(base, priors, running, installed)
         loaded = installed != running
         return StepOutcome(
             step_id=step.step_id,

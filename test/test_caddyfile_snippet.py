@@ -320,6 +320,19 @@ def test_route_markers_and_shadowed_hosts() -> None:
     # Overlapping routes side by side on one listener.
     assert shadowed_hosts(_servers(srv0=[_route("A.example", ours), _route("a.example", theirs)])) == ["a.example"]
     assert shadowed_hosts(_servers(s1=[_route("a.example", ours)], s2=[_route("a.example", theirs)])) == []
+    # A hand-written site with `bind` gets its own server on the same port, which wins for its address.
+    bound: JsonValue = {
+        "apps": {
+            "http": {
+                "servers": {
+                    "srv80": {"listen": [":80"], "routes": [_route("vault.box", ours)]},
+                    "srv_bound": {"listen": ["192.168.2.2:80"], "routes": [_route("vault.box", theirs)]},
+                    "srv443": {"listen": ["udp/[::]:443"], "routes": [_route("other.example", theirs)]},
+                }
+            }
+        }
+    }
+    assert shadowed_hosts(bound) == ["vault.box"]
 
 
 @pytest.mark.parametrize(
@@ -717,6 +730,57 @@ async def test_admin_api_rollback_writes_to_the_endpoint_the_apply_changed() -> 
     await driver.rollback_step(_step(), _NO_SNAPSHOT, moved_graph, caddy.context())
 
     assert caddy.config == {"apps": {"http": {"servers": {}}}}
+
+
+class _CancelledOnClose(httpx.AsyncClient):
+    """A client whose close is cancelled, as when the apply task is cancelled while the connection shuts down."""
+
+    async def __aexit__(self, *args: Any) -> None:
+        await super().__aexit__(*args)
+        raise asyncio.CancelledError
+
+
+@POSIX_ONLY
+async def test_a_cancellation_while_the_client_closes_keeps_the_rollback_record(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    ctx = caddy.context()
+    transport = httpx.MockTransport(caddy.routed)
+    ctx.http_client_factory = lambda timeout_s, _verify: _CancelledOnClose(transport=transport, timeout=timeout_s)
+    driver = CaddyDriver()
+
+    with pytest.raises(asyncio.CancelledError):
+        await driver.apply_step(_step(), graph, graph, ctx)
+    assert "step-caddy" in driver._applied and snippet.exists()
+
+    await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert caddy.config == running and not snippet.exists()
+
+
+def _admin_graph() -> TopologyGraph:
+    base = default_topology()
+    node = base.node_map()["caddy-1"].model_copy(update={"overrides": {"admin_url": "http://caddy.test:2019"}})
+    return _with_node(base, node)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_an_admin_api_load_cut_off_mid_request_puts_the_previous_config_back(cancelled: bool) -> None:
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    graph = _admin_graph()
+
+    def lose_the_response(request: httpx.Request) -> None:
+        caddy.on_write = None
+        if cancelled:
+            raise asyncio.CancelledError
+        raise httpx.ReadTimeout("response lost", request=request)
+
+    caddy.on_write = lose_the_response
+    with pytest.raises(asyncio.CancelledError if cancelled else DriverError):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert caddy.config == {} and len(caddy.loads) == 2
 
 
 @POSIX_ONLY
