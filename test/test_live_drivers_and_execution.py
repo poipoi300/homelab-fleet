@@ -424,24 +424,25 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
         ],
     )
     caddy_doc: dict[str, Any] = render_caddy_config(caddy_node, caddy_test_graph)
-    routes: list[dict[str, Any]] = caddy_doc["apps"]["http"]["servers"]["homelab_https"]["routes"]
+    routes: list[dict[str, Any]] = caddy_doc["apps"]["http"]["servers"]["homelab_fleet_https"]["routes"]
     vault_route = next(r for r in routes if "vault.home.arpa" in r["match"][0]["host"])
     dns_route = next(r for r in routes if "dns.home.arpa" in r["match"][0]["host"])
-    assert len(vault_route["handle"]) == 1  # explicit Vaultwarden native-client bypass
-    assert len(dns_route["handle"]) == 2  # Authelia forward_auth + reverse_proxy
+    # explicit Vaultwarden native-client bypass: strip identity headers + reverse_proxy
+    assert [h["handler"] for h in vault_route["handle"]] == ["headers", "reverse_proxy"]
+    assert [h["handler"] for h in dns_route["handle"]] == ["headers", "subroute", "reverse_proxy"]
 
     authelia_yaml = render_authelia_access_control(authelia_node, graph)
     assert "vault.home.arpa" in authelia_yaml and "policy: bypass" in authelia_yaml
 
-    live_caddy_cfg: dict[str, Any] = {"apps": {"http": {"servers": {"old": {"routes": []}}}}}
+    live_caddy_cfg: dict[str, Any] = {"admin": {"listen": "0.0.0.0:2019"}}
 
     def caddy_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/config/":
-            return httpx.Response(200, json=live_caddy_cfg)
-        if request.url.path == "/load":
+        if request.url.path == "/config/" and request.method == "GET":
+            return httpx.Response(200, json=live_caddy_cfg, headers={"Etag": '"/config/ 1"'})
+        if request.url.path == "/config/" and request.method == "POST":
             live_caddy_cfg.clear()
             live_caddy_cfg.update(json.loads(request.content))
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200)
         if request.url.path == "/api/health":
             return httpx.Response(200, json={"status": "OK"})
         return httpx.Response(404)
@@ -452,9 +453,10 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     caddy_snap = await caddy_drv.snapshot(caddy_node, graph, caddy_ctx)
     step_caddy = _step("step-caddy", "caddy-1", "caddy_proxy")
     assert (await caddy_drv.apply_step(step_caddy, graph, graph, caddy_ctx)).status == "ok"
-    assert "homelab_https" in live_caddy_cfg["apps"]["http"]["servers"]
+    assert "homelab_fleet_https" in live_caddy_cfg["apps"]["http"]["servers"]
+    assert live_caddy_cfg["admin"] == {"listen": "0.0.0.0:2019"}
     assert (await caddy_drv.rollback_step(step_caddy, caddy_snap, graph, caddy_ctx)).status == "rolled_back"
-    assert "old" in live_caddy_cfg["apps"]["http"]["servers"]
+    assert live_caddy_cfg == {"admin": {"listen": "0.0.0.0:2019"}, "apps": {"http": {"servers": {}}}}
 
     auth_drv = AutheliaDriver()
     assert (await auth_drv.observe(authelia_node, graph, caddy_ctx)).status == "online"
@@ -1781,10 +1783,10 @@ async def test_phase2_review_regressions_r1_to_r13(tmp_path: Path) -> None:
     caddy_doc: dict[str, Any] = render_caddy_config(r2_nodes["caddy-1"], r2_graph)
     sub_route = next(
         r
-        for r in caddy_doc["apps"]["http"]["servers"]["homelab_https"]["routes"]
+        for r in caddy_doc["apps"]["http"]["servers"]["homelab_fleet_https"]["routes"]
         if "app.sub.home.arpa" in r["match"][0]["host"]
     )
-    assert len(sub_route["handle"]) == 1  # bypass skips Authelia forward_auth!
+    assert [h["handler"] for h in sub_route["handle"]] == ["headers", "reverse_proxy"]  # bypass skips forward_auth
 
     # R3: Redfish transport errors wrap in DriverError; unexpected ValueError in apply/rollback rolls back cleanly
     bmc = base_graph.node_map()["truenas-r1-c1-ipmi"]
