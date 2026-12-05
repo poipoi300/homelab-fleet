@@ -163,14 +163,23 @@ class _FakeCaddyHost:
             return httpx.Response(412)
         if self.write_status >= 400:
             return httpx.Response(self.write_status, json={"error": "loading new config: provision http: boom"})
-        self.config = json.loads(request.content)
+        loaded = json.loads(request.content)
+        if loaded == self.config:
+            return httpx.Response(200)  # Caddy skips a config identical to the running one.
+        self.config = loaded
         self.loads.append(route_markers(self.config))
         if self.on_write is not None:
             self.on_write(request)
         return httpx.Response(200)
 
+    def routed(self, request: httpx.Request) -> httpx.Response:
+        """Answer only at the snippet node's `admin_url`; any other Admin API address is unreachable."""
+        if request.url.host != "caddy.test":
+            raise httpx.ConnectError("connection refused", request=request)
+        return self.handler(request)
+
     def context(self, *, local: str | None = "brain-1", hostname: str = "brain-1") -> DriverContext:
-        transport = httpx.MockTransport(self.handler)
+        transport = httpx.MockTransport(self.routed)
         return DriverContext(
             http_client_factory=lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s),
             local_host_node_id=local,
@@ -581,6 +590,133 @@ async def test_admin_api_rollback_restores_what_the_apply_itself_read() -> None:
     await driver.rollback_step(_step(), snippet_snapshot, graph, caddy.context())
 
     assert caddy.config == {"apps": {"http": {"servers": prior}}}
+
+
+@POSIX_ONLY
+async def test_a_caddyfile_that_moves_the_admin_api_is_refused(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    caddy.config = {"admin": {"listen": "localhost:2019"}, "apps": {}}
+
+    with pytest.raises(DriverError, match="changes Caddy's admin settings"):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert not snippet.exists() and caddy.loads == []
+
+
+@POSIX_ONLY
+async def test_a_group_writable_snippet_is_refused(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    snippet.write_text(_OLD_SNIPPET)
+    snippet.chmod(0o664)
+
+    with pytest.raises(DriverError, match="other users can write to it"):
+        await CaddyDriver().apply_step(_step(), graph, graph, _FakeCaddyHost().context())
+
+    assert snippet.read_text() == _OLD_SNIPPET
+
+
+@POSIX_ONLY
+async def test_an_edit_after_the_read_is_not_reported_as_current(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    applied = copy.deepcopy(caddy.config)
+    edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
+
+    def edit(_request: httpx.Request) -> None:
+        caddy.config = edited
+
+    caddy.on_adapt = edit
+    with pytest.raises(DriverError, match="HTTP 412"):
+        await driver.apply_step(_step("again"), graph, graph, caddy.context())
+
+    assert caddy.config == edited and applied != edited
+
+
+@POSIX_ONLY
+async def test_rollback_leaves_a_config_someone_else_loaded(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    written = snippet.read_text()
+    edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
+    caddy.config = edited
+
+    with pytest.raises(DriverError, match="changed after homelab-fleet's load"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert caddy.config == edited and snippet.read_text() == written and "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+async def test_a_cut_off_load_never_overwrites_a_third_config(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
+
+    def drop_connection_after_an_edit(request: httpx.Request) -> None:
+        caddy.on_write = None
+        caddy.config = edited
+        raise httpx.ReadError("connection reset", request=request)
+
+    caddy.on_write = drop_connection_after_an_edit
+    with pytest.raises(DriverRecoveryError, match="changed after homelab-fleet's load"):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert caddy.config == edited
+
+
+@POSIX_ONLY
+async def test_cancellation_mid_load_still_puts_the_previous_config_back(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+
+    def cancel_after_load(_request: httpx.Request) -> None:
+        caddy.on_write = None
+        raise asyncio.CancelledError
+
+    caddy.on_write = cancel_after_load
+    with pytest.raises(asyncio.CancelledError):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert caddy.config == running and not snippet.exists()
+
+
+@POSIX_ONLY
+async def test_with_no_routes_there_is_nothing_to_prove_and_the_caddyfile_loads_as_is(tmp_path: Path) -> None:
+    """No route means no marker, so a missing import cannot be detected, and it does not matter: nothing is served."""
+    snippet, _caddyfile, graph = _host(tmp_path, imports_snippet=False)
+    routeless = TopologyGraph(
+        racks=graph.racks,
+        nodes=graph.nodes,
+        edges=[e for e in graph.edges if not isinstance(e.data, HttpUpstreamEdgeData)],
+    )
+    caddy = _FakeCaddyHost()
+
+    outcome = await CaddyDriver().apply_step(_step(), routeless, routeless, caddy.context())
+
+    assert outcome.status == "ok" and caddy.loads == [set()]
+    assert snippet.read_text().startswith("# Managed by homelab-fleet.") and "{" not in snippet.read_text()
+
+
+async def test_admin_api_rollback_writes_to_the_endpoint_the_apply_changed() -> None:
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    base = default_topology()
+    node = base.node_map()["caddy-1"].model_copy(update={"overrides": {"admin_url": "http://caddy.test:2019"}})
+    applied_graph = _with_node(base, node)
+    moved_graph = _with_node(base, node.model_copy(update={"overrides": {"admin_url": "http://elsewhere.test:2019"}}))
+    driver = CaddyDriver()
+
+    await driver.apply_step(_step(), applied_graph, applied_graph, caddy.context())
+    assert caddy.config != {"apps": {"http": {"servers": {}}}}
+    await driver.rollback_step(_step(), _NO_SNAPSHOT, moved_graph, caddy.context())
+
+    assert caddy.config == {"apps": {"http": {"servers": {}}}}
 
 
 @POSIX_ONLY
