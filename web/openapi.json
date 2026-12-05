@@ -941,7 +941,7 @@
             "x-ui": {
               "format": "code",
               "group": "Management",
-              "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which `caddy adapt` and `caddy reload` load."
+              "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
             }
           },
           "caddyfile_snippet_path": {
@@ -958,16 +958,6 @@
               "format": "code",
               "group": "Management",
               "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
-            }
-          },
-          "container_name": {
-            "default": "caddy",
-            "title": "Container Name",
-            "type": "string",
-            "x-ui": {
-              "format": "code",
-              "group": "Management",
-              "help": "caddyfile_snippet with docker_compose only: the container `docker exec` runs `caddy` in."
             }
           },
           "deployment": {
@@ -1028,7 +1018,7 @@
             "type": "string",
             "x-ui": {
               "group": "Management",
-              "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, then validates and reloads the whole Caddyfile.",
+              "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
               "widget": "select"
             }
           },

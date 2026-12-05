@@ -1,26 +1,27 @@
-"""Caddyfile snippet mode: the snippet file homelab-fleet owns on a Caddyfile-managed Caddy, and its Caddy commands.
+"""Caddyfile snippet mode: the snippet file homelab-fleet owns on a Caddyfile-managed Caddy, and its adapt checks.
 
-The operator's Caddyfile imports the snippet. homelab-fleet rewrites only that file, then has Caddy adapt and validate
-the whole Caddyfile before reloading it, so hand-written site blocks are never edited and changes survive restarts.
+The operator's Caddyfile imports the snippet. homelab-fleet rewrites only that file, has the running Caddy adapt the
+whole Caddyfile through its Admin API (`POST /adapt`, so imports resolve on Caddy's own filesystem), checks the result
+serves the snippet's sites and nothing else claims them, and loads exactly that JSON. Hand-written site blocks are never
+edited, and a restart reads the same files back.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from pydantic import JsonValue
 
 from homelab_fleet.domain.secrets import scrub_secrets_in_text
-from homelab_fleet.domain.topology import CaddyProxyConfig
-from homelab_fleet.drivers.protocol import CommandRunner, DriverError
+from homelab_fleet.drivers.protocol import DriverError, DriverRecoveryError
 
 # Identity headers Authelia sets; clients must never be able to supply them to an upstream.
 IDENTITY_HEADERS = ("Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email")
@@ -31,10 +32,10 @@ AUTHELIA_FORWARD_AUTH_URI = "/api/authz/forward-auth"
 SNIPPET_HEADER = "# Managed by homelab-fleet."
 # Each site block sets this variable to its edge id, so the adapted config proves the Caddyfile imports the snippet.
 ROUTE_MARKER_VAR = "homelab_fleet_route"
+DEFAULT_SNIPPET_MODE = 0o644
 _LAN_MATCHER = "homelab_fleet_lan"
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
-_DEFAULT_MODE = 0o644
-_STDERR_LIMIT = 300
+_ERROR_LIMIT = 300
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,14 @@ class CaddyRoute:
     authelia_addr: str | None
 
 
+@dataclass(frozen=True)
+class SnippetFile:
+    """A snippet file's content and permission bits, as read before an apply replaces it."""
+
+    text: str
+    mode: int
+
+
 def _token(value: str, what: str) -> str:
     """Return `value` unchanged, refusing anything that could break out of its Caddyfile token."""
     if not _SAFE_TOKEN_RE.fullmatch(value):
@@ -59,7 +68,8 @@ def _token(value: str, what: str) -> str:
 def _site_block(route: CaddyRoute, *, http_port: int, https_port: int) -> list[str]:
     """Render one site; `route` keeps the handlers in written order, so headers are stripped before the auth check."""
     host = _token(route.hostname, "hostname")
-    body = [f"vars {ROUTE_MARKER_VAR} {_token(route.edge_id, 'route id')}"]
+    # Quoted, so an id such as `123` or `true` stays a string in the adapted JSON.
+    body = [f'vars {ROUTE_MARKER_VAR} "{_token(route.edge_id, "route id")}"']
     body += [f"request_header -{header}" for header in IDENTITY_HEADERS]
     if route.authelia_addr is not None:
         body += [
@@ -68,8 +78,12 @@ def _site_block(route: CaddyRoute, *, http_port: int, https_port: int) -> list[s
             f"\tcopy_headers {' '.join(IDENTITY_HEADERS)}",
             "}",
         ]
-    scheme = "https://" if route.tls_upstream else ""
-    body.append(f"reverse_proxy {scheme}{_token(route.dial, 'upstream')}")
+    upstream = _token(route.dial, "upstream")
+    if route.tls_upstream:
+        # A transport block, not an `https://` address, so TLS works on any modeled port (Caddy rejects https on :80).
+        body += [f"reverse_proxy {upstream} {{", "\ttransport http {", "\t\ttls", "\t}", "}"]
+    else:
+        body.append(f"reverse_proxy {upstream}")
     inner = [f"\t\t{line}" for line in body]
     if route.entrypoint == "https":
         return [f"https://{host}:{https_port} {{", "\troute {", *inner, "\t}", "}"]
@@ -97,7 +111,7 @@ def render_caddyfile_snippet(proxy_id: str, routes: Iterable[CaddyRoute], *, htt
 
 
 def route_markers(doc: JsonValue) -> set[str]:
-    """Collect the route ids the snippet's `vars` markers left in an adapted Caddy JSON config."""
+    """Collect the route ids the snippet's `vars` markers left anywhere in an adapted Caddy JSON config."""
     found: set[str] = set()
     stack: list[JsonValue] = [doc]
     while stack:
@@ -112,14 +126,66 @@ def route_markers(doc: JsonValue) -> set[str]:
     return found
 
 
-def read_owned_snippet(path: Path) -> str | None:
-    """Return the snippet's text, None when absent, or refuse a file homelab-fleet did not write.
+def _route_hosts(route: JsonValue) -> set[str]:
+    matchers = route.get("match") if isinstance(route, dict) else None
+    hosts: set[str] = set()
+    for matcher in matchers if isinstance(matchers, list) else []:
+        names = matcher.get("host") if isinstance(matcher, dict) else None
+        if isinstance(names, list):
+            hosts.update(name.lower() for name in names if isinstance(name, str))
+    return hosts
+
+
+def shadowed_hosts(doc: JsonValue) -> list[str]:
+    """Return snippet hosts that another site block also serves on the same listener.
+
+    Caddy rejects two site blocks with the same address, but `app.example` and `https://app.example:443` differ as
+    text: it merges them into one route whose first site silently wins, or keeps overlapping routes side by side.
+    """
+    apps = doc.get("apps") if isinstance(doc, dict) else None
+    http_app = apps.get("http") if isinstance(apps, dict) else None
+    servers = http_app.get("servers") if isinstance(http_app, dict) else None
+    shadowed: set[str] = set()
+    for server in servers.values() if isinstance(servers, dict) else []:
+        routes = server.get("routes") if isinstance(server, dict) else None
+        ours: set[str] = set()
+        theirs: set[str] = set()
+        for route in routes if isinstance(routes, list) else []:
+            handlers = route.get("handle") if isinstance(route, dict) else None
+            if not route_markers(route):
+                theirs |= _route_hosts(route)
+            elif isinstance(handlers, list) and len(handlers) > 1:
+                shadowed |= _route_hosts(route)
+            else:
+                ours |= _route_hosts(route)
+        shadowed |= ours & theirs
+    return sorted(shadowed)
+
+
+def _check_directory(directory: Path) -> None:
+    """Refuse a snippet directory that is missing, a symlink, or writable by other users."""
+    try:
+        info = directory.lstat()
+    except FileNotFoundError as error:
+        raise DriverError(f"{directory} does not exist; create it and import the snippet from the Caddyfile") from error
+    except OSError as error:
+        raise DriverError(f"cannot inspect {directory}: {type(error).__name__}") from error
+    if not stat.S_ISDIR(info.st_mode):
+        raise DriverError(f"refusing snippet directory {directory}: it is not a directory (symlinks are refused)")
+    if info.st_mode & 0o022:
+        raise DriverError(f"refusing snippet directory {directory}: other users can write to it")
+
+
+def read_owned_snippet(path: Path) -> SnippetFile | None:
+    """Return the snippet's text and mode, None when absent, or refuse a file homelab-fleet did not write.
 
     An empty file counts as owned, so an operator can create it before the first apply.
 
     Raises:
-        DriverError: The path is not a regular file (a symlink, say), cannot be read, or lacks `SNIPPET_HEADER`.
+        DriverError: The directory is untrusted, or the path is not a regular file (a symlink, say), cannot be read, or
+            lacks `SNIPPET_HEADER`.
     """
+    _check_directory(path.parent)
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -136,33 +202,27 @@ def read_owned_snippet(path: Path) -> str | None:
         raise DriverError(f"cannot read {path}: {type(error).__name__}") from error
     if text and not text.startswith(SNIPPET_HEADER):
         raise DriverError(f"refusing to overwrite {path}: homelab-fleet did not write it (no {SNIPPET_HEADER!r} line)")
-    return text
+    return SnippetFile(text, stat.S_IMODE(info.st_mode))
 
 
-def replace_snippet(path: Path, text: str | None) -> None:
-    """Atomically replace the snippet with `text`, keeping its mode, or remove it when `text` is None.
+def replace_snippet(path: Path, snippet: SnippetFile | None) -> None:
+    """Atomically replace the file at `path` with `snippet`, or remove it for None.
 
     Raises:
-        DriverError: The directory is missing, or the write or removal failed.
+        DriverError: The write or removal failed.
     """
     try:
-        if text is None:
+        if snippet is None:
             path.unlink(missing_ok=True)
             return
-        if not path.parent.is_dir():
-            raise DriverError(f"{path.parent} does not exist; create it and import the snippet from the Caddyfile")
-        try:
-            mode = stat.S_IMODE(path.lstat().st_mode)
-        except FileNotFoundError:
-            mode = _DEFAULT_MODE
         fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".homelab-fleet-", suffix=".tmp")
         tmp = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
-                handle.write(text.encode("utf-8"))
+                handle.write(snippet.text.encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            tmp.chmod(mode)
+            tmp.chmod(snippet.mode)
             tmp.replace(path)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -171,46 +231,57 @@ def replace_snippet(path: Path, text: str | None) -> None:
         raise DriverError(f"writing {path} failed: {type(error).__name__}") from error
 
 
-def caddy_argv(cfg: CaddyProxyConfig, *args: str) -> list[str]:
-    """Build a `caddy` command against the Caddyfile, run inside the container under docker_compose."""
-    prefix = ["docker", "exec", cfg.container_name, "caddy"] if cfg.deployment == "docker_compose" else ["caddy"]
-    return [*prefix, *args, "--config", cfg.caddyfile_path, "--adapter", "caddyfile"]
-
-
-async def _run_caddy(cmd: CommandRunner, cfg: CaddyProxyConfig, timeout_s: float, *args: str) -> str:
-    rc, out, err = await cmd.run(caddy_argv(cfg, *args), timeout_s=max(timeout_s, 60.0))
-    if rc != 0:
-        detail = scrub_secrets_in_text(err.strip())[-_STDERR_LIMIT:]
-        raise DriverError(f"caddy {' '.join(args)} exited {rc}: {detail}")
-    return out
-
-
-async def validate_caddyfile(
-    cmd: CommandRunner, cfg: CaddyProxyConfig, timeout_s: float, expected_route_ids: set[str]
-) -> None:
-    """Adapt and provision the whole Caddyfile without running it, and check it serves every snippet route.
+def restore_snippets(priors: Mapping[Path, SnippetFile | None], error: BaseException) -> None:
+    """Put the snippet files back as they were before an apply that failed with `error`.
 
     Raises:
-        DriverError: Caddy rejects the Caddyfile, or it does not import the snippet.
+        DriverRecoveryError: A file could not be restored.
     """
-    out = await _run_caddy(cmd, cfg, timeout_s, "adapt", "--validate")
     try:
-        doc: JsonValue = json.loads(out)
+        for path, prior in priors.items():
+            replace_snippet(path, prior)
+    except DriverError as recovery_error:
+        raise DriverRecoveryError(f"{error}; restoring the previous Caddy snippet failed: {recovery_error}") from error
+
+
+async def adapt_caddyfile(client: httpx.AsyncClient, base: str, caddyfile_path: str) -> JsonValue:
+    """Have the running Caddy adapt its Caddyfile, imports included, without loading it.
+
+    Raises:
+        DriverError: Caddy rejected the Caddyfile (a syntax error or an ambiguous site, say).
+    """
+    resp = await client.post(
+        f"{base}/adapt", content=f"import {caddyfile_path}\n", headers={"Content-Type": "text/caddyfile"}
+    )
+    if resp.status_code >= 400:
+        detail = scrub_secrets_in_text(resp.text.strip())[:_ERROR_LIMIT]
+        raise DriverError(f"Caddy could not adapt {caddyfile_path} with homelab-fleet's snippet: {detail}")
+    try:
+        body = resp.json()
     except ValueError as error:
-        raise DriverError("caddy adapt printed no JSON config") from error
+        raise DriverError("Caddy POST /adapt returned no JSON") from error
+    if not isinstance(body, dict) or not isinstance(body.get("result"), dict):
+        raise DriverError("Caddy POST /adapt returned no adapted config")
+    result: JsonValue = body["result"]
+    return result
+
+
+def check_adapted(doc: JsonValue, expected_route_ids: set[str], caddyfile_path: str, snippet_path: str) -> None:
+    """Check the adapted config serves every snippet route and no other site block claims their hosts.
+
+    Raises:
+        DriverError: The Caddyfile does not import the snippet, or a hand-written site shadows one of its hosts.
+    """
     missing = expected_route_ids - route_markers(doc)
     if missing:
         raise DriverError(
-            f"{cfg.caddyfile_path} does not import {cfg.caddyfile_snippet_path}: routes {', '.join(sorted(missing))} "
-            "are missing from the adapted config. Add an `import` of the snippet (at the path Caddy sees) at the top "
-            "level of the Caddyfile."
+            f"{caddyfile_path} does not import {snippet_path}: routes {', '.join(sorted(missing))} are missing "
+            "from the adapted config. Add an `import` of the snippet (at the path Caddy sees) at the top level of "
+            "the Caddyfile."
         )
-
-
-async def reload_caddy(cmd: CommandRunner, cfg: CaddyProxyConfig, timeout_s: float) -> None:
-    """Load the Caddyfile into the running Caddy; Caddy keeps its previous config when the reload fails.
-
-    Raises:
-        DriverError: The reload failed.
-    """
-    await _run_caddy(cmd, cfg, timeout_s, "reload")
+    shadowed = shadowed_hosts(doc)
+    if shadowed:
+        raise DriverError(
+            f"{caddyfile_path} also serves {', '.join(shadowed)} outside homelab-fleet's snippet, so one site would "
+            "silently override the other; remove the hand-written block before applying."
+        )

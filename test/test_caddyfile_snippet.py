@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import hashlib
 import json
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -25,10 +29,10 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.drivers.brain import CaddyDriver
 from homelab_fleet.drivers.caddyfile import (
     CaddyRoute,
-    caddy_argv,
     read_owned_snippet,
     render_caddyfile_snippet,
     route_markers,
+    shadowed_hosts,
 )
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
@@ -69,60 +73,109 @@ http://fleet.box {
 """
 _OLD_SNIPPET = (
     "# Managed by homelab-fleet. Older render.\n\n"
-    "https://old.home.arpa:443 {\n\troute {\n\t\tvars homelab_fleet_route http-old\n\t}\n}\n"
+    'https://old.home.arpa:443 {\n\troute {\n\t\tvars homelab_fleet_route "http-old"\n\t}\n}\n'
 )
+_SITE_RE = re.compile(r"^(https?://)?([a-z0-9.-]+)(?::(\d+))? \{$")
+_MARKER_RE = re.compile(r'homelab_fleet_route "([^"]+)"')
 
 
-class _FakeCaddyCli:
-    """Stands in for the `caddy` CLI: `adapt` follows the Caddyfile's `import` lines, `reload` records what it loads."""
+class _FakeCaddyHost:
+    """A Caddy whose Admin API adapts the Caddyfile on disk the way Caddy does, and loads configs atomically.
 
-    def __init__(self, *, adapt_rc: int = 0, reload_rcs: Iterable[int] = ()) -> None:
-        self.calls: list[list[str]] = []
-        self.adapt_rc = adapt_rc
-        self.reload_rcs = list(reload_rcs)
-        self.loaded: list[set[str]] = []
+    `/adapt` follows `import` lines (globs included), rejects two site blocks with the same address, and merges two
+    addresses for the same host and port into one route with a subroute per site, as Caddy v2.11.9 does.
+    """
+
+    def __init__(self) -> None:
+        self.config: JsonValue = {"apps": {"http": {"servers": {"booted": {"listen": [":443"]}}}}}
+        self.adapt_status = 200
+        self.write_status = 200
+        self.on_write: Callable[[httpx.Request], None] | None = None
+        self.on_adapt: Callable[[httpx.Request], None] | None = None
+        self.adapts = 0
+        self.loads: list[set[str]] = []
+
+    @property
+    def etag(self) -> str:
+        return f'"/config/ {hashlib.sha256(json.dumps(self.config, sort_keys=True).encode()).hexdigest()[:8]}"'
 
     @staticmethod
-    def _markers(caddyfile: Path) -> list[str]:
-        markers: list[str] = []
-        for line in caddyfile.read_text().splitlines():
-            imported = Path(line.removeprefix("import ").strip()) if line.startswith("import ") else None
-            if imported is not None and imported.exists():
-                markers += re.findall(r"vars homelab_fleet_route (\S+)", imported.read_text())
-        return markers
+    def _lines(path: Path) -> list[str]:
+        lines: list[str] = []
+        for line in path.read_text().splitlines():
+            if line.startswith("import "):
+                pattern = Path(line.removeprefix("import ").strip())
+                for imported in sorted(pattern.parent.glob(pattern.name)):
+                    lines += _FakeCaddyHost._lines(imported)
+            else:
+                lines.append(line)
+        return lines
 
-    async def run(
-        self,
-        argv: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        stdin_bytes: bytes | None = None,
-        timeout_s: float = 30.0,
-    ) -> tuple[int, str, str]:
-        args = list(argv)
-        self.calls.append(args)
-        markers = self._markers(Path(args[args.index("--config") + 1]))
-        if args[1] == "adapt":
-            if self.adapt_rc:
-                return self.adapt_rc, "", "Error: adapting config using caddyfile: ambiguous site definition"
-            routes = [
-                {
-                    "handle": [
-                        {"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "homelab_fleet_route": m}]}]}
-                    ]
-                }
-                for m in markers
-            ]
-            return 0, json.dumps({"apps": {"http": {"servers": {"srv0": {"routes": routes}}}}}), ""
-        assert args[1] == "reload", args
-        rc = self.reload_rcs.pop(0) if self.reload_rcs else 0
-        if rc:
-            return rc, "", "Error: loading new config: http app module: start: listening on :443: address in use"
-        self.loaded.append(set(markers))
-        return 0, "", ""
+    def _adapt(self, caddyfile: Path) -> JsonValue:
+        sites: dict[int, dict[str, list[str | None]]] = {}
+        keys: set[str] = set()
+        lines = self._lines(caddyfile)
+        for index, line in enumerate(lines):
+            site = _SITE_RE.match(line)
+            if site is None:
+                continue
+            if line in keys:
+                raise ValueError(f"ambiguous site definition: {line[:-2]}")
+            keys.add(line)
+            body = lines[index + 1 : lines.index("}", index)]
+            marker = next((found.group(1) for text in body if (found := _MARKER_RE.search(text))), None)
+            port = int(site.group(3) or (80 if site.group(1) == "http://" else 443))
+            sites.setdefault(port, {}).setdefault(site.group(2), []).append(marker)
+        servers: dict[str, JsonValue] = {}
+        for port, hosts in sorted(sites.items()):
+            routes: list[JsonValue] = []
+            for host, markers in hosts.items():
+                handle: list[JsonValue] = [
+                    {
+                        "handler": "subroute",
+                        "routes": [
+                            {"handle": [{"handler": "vars", "homelab_fleet_route": m} if m else {"handler": "file"}]}
+                        ],
+                    }
+                    for m in markers
+                ]
+                routes.append({"match": [{"host": [host]}], "handle": handle, "terminal": True})
+            servers[f"srv{port}"] = {"listen": [f":{port}"], "routes": routes}
+        return {"apps": {"http": {"servers": servers}}}
 
-    def verbs(self) -> list[str]:
-        return [call[1] for call in self.calls]
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/adapt":
+            self.adapts += 1
+            if self.on_adapt is not None:
+                self.on_adapt(request)
+            if self.adapt_status >= 400:
+                return httpx.Response(self.adapt_status, json={"error": "adapting config using caddyfile: boom"})
+            try:
+                result = self._adapt(Path(request.content.decode().removeprefix("import ").strip()))
+            except ValueError as error:
+                return httpx.Response(400, json={"error": f"adapting config using caddyfile: {error}"})
+            return httpx.Response(200, json={"warnings": [], "result": result})
+        if request.url.path != "/config/":
+            return httpx.Response(404)
+        if request.method == "GET":
+            return httpx.Response(200, content=json.dumps(self.config), headers={"Etag": self.etag})
+        if request.headers.get("If-Match") != self.etag:
+            return httpx.Response(412)
+        if self.write_status >= 400:
+            return httpx.Response(self.write_status, json={"error": "loading new config: provision http: boom"})
+        self.config = json.loads(request.content)
+        self.loads.append(route_markers(self.config))
+        if self.on_write is not None:
+            self.on_write(request)
+        return httpx.Response(200)
+
+    def context(self, *, local: str | None = "brain-1", hostname: str = "brain-1") -> DriverContext:
+        transport = httpx.MockTransport(self.handler)
+        return DriverContext(
+            http_client_factory=lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s),
+            local_host_node_id=local,
+            observed_hostname=hostname,
+        )
 
 
 def _step(step_id: str = "step-caddy") -> PlanStep:
@@ -136,6 +189,9 @@ def _step(step_id: str = "step-caddy") -> PlanStep:
         summary="update caddy-1",
         verification=VerificationSpec(check_kind="driver_observe", target="caddy-1"),
     )
+
+
+_NO_SNAPSHOT = ApplySnapshot(node_id="caddy-1", driver_kind="caddy_proxy")
 
 
 def _box_edge() -> TopologyEdge:
@@ -155,12 +211,11 @@ def _snippet_node(snippet: Path, caddyfile: Path) -> FleetNode:
         {
             **caddy.config.model_dump(),
             "management": "caddyfile_snippet",
-            "deployment": "systemd",
             "caddyfile_snippet_path": str(snippet),
             "caddyfile_path": str(caddyfile),
         }
     )
-    return caddy.model_copy(update={"config": config})
+    return caddy.model_copy(update={"config": config, "overrides": {"admin_url": "http://caddy.test:2019"}})
 
 
 def _with_node(graph: TopologyGraph, node: FleetNode, *extra_edges: TopologyEdge) -> TopologyGraph:
@@ -172,27 +227,25 @@ def _host(tmp_path: Path, *, imports_snippet: bool = True) -> tuple[Path, Path, 
     """A Caddy host directory: the hand-written Caddyfile, an empty `fleet.d/`, and the snippet-mode graph."""
     snippet = tmp_path / "fleet.d" / "homelab-fleet.caddy"
     snippet.parent.mkdir(parents=True)
+    snippet.parent.chmod(0o755)
     caddyfile = tmp_path / "Caddyfile"
-    caddyfile.write_text(_HAND_WRITTEN.replace("IMPORT_LINE\n", f"import {snippet}\n" if imports_snippet else ""))
+    import_line = f"import {snippet.parent}/*.caddy\n" if imports_snippet else ""
+    caddyfile.write_text(_HAND_WRITTEN.replace("IMPORT_LINE\n", import_line))
     graph = _with_node(default_topology(), _snippet_node(snippet, caddyfile), _box_edge())
     return snippet, caddyfile, graph
 
 
-def _ctx(cli: _FakeCaddyCli, *, local: str | None = "brain-1", hostname: str = "brain-1") -> DriverContext:
-    return DriverContext(cmd=cli, local_host_node_id=local, observed_hostname=hostname)
-
-
 def test_snippet_renders_ordered_site_blocks() -> None:
     routes = [
-        CaddyRoute("http-dns-ui", "dns.home.arpa", "https", "192.168.2.3:8443", True, "192.168.2.2:9091"),
-        CaddyRoute("http-fleet-box", "vault.box", "lan_http", "192.168.2.2:8222", False, None),
+        CaddyRoute("http-dns-ui", "dns.home.arpa", "https", "192.168.2.3:80", True, "192.168.2.2:9091"),
+        CaddyRoute("123", "vault.box", "lan_http", "192.168.2.2:8222", False, None),
     ]
     assert render_caddyfile_snippet("caddy-1", routes, http_port=80, https_port=443) == (
         "# Managed by homelab-fleet. Every apply rewrites this file for caddy-1; edit the topology.\n"
         "\n"
         "https://dns.home.arpa:443 {\n"
         "\troute {\n"
-        "\t\tvars homelab_fleet_route http-dns-ui\n"
+        '\t\tvars homelab_fleet_route "http-dns-ui"\n'
         "\t\trequest_header -Remote-User\n"
         "\t\trequest_header -Remote-Groups\n"
         "\t\trequest_header -Remote-Name\n"
@@ -201,14 +254,18 @@ def test_snippet_renders_ordered_site_blocks() -> None:
         "\t\t\turi /api/authz/forward-auth\n"
         "\t\t\tcopy_headers Remote-User Remote-Groups Remote-Name Remote-Email\n"
         "\t\t}\n"
-        "\t\treverse_proxy https://192.168.2.3:8443\n"
+        "\t\treverse_proxy 192.168.2.3:80 {\n"
+        "\t\t\ttransport http {\n"
+        "\t\t\t\ttls\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
         "\t}\n"
         "}\n"
         "\n"
         "http://vault.box:80 {\n"
         "\t@homelab_fleet_lan remote_ip 192.168.0.0/16 172.16.0.0/12 10.0.0.0/8 127.0.0.0/8 fd00::/8 ::1\n"
         "\troute @homelab_fleet_lan {\n"
-        "\t\tvars homelab_fleet_route http-fleet-box\n"
+        '\t\tvars homelab_fleet_route "123"\n'
         "\t\trequest_header -Remote-User\n"
         "\t\trequest_header -Remote-Groups\n"
         "\t\trequest_header -Remote-Name\n"
@@ -225,7 +282,7 @@ def test_snippet_renders_ordered_site_blocks() -> None:
     [
         CaddyRoute("http-x", "evil.example {\n\trespond 200", "https", "10.0.0.1:80", False, None),
         CaddyRoute("http-x", "ok.example", "https", "10.0.0.1:80 {", False, None),
-        CaddyRoute("http-x\n}", "ok.example", "https", "10.0.0.1:80", False, None),
+        CaddyRoute('http-x"\n}', "ok.example", "https", "10.0.0.1:80", False, None),
         CaddyRoute("http-x", "ok.example", "https", "10.0.0.1:80", False, "auth:9091\n\turi /"),
     ],
 )
@@ -234,22 +291,26 @@ def test_snippet_refuses_tokens_that_could_add_directives(route: CaddyRoute) -> 
         render_caddyfile_snippet("caddy-1", [route], http_port=80, https_port=443)
 
 
-def test_route_markers_and_caddy_argv() -> None:
-    doc: JsonValue = {
-        "apps": {
-            "http": {"servers": {"a": {"routes": [{"handle": [{"handler": "vars", "homelab_fleet_route": "x"}]}]}}}
-        }
-    }
-    assert route_markers(doc) == {"x"}
+def _route(host: str, *handlers: JsonValue) -> JsonValue:
+    return {"match": [{"host": [host]}], "handle": list(handlers)}
+
+
+def _servers(**servers: list[JsonValue]) -> JsonValue:
+    return {"apps": {"http": {"servers": {name: {"routes": routes} for name, routes in servers.items()}}}}
+
+
+def test_route_markers_and_shadowed_hosts() -> None:
+    ours: JsonValue = {"handler": "subroute", "routes": [{"handle": [{"handler": "vars", "homelab_fleet_route": "x"}]}]}
+    theirs: JsonValue = {"handler": "subroute", "routes": [{"handle": [{"handler": "static_response"}]}]}
+
+    assert route_markers(_servers(srv0=[_route("a.example", ours)])) == {"x"}
     assert route_markers({"handler": "vars", "other": "y"}) == set()
-    docker = CaddyProxyConfig(
-        host_node_id="brain-1", management="caddyfile_snippet", caddyfile_snippet_path="/s/f.caddy"
-    )
-    assert caddy_argv(docker, "reload") == [
-        *("docker", "exec", "caddy", "caddy", "reload"),
-        *("--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"),
-    ]
-    assert caddy_argv(docker.model_copy(update={"deployment": "systemd"}), "reload")[:2] == ["caddy", "reload"]
+    assert shadowed_hosts(_servers(srv0=[_route("a.example", ours), _route("b.example", theirs)])) == []
+    # Two addresses for one host merged into a single route: the first site silently wins.
+    assert shadowed_hosts(_servers(srv0=[_route("a.example", ours, theirs)])) == ["a.example"]
+    # Overlapping routes side by side on one listener.
+    assert shadowed_hosts(_servers(srv0=[_route("A.example", ours), _route("a.example", theirs)])) == ["a.example"]
+    assert shadowed_hosts(_servers(s1=[_route("a.example", ours)], s2=[_route("a.example", theirs)])) == []
 
 
 @pytest.mark.parametrize(
@@ -260,7 +321,7 @@ def test_route_markers_and_caddy_argv() -> None:
         ({"caddyfile_snippet_path": "/srv/homelab/Caddy/Caddyfile"}, "absolute '.caddy'"),
         ({"caddyfile_snippet_path": "/srv/homelab/../etc/x.caddy"}, "absolute '.caddy'"),
         ({"caddyfile_path": "/etc/caddy/../Caddyfile"}, "caddyfile_path"),
-        ({"container_name": "--privileged"}, "container_name"),
+        ({"caddyfile_path": "/etc/caddy/Caddyfile\nrespond 200"}, "caddyfile_path"),
     ],
 )
 def test_snippet_settings_are_validated(update: dict[str, str], error: str) -> None:
@@ -269,156 +330,269 @@ def test_snippet_settings_are_validated(update: dict[str, str], error: str) -> N
 
 
 @POSIX_ONLY
-async def test_apply_writes_only_the_snippet_then_validates_and_reloads(tmp_path: Path) -> None:
+async def test_apply_writes_only_the_snippet_and_loads_what_caddy_adapted(tmp_path: Path) -> None:
     snippet, caddyfile, graph = _host(tmp_path)
     hand_written = caddyfile.read_bytes()
-    cli = _FakeCaddyCli()
+    caddy = _FakeCaddyHost()
+    booted = copy.deepcopy(caddy.config)
     driver = CaddyDriver()
 
-    outcome = await driver.apply_step(_step(), default_topology(), graph, _ctx(cli))
+    outcome = await driver.apply_step(_step(), default_topology(), graph, caddy.context())
 
-    assert outcome.status == "ok" and outcome.changes == [f"file:{snippet}", "caddy:reload"]
-    assert cli.verbs() == ["adapt", "reload"]
-    assert cli.loaded == [{"http-fleet-box", "http-vault"}]
+    assert outcome.status == "ok" and outcome.changes == [f"file:{snippet}", "caddy:load"]
+    assert caddy.loads == [{"http-fleet-box", "http-vault"}]
     assert caddyfile.read_bytes() == hand_written
     assert sorted(p.name for p in snippet.parent.iterdir()) == ["homelab-fleet.caddy"]
-    assert read_owned_snippet(snippet) is not None and "http://vault.box:80 {" in snippet.read_text()
+    assert (snippet.stat().st_mode & 0o777) == 0o644 and read_owned_snippet(snippet) is not None
 
-    again = await driver.apply_step(_step("step-again"), graph, graph, _ctx(cli))
-    assert again.status == "ok" and again.changes == [] and cli.verbs() == ["adapt", "reload"]
+    again = await driver.apply_step(_step("step-again"), graph, graph, caddy.context())
+    assert again.status == "ok" and again.changes == [] and caddy.adapts == 2 and len(caddy.loads) == 1
 
-    rolled = await driver.rollback_step(
-        _step(), ApplySnapshot(node_id="caddy-1", driver_kind="caddy_proxy"), graph, _ctx(cli)
-    )
+    rolled = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
     assert rolled.status == "rolled_back"
-    assert not snippet.exists() and cli.loaded[-1] == set()
+    assert not snippet.exists() and caddy.config == booted
     assert caddyfile.read_bytes() == hand_written
 
 
 @POSIX_ONLY
-async def test_failed_validation_restores_the_previous_snippet_without_reloading(tmp_path: Path) -> None:
-    snippet, _caddyfile, graph = _host(tmp_path)
-    snippet.write_text(_OLD_SNIPPET)
-    cli = _FakeCaddyCli(adapt_rc=1)
-
-    with pytest.raises(DriverError, match="ambiguous site definition") as failed:
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli))
-
-    assert not isinstance(failed.value, DriverRecoveryError)
-    assert snippet.read_text() == _OLD_SNIPPET
-    assert cli.verbs() == ["adapt"]
-
-
-@POSIX_ONLY
-async def test_failed_reload_restores_and_reloads_the_previous_snippet(tmp_path: Path) -> None:
-    snippet, _caddyfile, graph = _host(tmp_path)
-    snippet.write_text(_OLD_SNIPPET)
-    cli = _FakeCaddyCli(reload_rcs=[1, 0])
-
-    with pytest.raises(DriverError, match="address in use") as failed:
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli))
-
-    assert not isinstance(failed.value, DriverRecoveryError)
-    assert snippet.read_text() == _OLD_SNIPPET
-    assert cli.verbs() == ["adapt", "reload", "reload"] and cli.loaded == [{"http-old"}]
-
-
-@POSIX_ONLY
-async def test_reload_failure_that_cannot_be_undone_is_a_recovery_error(tmp_path: Path) -> None:
-    snippet, _caddyfile, graph = _host(tmp_path)
-    cli = _FakeCaddyCli(reload_rcs=[1, 1])
-
-    with pytest.raises(DriverRecoveryError, match="restoring the previous Caddy snippet failed"):
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli))
-
-    assert not snippet.exists()
-
-
-@POSIX_ONLY
-async def test_caddyfile_that_does_not_import_the_snippet_is_refused(tmp_path: Path) -> None:
-    snippet, _caddyfile, graph = _host(tmp_path, imports_snippet=False)
-    cli = _FakeCaddyCli()
+async def test_unchanged_snippet_still_proves_the_import(tmp_path: Path) -> None:
+    snippet, caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+    caddyfile.write_text(caddyfile.read_text().replace(f"import {snippet.parent}/*.caddy\n", ""))
 
     with pytest.raises(DriverError, match="does not import"):
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli))
+        await CaddyDriver().apply_step(_step("again"), graph, graph, caddy.context())
 
-    assert not snippet.exists() and cli.verbs() == ["adapt"]
+    assert "vault.box" in snippet.read_text()
+
+
+def _fail_adapt(caddy: _FakeCaddyHost, _caddyfile: Path) -> None:
+    caddy.adapt_status = 400
+
+
+def _duplicate_site(_caddy: _FakeCaddyHost, caddyfile: Path) -> None:
+    caddyfile.write_text(caddyfile.read_text().replace("http://fleet.box {", "http://vault.box:80 {"))
+
+
+def _shadowing_site(_caddy: _FakeCaddyHost, caddyfile: Path) -> None:
+    caddyfile.write_text(caddyfile.read_text() + "\nhttp://vault.box {\n\trespond 200\n}\n")
+
+
+def _drop_import(_caddy: _FakeCaddyHost, caddyfile: Path) -> None:
+    caddyfile.write_text(caddyfile.read_text().replace("import ", "# import "))
+
+
+def _refuse_load(caddy: _FakeCaddyHost, _caddyfile: Path) -> None:
+    caddy.write_status = 500
 
 
 @POSIX_ONLY
-async def test_files_homelab_fleet_did_not_write_are_never_replaced(tmp_path: Path) -> None:
-    snippet, _caddyfile, graph = _host(tmp_path)
-    snippet.write_text("vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n")
-    cli = _FakeCaddyCli()
+@pytest.mark.parametrize(
+    ("mutate", "error"),
+    [
+        (_fail_adapt, "could not adapt"),
+        (_duplicate_site, "ambiguous site definition"),
+        (_shadowing_site, "also serves vault.box"),
+        (_drop_import, "does not import"),
+        (_refuse_load, "HTTP 500"),
+    ],
+)
+async def test_refused_changes_restore_the_previous_snippet_and_running_config(
+    tmp_path: Path, mutate: Callable[[_FakeCaddyHost, Path], None], error: str
+) -> None:
+    snippet, caddyfile, graph = _host(tmp_path)
+    snippet.write_text(_OLD_SNIPPET)
+    snippet.chmod(0o640)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    mutate(caddy, caddyfile)
 
+    with pytest.raises(DriverError, match=error) as failed:
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert snippet.read_text() == _OLD_SNIPPET and (snippet.stat().st_mode & 0o777) == 0o640
+    assert caddy.config == running
+
+
+@POSIX_ONLY
+async def test_a_config_changed_since_the_read_is_never_overwritten(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
+
+    def edit(_request: httpx.Request) -> None:
+        caddy.config = edited
+
+    caddy.on_adapt = edit
+    with pytest.raises(DriverError, match="HTTP 412") as failed:
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert failed.value.retryable and not snippet.exists() and caddy.config == edited
+
+
+@POSIX_ONLY
+async def test_a_load_cut_off_mid_request_puts_the_previous_config_back(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+
+    def drop_connection(request: httpx.Request) -> None:
+        caddy.on_write = None
+        raise httpx.ReadError("connection reset", request=request)
+
+    caddy.on_write = drop_connection
+    with pytest.raises(DriverError, match="ReadError"):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert not snippet.exists() and caddy.config == running and len(caddy.loads) == 2
+
+
+@POSIX_ONLY
+async def test_a_cut_off_load_that_cannot_be_undone_is_a_recovery_error(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+
+    def drop_connection(request: httpx.Request) -> None:
+        caddy.write_status = 500
+        raise httpx.ReadError("connection reset", request=request)
+
+    caddy.on_write = drop_connection
+    with pytest.raises(DriverRecoveryError, match="restoring Caddy's previous config failed"):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+
+@POSIX_ONLY
+async def test_cancellation_after_the_write_restores_the_previous_snippet(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    snippet.write_text(_OLD_SNIPPET)
+    caddy = _FakeCaddyHost()
+
+    def cancel(_request: httpx.Request) -> None:
+        assert "vault.box" in snippet.read_text()
+        raise asyncio.CancelledError
+
+    caddy.on_adapt = cancel
+    with pytest.raises(asyncio.CancelledError):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert snippet.read_text() == _OLD_SNIPPET
+
+
+@POSIX_ONLY
+async def test_files_and_directories_homelab_fleet_does_not_own_are_refused(tmp_path: Path) -> None:
+    snippet, caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    snippet.write_text("vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n")
     with pytest.raises(DriverError, match="did not write it"):
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli))
-    assert snippet.read_text().startswith("vault.box {") and cli.calls == []
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+    assert snippet.read_text().startswith("vault.box {")
 
     target = tmp_path / "elsewhere.caddy"
     target.write_text("# Managed by homelab-fleet.\n")
     snippet.unlink()
     snippet.symlink_to(target)
     with pytest.raises(DriverError, match="not a regular file"):
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli))
-    assert target.read_text() == "# Managed by homelab-fleet.\n" and cli.calls == []
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+    assert target.read_text() == "# Managed by homelab-fleet.\n"
+
+    snippet.unlink()
+    snippet.parent.chmod(0o775)
+    with pytest.raises(DriverError, match="other users can write"):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+    snippet.parent.chmod(0o755)
+
+    real_dir = tmp_path / "real.d"
+    real_dir.mkdir()
+    real_dir.chmod(0o755)
+    linked = tmp_path / "linked.d"
+    linked.symlink_to(real_dir)
+    linked_graph = _with_node(graph, _snippet_node(linked / "homelab-fleet.caddy", caddyfile))
+    with pytest.raises(DriverError, match="symlinks are refused"):
+        await CaddyDriver().apply_step(_step(), linked_graph, linked_graph, caddy.context())
+    assert list(real_dir.iterdir()) == [] and caddy.adapts == 0
 
 
 @POSIX_ONLY
 @pytest.mark.parametrize(("local", "hostname"), [(None, "brain-1"), ("pihole-host", "brain-1"), ("brain-1", "other")])
 async def test_snippet_mode_applies_only_on_the_caddy_host(tmp_path: Path, local: str | None, hostname: str) -> None:
     snippet, _caddyfile, graph = _host(tmp_path)
-    cli = _FakeCaddyCli()
+    caddy = _FakeCaddyHost()
 
     with pytest.raises(DriverError, match="refusing to write the Caddy snippet"):
-        await CaddyDriver().apply_step(_step(), graph, graph, _ctx(cli, local=local, hostname=hostname))
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context(local=local, hostname=hostname))
 
-    assert not snippet.exists() and cli.calls == []
+    assert not snippet.exists() and caddy.adapts == 0
 
 
 @POSIX_ONLY
-async def test_moving_the_snippet_removes_the_old_file_and_rollback_restores_it(tmp_path: Path) -> None:
+async def test_moving_the_snippet_removes_the_old_file_and_rollback_restores_both(tmp_path: Path) -> None:
     snippet, caddyfile, before = _host(tmp_path)
     snippet.write_text(_OLD_SNIPPET)
+    snippet.chmod(0o600)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
     moved = tmp_path / "fleet.d" / "moved.caddy"
-    caddyfile.write_text(caddyfile.read_text().replace(str(snippet), str(moved)))
     after = _with_node(before, _snippet_node(moved, caddyfile))
-    cli = _FakeCaddyCli()
     driver = CaddyDriver()
 
-    outcome = await driver.apply_step(_step(), before, after, _ctx(cli))
+    outcome = await driver.apply_step(_step(), before, after, caddy.context())
 
-    assert outcome.changes == [f"file:{snippet}", f"file:{moved}", "caddy:reload"]
-    assert not snippet.exists() and moved.exists()
-    await driver.rollback_step(_step(), ApplySnapshot(node_id="caddy-1", driver_kind="caddy_proxy"), before, _ctx(cli))
-    assert snippet.read_text() == _OLD_SNIPPET and not moved.exists()
+    assert outcome.changes == [f"file:{snippet}", f"file:{moved}", "caddy:load"]
+    assert not snippet.exists() and moved.exists() and caddy.loads == [{"http-fleet-box", "http-vault"}]
+    await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
+    assert snippet.read_text() == _OLD_SNIPPET and (snippet.stat().st_mode & 0o777) == 0o600
+    assert not moved.exists() and caddy.config == running
+
+
+@POSIX_ONLY
+async def test_a_failed_rollback_keeps_its_record_for_a_retry(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+
+    caddy.write_status = 500
+    with pytest.raises(DriverError, match="HTTP 500"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    caddy.write_status = 200
+    await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert caddy.config == running and not snippet.exists() and driver._applied == {}
+
+
+async def test_admin_api_rollback_restores_what_the_apply_itself_read() -> None:
+    """Switching back from caddyfile_snippet: its snapshot holds no servers, so rollback uses the apply's own read."""
+    prior: dict[str, Any] = {"homelab_fleet_https": {"listen": [":443"], "routes": [], "tls_connection_policies": [{}]}}
+    caddy = _FakeCaddyHost()
+    caddy.config = {"apps": {"http": {"servers": copy.deepcopy(prior)}}}
+    base = default_topology()
+    node = base.node_map()["caddy-1"].model_copy(update={"overrides": {"admin_url": "http://caddy.test:2019"}})
+    graph = _with_node(base, node)
+    driver = CaddyDriver()
+    snippet_snapshot = ApplySnapshot(
+        node_id="caddy-1", driver_kind="caddy_proxy", payload={"management": "caddyfile_snippet"}
+    )
+
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert caddy.config != {"apps": {"http": {"servers": prior}}}
+    await driver.rollback_step(_step(), snippet_snapshot, graph, caddy.context())
+
+    assert caddy.config == {"apps": {"http": {"servers": prior}}}
 
 
 @POSIX_ONLY
 async def test_live_planner_switches_to_snippet_mode_and_leaves_the_caddyfile_byte_identical(tmp_path: Path) -> None:
-    """`planner.apply` in `live_driver_apply` mode: the snippet changes, every hand-written block stays as it was.
-
-    The Admin API refuses connections, as on a Caddyfile host where it listens only inside Caddy's container, and
-    switching the committed admin_api node to caddyfile_snippet must not depend on it.
-    """
+    """Live `planner.apply` changes only the snippet; every hand-written block stays byte-identical."""
     snippet, caddyfile, graph = _host(tmp_path / "host")
     hand_written = caddyfile.read_bytes()
-    cli = _FakeCaddyCli()
-
-    def refuse(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection refused", request=request)
-
+    caddy = _FakeCaddyHost()
+    booted = copy.deepcopy(caddy.config)
     driver = CaddyDriver()
     rt = build_runtime(
-        DataPaths(tmp_path / "runtime"),
-        driver_registry=LiveDriverRegistry((driver,)),
-        driver_context=DriverContext(
-            cmd=cli,
-            observed_hostname="brain-1",
-            http_client_factory=lambda timeout_s, _verify: httpx.AsyncClient(
-                transport=httpx.MockTransport(refuse), timeout=timeout_s
-            ),
-        ),
+        DataPaths(tmp_path / "runtime"), driver_registry=LiveDriverRegistry((driver,)), driver_context=caddy.context()
     )
     await rt.start()
     try:
@@ -448,12 +622,11 @@ async def test_live_planner_switches_to_snippet_mode_and_leaves_the_caddyfile_by
 
         rolled_back = await planner.rollback_run(RunRef(run_id=await apply("snippet-try")))
         assert rolled_back.status == "rolled_back"
-        assert not snippet.exists() and caddyfile.read_bytes() == hand_written
-        assert cli.loaded == [{"http-fleet-box", "http-vault"}, set()]
+        assert not snippet.exists() and caddyfile.read_bytes() == hand_written and caddy.config == booted
 
         confirmed = await planner.confirm_run(RunRef(run_id=await apply("snippet-keep")))
         assert confirmed.status == "completed"
         assert "vault.box" in snippet.read_text() and caddyfile.read_bytes() == hand_written
-        assert driver._applied == {}
+        assert route_markers(caddy.config) == {"http-fleet-box", "http-vault"} and driver._applied == {}
     finally:
         await rt.stop()

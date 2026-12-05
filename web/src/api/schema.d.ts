@@ -1441,11 +1441,6 @@ export interface components {
             /** Caddyfile Snippet Path */
             caddyfile_snippet_path?: string | null;
             /**
-             * Container Name
-             * @default caddy
-             */
-            container_name: string;
-            /**
              * Deployment
              * @default docker_compose
              * @enum {string}
