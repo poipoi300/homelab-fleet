@@ -1175,6 +1175,23 @@ def _preflight(
                 enforced = any(pol.policy != "bypass" for pol in most_specific) and not any(
                     pol.policy == "bypass" for pol in most_specific
                 )
+            if enforced and edge.data.entrypoint == "lan_http":
+                # Authelia sets its session cookie `Secure` and does not support protecting plain-HTTP sites: browsers
+                # are always sent back to the login portal, and an Authorization header would cross the LAN in clear.
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="LAN_HTTP_AUTH_ROUTE",
+                        severity="error",
+                        message=(
+                            f"LAN-only HTTP route {edge.data.hostname!r} requires Authelia, which only protects HTTPS "
+                            "sites: browsers never send its session cookie over plain HTTP, so every browser request "
+                            "would be denied. Use the https entrypoint, or, if the upstream authenticates clients "
+                            "itself, set auth_required=false and record why in a justified bypass auth_policy."
+                        ),
+                        node_ids=[edge.source_node, target.id],
+                        edge_ids=[edge.id],
+                    )
+                )
             if not enforced:
                 diagnostics.append(
                     PreflightDiagnostic(

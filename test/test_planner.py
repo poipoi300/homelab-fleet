@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from homelab_fleet.domain.planner import build_plan, find_cut_vertices
 from homelab_fleet.domain.profiles import NodeProfile, resolve_profile
 from homelab_fleet.domain.provisioning import (
@@ -397,6 +399,39 @@ def test_planner_classifies_app_service_and_graph_diff_risks() -> None:
     assert len(rack_plan.all_steps()) == 1
     assert rack_plan.all_steps()[0].node_kind == "rack"
     assert rack_plan.highest_risk == "medium"
+
+
+def _plan_with_dns_ui_route(*, entrypoint: Literal["https", "lan_http"], auth_required: bool) -> list[str]:
+    base = default_topology()
+    route = TopologyEdge(
+        id="http-dns-ui",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="pihole-1",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(
+            hostname="dns.home.arpa", upstream_port=8080, auth_required=auth_required, entrypoint=entrypoint
+        ),
+    )
+    plan = build_plan(
+        base,
+        Draft(
+            draft_id="lan-http-auth",
+            title="Expose the Pi-hole UI",
+            base_revision=1,
+            created_at=1.0,
+            graph=base.model_copy(update={"edges": [*base.edges, route]}),
+        ),
+    )
+    return [f"{d.code}:{d.severity}:{','.join(d.edge_ids)}" for d in plan.diagnostics]
+
+
+def test_planner_blocks_lan_http_route_behind_authelia() -> None:
+    assert "LAN_HTTP_AUTH_ROUTE:error:http-dns-ui" in _plan_with_dns_ui_route(entrypoint="lan_http", auth_required=True)
+    cases: tuple[tuple[Literal["https", "lan_http"], bool], ...] = (("https", True), ("lan_http", False))
+    for entrypoint, auth_required in cases:
+        codes = _plan_with_dns_ui_route(entrypoint=entrypoint, auth_required=auth_required)
+        assert not any(code.startswith("LAN_HTTP_AUTH_ROUTE") for code in codes), (entrypoint, auth_required)
 
 
 def test_planner_blocks_auth_bypass_and_invalid_profile_overrides() -> None:
