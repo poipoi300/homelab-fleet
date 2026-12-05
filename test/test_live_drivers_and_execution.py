@@ -1374,10 +1374,12 @@ async def test_phase2_driver_error_paths_and_edge_cases(
         await caddy_drv.observe(wrong_node, graph, err_ctx)
     with pytest.raises(DriverError):
         await caddy_drv.snapshot(wrong_node, graph, err_ctx)
-    with pytest.raises(DriverError):
-        await caddy_drv.snapshot(caddy_node, graph, err_ctx)
-    with pytest.raises(DriverError):
-        await caddy_drv.snapshot(caddy_node, graph, net_ctx)
+    # An unreachable Admin API is recorded rather than fatal; a rollback that would need it then refuses.
+    for unreachable_ctx in (err_ctx, net_ctx):
+        unavailable = await caddy_drv.snapshot(caddy_node, graph, unreachable_ctx)
+        assert "admin_api_unavailable" in unavailable.payload
+        with pytest.raises(DriverError, match="no snapshot"):
+            await caddy_drv.rollback_step(_step("s", "caddy-1", "caddy_proxy"), unavailable, graph, unreachable_ctx)
     with pytest.raises(DriverError):
         await caddy_drv.apply_step(_step("s", "caddy-1", "caddy_proxy"), graph, graph, err_ctx)
     with pytest.raises(DriverError):

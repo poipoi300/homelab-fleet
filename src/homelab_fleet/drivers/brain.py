@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -26,10 +28,22 @@ from homelab_fleet.domain.topology import (
     WireGuardVpnConfig,
 )
 from homelab_fleet.drivers.base import NodeObservation
+from homelab_fleet.drivers.caddyfile import (
+    AUTHELIA_FORWARD_AUTH_URI,
+    IDENTITY_HEADERS,
+    PRIVATE_RANGES,
+    CaddyRoute,
+    read_owned_snippet,
+    reload_caddy,
+    render_caddyfile_snippet,
+    replace_snippet,
+    validate_caddyfile,
+)
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
     DriverError,
+    DriverRecoveryError,
     StepOutcome,
     host_identity_matches,
 )
@@ -58,10 +72,6 @@ def _authelia_health_url(node: FleetNode, graph: TopologyGraph) -> str:
 CADDY_MANAGED_SERVER_PREFIX = "homelab_fleet_"
 CADDY_MANAGED_ROUTE_ID_PREFIX = "homelab-fleet:"
 _CADDY_SERVER_NAMES: dict[str, str] = {"https": "homelab_fleet_https", "lan_http": "homelab_fleet_lan_http"}
-# Identity headers Authelia sets; clients must never be able to supply them to an upstream.
-_IDENTITY_HEADERS = ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"]
-# Caddy's `private_ranges` shorthand, which its JSON `remote_ip` matcher does not accept unexpanded.
-_PRIVATE_RANGES = ["192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8", "127.0.0.0/8", "fd00::/8", "::1"]
 _UNMANAGED_PREVIEW_LIMIT = 5
 
 
@@ -72,7 +82,7 @@ def _forward_auth_handler(authelia_addr: str) -> JsonValue:
     to the upstream; any other answer (a login redirect or 401) is sent to the client as is.
     """
     copy_routes: list[JsonValue] = [{"handle": [{"handler": "vars"}]}]
-    for header in _IDENTITY_HEADERS:
+    for header in IDENTITY_HEADERS:
         placeholder = f"{{http.reverse_proxy.header.{header}}}"
         copy_routes.append(
             {
@@ -83,7 +93,7 @@ def _forward_auth_handler(authelia_addr: str) -> JsonValue:
     return {
         "handler": "reverse_proxy",
         "upstreams": [{"dial": authelia_addr}],
-        "rewrite": {"method": "GET", "uri": "/api/authz/forward-auth"},
+        "rewrite": {"method": "GET", "uri": AUTHELIA_FORWARD_AUTH_URI},
         "headers": {
             "request": {
                 "set": {"X-Forwarded-Method": ["{http.request.method}"], "X-Forwarded-Uri": ["{http.request.uri}"]}
@@ -93,37 +103,30 @@ def _forward_auth_handler(authelia_addr: str) -> JsonValue:
     }
 
 
-def _caddy_route(edge_id: str, data: HttpUpstreamEdgeData, dial: str, authelia_addr: str | None) -> JsonValue:
-    handlers: list[JsonValue] = [{"handler": "headers", "request": {"delete": list(_IDENTITY_HEADERS)}}]
-    if authelia_addr is not None:
-        handlers.append({"handler": "subroute", "routes": [{"handle": [_forward_auth_handler(authelia_addr)]}]})
+def _caddy_route(route: CaddyRoute) -> JsonValue:
+    handlers: list[JsonValue] = [{"handler": "headers", "request": {"delete": list(IDENTITY_HEADERS)}}]
+    if route.authelia_addr is not None:
+        handlers.append({"handler": "subroute", "routes": [{"handle": [_forward_auth_handler(route.authelia_addr)]}]})
     handlers.append(
         {
             "handler": "reverse_proxy",
-            "upstreams": [{"dial": dial}],
-            "transport": {"protocol": "http", **({"tls": {}} if data.tls_upstream else {})},
+            "upstreams": [{"dial": route.dial}],
+            "transport": {"protocol": "http", **({"tls": {}} if route.tls_upstream else {})},
         }
     )
-    matcher: dict[str, JsonValue] = {"host": [data.hostname]}
-    if data.entrypoint == "lan_http":
-        matcher["remote_ip"] = {"ranges": list(_PRIVATE_RANGES)}
+    matcher: dict[str, JsonValue] = {"host": [route.hostname]}
+    if route.entrypoint == "lan_http":
+        matcher["remote_ip"] = {"ranges": list(PRIVATE_RANGES)}
     return {
-        "@id": f"{CADDY_MANAGED_ROUTE_ID_PREFIX}{edge_id}",
+        "@id": f"{CADDY_MANAGED_ROUTE_ID_PREFIX}{route.edge_id}",
         "match": [matcher],
         "handle": handlers,
         "terminal": True,
     }
 
 
-def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, JsonValue]:
-    """Compile the homelab-fleet-owned Caddy servers from `http_upstream` and `auth_policy` edges.
-
-    `https` routes land on a TLS server on the proxy's HTTPS port and `lan_http` routes on a plain-HTTP server on its
-    HTTP port, mirroring a Caddyfile's `https://` and `http://` site blocks. `lan_http` routes match only clients
-    from private ranges (LAN, WireGuard), and TLS and plain HTTP are set explicitly so non-default ports behave the
-    same as 443 and 80. A server is emitted only when it has routes, so an instance never binds a port homelab-fleet
-    has nothing to serve on. Every route carries an `@id` under `CADDY_MANAGED_ROUTE_ID_PREFIX` so ownership can be
-    checked on the live instance.
+def collect_caddy_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRoute]:
+    """Compile the proxy's `http_upstream` edges, in edge-id order, with the Authelia check each one needs.
 
     Raises:
         DriverError: A route requires authentication but the graph has no live Authelia node to enforce it.
@@ -141,7 +144,7 @@ def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, Jso
         if host_ip:
             authelia_addr = f"{host_ip}:{authelia_node.config.port}"
 
-    routes_by_entrypoint: dict[str, list[JsonValue]] = {name: [] for name in _CADDY_SERVER_NAMES}
+    routes: list[CaddyRoute] = []
     for edge in sorted(graph.edges, key=lambda e: e.id):
         if edge.source_node != node.id or not isinstance(edge.data, HttpUpstreamEdgeData):
             continue
@@ -157,9 +160,36 @@ def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, Jso
             raise DriverError(
                 f"Caddy route {edge.data.hostname!r} requires authentication but no live Authelia node enforces it"
             )
-        forward_auth = None if bypass else authelia_addr
-        routes_by_entrypoint[edge.data.entrypoint].append(_caddy_route(edge.id, edge.data, dial, forward_auth))
+        routes.append(
+            CaddyRoute(
+                edge_id=edge.id,
+                hostname=edge.data.hostname,
+                entrypoint=edge.data.entrypoint,
+                dial=dial,
+                tls_upstream=edge.data.tls_upstream,
+                authelia_addr=None if bypass else authelia_addr,
+            )
+        )
+    return routes
 
+
+def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, JsonValue]:
+    """Compile the homelab-fleet-owned Caddy servers from `http_upstream` and `auth_policy` edges.
+
+    `https` routes land on a TLS server on the proxy's HTTPS port and `lan_http` routes on a plain-HTTP server on its
+    HTTP port, mirroring a Caddyfile's `https://` and `http://` site blocks. `lan_http` routes match only clients
+    from private ranges (LAN, WireGuard), and TLS and plain HTTP are set explicitly so non-default ports behave the
+    same as 443 and 80. A server is emitted only when it has routes, so an instance never binds a port homelab-fleet
+    has nothing to serve on. Every route carries an `@id` under `CADDY_MANAGED_ROUTE_ID_PREFIX` so ownership can be
+    checked on the live instance.
+
+    Raises:
+        DriverError: A route requires authentication but the graph has no live Authelia node to enforce it.
+    """
+    assert isinstance(node.config, CaddyProxyConfig)
+    routes_by_entrypoint: dict[str, list[JsonValue]] = {name: [] for name in _CADDY_SERVER_NAMES}
+    for route in collect_caddy_routes(node, graph):
+        routes_by_entrypoint[route.entrypoint].append(_caddy_route(route))
     servers: dict[str, JsonValue] = {}
     if routes_by_entrypoint["https"]:
         servers[_CADDY_SERVER_NAMES["https"]] = {
@@ -301,17 +331,46 @@ def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str
     return yaml.safe_dump(doc, sort_keys=False, default_flow_style=False, allow_unicode=False)
 
 
-class CaddyDriver:
-    """Caddy Admin API driver that owns only its `homelab_fleet_*` servers and refuses to overwrite anything else.
+@dataclass(frozen=True)
+class _SnippetChange:
+    """Snippet files a caddyfile_snippet apply replaced, with their prior text (None: absent), and how to reload."""
 
-    Writes go through `POST /config/` guarded by `If-Match` and carry every setting and app outside the managed
-    servers over verbatim. They are refused while the instance serves sites homelab-fleet does not manage (a
-    Caddyfile-managed host, for example): its servers would collide with those sites' listeners, and a Caddyfile reload
-    would discard the write anyway.
+    cfg: CaddyProxyConfig
+    priors: dict[Path, str | None]
+
+
+def _require_caddy_host(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> None:
+    """Refuse snippet writes unless the control plane runs on the Caddy node's host, the only place it can write."""
+    assert isinstance(node.config, CaddyProxyConfig)
+    host_id = node.config.host_node_id
+    if ctx.local_host_node_id is None or host_id != ctx.local_host_node_id:
+        raise DriverError(
+            f"refusing to write the Caddy snippet for {node.id!r} on remote host {host_id!r} (local host is "
+            f"{ctx.local_host_node_id!r}); caddyfile_snippet mode applies only on the Caddy host itself"
+        )
+    if not host_identity_matches(graph.node_map().get(host_id), ctx.observed_hostname):
+        raise DriverError(
+            f"refusing to write the Caddy snippet for {node.id!r}: observed host {ctx.observed_hostname!r} does not "
+            f"match {host_id!r}"
+        )
+
+
+class CaddyDriver:
+    """Caddy driver with two management modes; it never edits configuration it did not write.
+
+    `admin_api` owns only the `homelab_fleet_*` servers: writes go through `POST /config/` guarded by `If-Match`,
+    carry every setting and app outside those servers over verbatim, and are refused while the instance serves sites
+    homelab-fleet does not manage, since its servers would collide with those sites' listeners and a Caddyfile reload
+    would discard the write anyway. `caddyfile_snippet` serves a Caddyfile-managed Caddy instead: it rewrites only the
+    snippet file the Caddyfile imports, validates the whole Caddyfile, then reloads it.
     """
 
     node_kinds: tuple[NodeKind, ...] = ("caddy_proxy",)
     supports_apply: bool = True
+
+    def __init__(self) -> None:
+        # step_id -> the snippet files a caddyfile_snippet apply replaced, so rollback can put them back.
+        self._applied: dict[str, _SnippetChange] = {}
 
     async def observe(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> NodeObservation:
         if not isinstance(node.config, CaddyProxyConfig):
@@ -336,7 +395,11 @@ class CaddyDriver:
                     if isinstance(srv, dict) and isinstance(srv.get("routes"), list)
                 )
                 _managed, unmanaged = partition_caddy_config(doc)
-                blocked = f"; live apply blocked by {len(unmanaged)} unmanaged site group(s)" if unmanaged else ""
+                blocked = (
+                    f"; live apply blocked by {len(unmanaged)} unmanaged site group(s)"
+                    if unmanaged and node.config.management == "admin_api"
+                    else ""
+                )
                 return NodeObservation(
                     node_id=node.id,
                     status="online",
@@ -357,19 +420,29 @@ class CaddyDriver:
         """Capture only the homelab-fleet-owned servers; rollback never needs, or touches, anything else."""
         if not isinstance(node.config, CaddyProxyConfig):
             raise DriverError(f"CaddyDriver cannot snapshot node kind {node.kind!r}")
+        if node.config.management == "caddyfile_snippet":
+            # The apply records the snippet text it replaces; the Admin API is not needed, and may be unreachable.
+            return ApplySnapshot(
+                node_id=node.id, driver_kind="caddy_proxy", payload={"management": "caddyfile_snippet"}
+            )
         base = _caddy_admin_url(node, graph)
         try:
             async with ctx.http_client() as client:
                 doc, _etag = await _read_caddy_config(client, base)
-        except (httpx.HTTPError, ValueError) as error:
-            raise DriverError(f"Caddy snapshot failed: {type(error).__name__}", retryable=True) from error
+        except (httpx.HTTPError, ValueError, DriverError) as error:
+            # Switching this node to caddyfile_snippet never needs this snapshot, and on a Caddyfile host the Admin API
+            # is often unreachable from the control plane. An admin_api apply re-reads the config before writing, so
+            # it fails the same way; only a rollback needs the snapshot, and it refuses without one.
+            return ApplySnapshot(
+                node_id=node.id, driver_kind="caddy_proxy", payload={"admin_api_unavailable": type(error).__name__}
+            )
         managed, _unmanaged = partition_caddy_config(doc)
         return ApplySnapshot(node_id=node.id, driver_kind="caddy_proxy", payload={"managed_servers": managed})
 
     async def apply_step(
         self,
         step: PlanStep,
-        _before_graph: TopologyGraph,
+        before_graph: TopologyGraph,
         after_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome:
@@ -382,6 +455,8 @@ class CaddyDriver:
                 status="skipped",
                 detail="Caddy node absent in after_graph",
             )
+        if node.config.management == "caddyfile_snippet":
+            return await self._apply_snippet(step, node, before_graph, after_graph, ctx, started)
         rendered = render_caddy_servers(node, after_graph)
         base = _caddy_admin_url(node, after_graph)
         try:
@@ -395,9 +470,10 @@ class CaddyDriver:
                         f"Refusing to write Caddy config on {node.id}: it serves sites homelab-fleet does not manage "
                         f"({preview}{f'; +{more} more' if more > 0 else ''}). The instance is likely "
                         "Caddyfile-managed: homelab-fleet's servers would collide with those sites' listeners, and "
-                        "the next Caddyfile reload would discard any change made through the Admin API. Keep "
-                        "changing it through its Caddyfile, or model every site as an http_upstream edge and run "
-                        "Caddy from its Admin API config (no Caddyfile) before applying."
+                        "the next Caddyfile reload would discard any change made through the Admin API. Set the "
+                        "node's management to caddyfile_snippet to manage its routes through an imported snippet, "
+                        "or model every site as an http_upstream edge and run Caddy from its Admin API config (no "
+                        "Caddyfile) before applying."
                     )
                 desired = merge_managed_caddy_servers(live, rendered)
                 if desired == live:
@@ -427,8 +503,11 @@ class CaddyDriver:
         before_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome:
-        """Restore the snapshot's managed servers (none for a node that was not live) and leave all else as it is."""
+        """Restore what the apply replaced: the snippet files, or the snapshot's managed servers (none if not live)."""
         started = time.perf_counter()
+        change = self._applied.pop(step.step_id, None)
+        if change is not None:
+            return await self._rollback_snippet(step, change, ctx, started)
         node = before_graph.node_map().get(snapshot.node_id)
         if node is None or not isinstance(node.config, CaddyProxyConfig):
             return StepOutcome(
@@ -436,6 +515,11 @@ class CaddyDriver:
                 node_id=snapshot.node_id,
                 status="skipped",
                 detail="Caddy node absent in before_graph",
+            )
+        if "admin_api_unavailable" in snapshot.payload:
+            raise DriverError(
+                "Caddy rollback has no snapshot: the Admin API was unreachable when the step began "
+                f"({snapshot.payload['admin_api_unavailable']}), so the prior homelab-fleet servers are unknown"
             )
         prior = snapshot.payload.get("managed_servers", {})
         if not isinstance(prior, dict):
@@ -452,6 +536,110 @@ class CaddyDriver:
             node_id=node.id,
             status="rolled_back",
             detail="Restored prior homelab-fleet Caddy servers",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+    async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
+        """Forget a committed step's snippet record; the files on disk are already the desired ones."""
+        self._applied.pop(step.step_id, None)
+
+    async def _apply_snippet(
+        self,
+        step: PlanStep,
+        node: FleetNode,
+        before_graph: TopologyGraph,
+        after_graph: TopologyGraph,
+        ctx: DriverContext,
+        started: float,
+    ) -> StepOutcome:
+        """Write the snippet, validate the whole Caddyfile, then reload; any failure puts the previous files back."""
+        cfg = node.config
+        assert isinstance(cfg, CaddyProxyConfig) and cfg.caddyfile_snippet_path is not None
+        _require_caddy_host(node, after_graph, ctx)
+        routes = collect_caddy_routes(node, after_graph)
+        text = render_caddyfile_snippet(node.id, routes, http_port=cfg.http_port, https_port=cfg.https_port)
+        desired: dict[Path, str | None] = {Path(cfg.caddyfile_snippet_path): text}
+        before = before_graph.node_map().get(node.id)
+        before_cfg = before.config if before is not None else None
+        if (
+            isinstance(before_cfg, CaddyProxyConfig)
+            and before_cfg.management == "caddyfile_snippet"
+            and before_cfg.caddyfile_snippet_path not in (None, cfg.caddyfile_snippet_path)
+        ):
+            # A moved snippet must not stay imported beside its replacement, which would define every site twice.
+            desired[Path(before_cfg.caddyfile_snippet_path)] = None
+        priors = {path: read_owned_snippet(path) for path in desired}
+        changed = sorted(str(path) for path, content in desired.items() if priors[path] != content)
+        if not changed:
+            self._applied[step.step_id] = _SnippetChange(cfg, {})
+            return StepOutcome(
+                step_id=step.step_id,
+                node_id=node.id,
+                status="ok",
+                detail="Caddy snippet already matches the desired routes",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+        try:
+            for path, content in desired.items():
+                replace_snippet(path, content)
+            await validate_caddyfile(ctx.cmd, cfg, ctx.timeout_s, {route.edge_id for route in routes})
+        except DriverError as error:
+            await self._restore_snippet(cfg, priors, ctx, error, reload=False)
+            raise
+        try:
+            await reload_caddy(ctx.cmd, cfg, ctx.timeout_s)
+        except DriverError as error:
+            await self._restore_snippet(cfg, priors, ctx, error, reload=True)
+            raise
+        self._applied[step.step_id] = _SnippetChange(cfg, priors)
+        return StepOutcome(
+            step_id=step.step_id,
+            node_id=node.id,
+            status="ok",
+            detail=f"Wrote {len(routes)} route(s) to {cfg.caddyfile_snippet_path} and reloaded Caddy",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            changes=[*(f"file:{path}" for path in changed), "caddy:reload"],
+        )
+
+    @staticmethod
+    async def _restore_snippet(
+        cfg: CaddyProxyConfig,
+        priors: Mapping[Path, str | None],
+        ctx: DriverContext,
+        error: DriverError,
+        *,
+        reload: bool,
+    ) -> None:
+        """Put the previous snippet files back after a failed apply, reloading when Caddy may have loaded the new one.
+
+        Raises:
+            DriverRecoveryError: Restoring the files or reloading them failed too.
+        """
+        try:
+            for path, content in priors.items():
+                replace_snippet(path, content)
+            if reload:
+                await reload_caddy(ctx.cmd, cfg, ctx.timeout_s)
+        except DriverError as recovery_error:
+            raise DriverRecoveryError(
+                f"{error}; restoring the previous Caddy snippet failed: {recovery_error}"
+            ) from error
+
+    @staticmethod
+    async def _rollback_snippet(
+        step: PlanStep, change: _SnippetChange, ctx: DriverContext, started: float
+    ) -> StepOutcome:
+        for path, content in change.priors.items():
+            replace_snippet(path, content)
+        if change.priors:
+            await reload_caddy(ctx.cmd, change.cfg, ctx.timeout_s)
+        return StepOutcome(
+            step_id=step.step_id,
+            node_id=step.node_id,
+            status="rolled_back",
+            detail=(
+                "Restored the previous Caddy snippet and reloaded Caddy" if change.priors else "Caddy snippet unchanged"
+            ),
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
