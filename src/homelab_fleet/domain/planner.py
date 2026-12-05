@@ -1151,29 +1151,26 @@ def _preflight(
                 )
             )
         if edge.data.auth_required:
-            caddy_node = nodes[edge.source_node]
-            matching_policies: list[AuthPolicyEdgeData] = []
-            for auth in auth_edges:
-                if not isinstance(auth.data, AuthPolicyEdgeData):
-                    continue
-                if auth.target_node != edge.source_node:
-                    continue
-                auth_node = nodes[auth.source_node]
-                if auth_node.lifecycle == "decommissioned":
-                    continue
-                if caddy_node.lifecycle == "live" and auth_node.lifecycle != "live":
-                    continue
-                if _domain_matches(edge.data.hostname, auth.data.domain_pattern):
-                    matching_policies.append(auth.data)
-            enforced = False
-            if matching_policies:
-                best_rank = max(_domain_specificity(pol.domain_pattern) for pol in matching_policies)
-                most_specific = [
-                    pol for pol in matching_policies if _domain_specificity(pol.domain_pattern) == best_rank
-                ]
-                # Any bypass at the highest matching specificity overrides broader wildcard protection.
-                enforced = any(pol.policy != "bypass" for pol in most_specific) and not any(
-                    pol.policy == "bypass" for pol in most_specific
+            policy = effective_auth_policy(graph, edge.source_node, edge.data.hostname)
+            enforced = policy is not None and policy.policy != "bypass"
+            # Caddy sends every non-bypassed route to Authelia, including one no rule matches (default_policy).
+            if edge.data.entrypoint == "lan_http" and (policy is None or policy.policy != "bypass"):
+                # Authelia sets its session cookie `Secure` and does not support protecting plain-HTTP sites: browsers
+                # are always sent back to the login portal, and an Authorization header would cross the LAN in clear.
+                diagnostics.append(
+                    PreflightDiagnostic(
+                        code="LAN_HTTP_AUTH_ROUTE",
+                        severity="error",
+                        message=(
+                            f"LAN-only HTTP route {edge.data.hostname!r} requires Authelia, which only protects HTTPS "
+                            "sites: browsers never send its session cookie over plain HTTP, so every browser request "
+                            "would be denied. Serve it on the https entrypoint under a hostname inside Authelia's "
+                            "session cookie domain, or, if the upstream authenticates clients itself, set "
+                            "auth_required=false and record why in a justified bypass auth_policy."
+                        ),
+                        node_ids=[edge.source_node, target.id],
+                        edge_ids=[edge.id],
+                    )
                 )
             if not enforced:
                 diagnostics.append(
@@ -1445,6 +1442,39 @@ def domain_specificity(pattern: str) -> tuple[int, int, int]:
     if pat.startswith("*."):
         return (1, len(pat.split(".")), len(pat))
     return (2, len(pat.split(".")), len(pat))
+
+
+def auth_policy_sort_key(item: tuple[str, AuthPolicyEdgeData]) -> tuple[int, int, int, int, str, str]:
+    """Order `(edge_id, policy)` pairs the way Authelia evaluates its first-match rules.
+
+    Exact domains come first, then deeper wildcards, then longer literals; bypass wins ties at equal specificity.
+    """
+    eid, pol = item
+    tier, depth, length = domain_specificity(pol.domain_pattern)
+    return (-tier, -depth, -length, 0 if pol.policy == "bypass" else 1, pol.domain_pattern.lower(), eid)
+
+
+def effective_auth_policy(graph: TopologyGraph, proxy_id: str, hostname: str) -> AuthPolicyEdgeData | None:
+    """Return the auth_policy a proxy applies to `hostname`, or None when no rule wired to it matches.
+
+    Preflight and the Caddy driver both decide through this, so a route preflight treats as protected is never
+    rendered without its Authelia check. Policies from a decommissioned Authelia node never apply, and neither do a
+    not-yet-live node's while the proxy is live.
+    """
+    nodes = graph.node_map()
+    proxy = nodes.get(proxy_id)
+    candidates: list[tuple[str, AuthPolicyEdgeData]] = []
+    for edge in graph.edges:
+        if edge.target_node != proxy_id or not isinstance(edge.data, AuthPolicyEdgeData):
+            continue
+        auth_node = nodes.get(edge.source_node)
+        if auth_node is None or auth_node.lifecycle == "decommissioned":
+            continue
+        if proxy is not None and proxy.lifecycle == "live" and auth_node.lifecycle != "live":
+            continue
+        if domain_matches(hostname, edge.data.domain_pattern):
+            candidates.append((edge.id, edge.data))
+    return min(candidates, key=auth_policy_sort_key)[1] if candidates else None
 
 
 _domain_matches = domain_matches

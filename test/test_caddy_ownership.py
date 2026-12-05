@@ -14,9 +14,15 @@ from pydantic import JsonValue
 
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import ActionError
-from homelab_fleet.domain.planner import PlanStep, VerificationSpec
+from homelab_fleet.domain.planner import PlanStep, VerificationSpec, build_plan
 from homelab_fleet.domain.seed import default_topology
-from homelab_fleet.domain.topology import HttpUpstreamEdgeData, TopologyEdge, TopologyGraph
+from homelab_fleet.domain.topology import (
+    AuthPolicyEdgeData,
+    Draft,
+    HttpUpstreamEdgeData,
+    TopologyEdge,
+    TopologyGraph,
+)
 from homelab_fleet.drivers.brain import (
     CaddyDriver,
     merge_managed_caddy_servers,
@@ -324,6 +330,65 @@ def _graph_with_auth_route(*, authelia_live: bool) -> TopologyGraph:
         data=HttpUpstreamEdgeData(hostname="dns.home.arpa", upstream_port=8080, auth_required=True),
     )
     return TopologyGraph(racks=graph.racks, nodes=nodes, edges=[*graph.edges, dns_edge])
+
+
+def _lan_http_route_graph(scenario: str) -> TopologyGraph:
+    """A `lan_http` route requiring auth, under one of the auth_policy setups preflight and the driver must agree on."""
+    graph = default_topology()
+    hostname = "dns.box" if scenario == "no_matching_policy" else "dns.home.arpa"
+    nodes = list(graph.nodes)
+    edges = [
+        *graph.edges,
+        TopologyEdge(
+            id="http-dns-ui",
+            source_node="caddy-1",
+            source_socket="upstreams",
+            target_node="pihole-1",
+            target_socket="http-in",
+            data=HttpUpstreamEdgeData(hostname=hostname, upstream_port=8080, entrypoint="lan_http"),
+        ),
+    ]
+    if scenario in {"bypass", "retired_authelia_bypass"}:
+        source = "authelia-1"
+        if scenario == "retired_authelia_bypass":
+            source = "authelia-old"
+            retired = graph.node_map()["authelia-1"].model_copy(update={"id": source, "lifecycle": "decommissioned"})
+            nodes.append(retired)
+        edges.append(
+            TopologyEdge(
+                id="auth-dns-bypass",
+                source_node=source,
+                source_socket="policies",
+                target_node="caddy-1",
+                target_socket="auth",
+                data=AuthPolicyEdgeData(domain_pattern="dns.home.arpa", policy="bypass", justification="test"),
+            )
+        )
+    return TopologyGraph(racks=graph.racks, nodes=nodes, edges=edges)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "forwards_to_authelia"),
+    [("enforced", True), ("bypass", False), ("retired_authelia_bypass", True), ("no_matching_policy", True)],
+)
+def test_lan_http_auth_diagnostic_matches_rendered_auth_check(scenario: str, forwards_to_authelia: bool) -> None:
+    """Preflight blocks a `lan_http` route exactly when Caddy would send it to Authelia (issue #19).
+
+    A decommissioned Authelia node's bypass must not drop the check either: preflight ignores that node, so the
+    route would otherwise be served without authentication while preflight counted it as protected.
+    """
+    graph = _lan_http_route_graph(scenario)
+    doc: dict[str, Any] = render_caddy_config(graph.node_map()["caddy-1"], graph)
+    route = doc["apps"]["http"]["servers"]["homelab_fleet_lan_http"]["routes"][0]
+    handlers = [handler["handler"] for handler in route["handle"]]
+    assert ("subroute" in handlers) is forwards_to_authelia
+
+    plan = build_plan(
+        default_topology(),
+        Draft(draft_id="lan-http", title="LAN route", base_revision=1, created_at=1.0, graph=graph),
+    )
+    codes = {d.code for d in plan.diagnostics if d.severity == "error"}
+    assert ("LAN_HTTP_AUTH_ROUTE" in codes) is forwards_to_authelia
 
 
 def test_forward_auth_matches_caddy_adapt_shape() -> None:
