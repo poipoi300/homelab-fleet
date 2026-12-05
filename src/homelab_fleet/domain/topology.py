@@ -521,6 +521,87 @@ class CaddyProxyConfig(BaseModel):
     tls_mode: Literal["internal", "acme"] = Field(
         default="internal", json_schema_extra=ui(widget="select", group="TLS")
     )
+    management: Literal["admin_api", "caddyfile_snippet"] = Field(
+        default="admin_api",
+        json_schema_extra=ui(
+            widget="select",
+            group="Management",
+            help=(
+                "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and "
+                "refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a "
+                "Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a "
+                "snippet the Caddyfile imports, then validates and reloads the whole Caddyfile."
+            ),
+        ),
+    )
+    caddyfile_snippet_path: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="code",
+            group="Management",
+            help=(
+                "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file "
+                "homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must "
+                "exist, and the Caddyfile must import the file."
+            ),
+        ),
+    )
+    caddyfile_path: str = Field(
+        default="/etc/caddy/Caddyfile",
+        json_schema_extra=ui(
+            format="code",
+            group="Management",
+            help=(
+                "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under "
+                "docker_compose), which `caddy adapt` and `caddy reload` load."
+            ),
+        ),
+    )
+    container_name: str = Field(
+        default="caddy",
+        json_schema_extra=ui(
+            format="code",
+            group="Management",
+            help="caddyfile_snippet with docker_compose only: the container `docker exec` runs `caddy` in.",
+        ),
+    )
+
+    @field_validator("caddyfile_snippet_path")
+    @classmethod
+    def _check_snippet_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.endswith(".caddy") or not _is_clean_abs_path(value):
+            raise ValueError("caddyfile_snippet_path must be an absolute '.caddy' file path without '.' or '..'")
+        return value
+
+    @field_validator("caddyfile_path")
+    @classmethod
+    def _check_caddyfile_path(cls, value: str) -> str:
+        if not _is_clean_abs_path(value):
+            raise ValueError("caddyfile_path must be an absolute file path without '.' or '..'")
+        return value
+
+    @field_validator("container_name")
+    @classmethod
+    def _check_container_name(cls, value: str) -> str:
+        if not _CONTAINER_NAME_RE.fullmatch(value):
+            raise ValueError("container_name must be a Docker container name like 'caddy'")
+        return value
+
+    @model_validator(mode="after")
+    def _check_snippet_mode(self) -> CaddyProxyConfig:
+        if self.management == "caddyfile_snippet" and self.caddyfile_snippet_path is None:
+            raise ValueError("management 'caddyfile_snippet' needs caddyfile_snippet_path")
+        return self
+
+
+def _is_clean_abs_path(value: str) -> bool:
+    """True for an absolute POSIX file path with no empty, '.' or '..' segments."""
+    return bool(_ABS_PATH_RE.fullmatch(value)) and not {"", ".", ".."} & set(value[1:].split("/"))
+
+
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 class AutheliaAuthConfig(BaseModel):
