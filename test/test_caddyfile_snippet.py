@@ -92,6 +92,7 @@ class _FakeCaddyHost:
         self.write_status = 200
         self.on_write: Callable[[httpx.Request], None] | None = None
         self.on_adapt: Callable[[httpx.Request], None] | None = None
+        self.before_write: Callable[[httpx.Request], None] | None = None
         self.adapts = 0
         self.loads: list[set[str]] = []
 
@@ -159,6 +160,8 @@ class _FakeCaddyHost:
             return httpx.Response(404)
         if request.method == "GET":
             return httpx.Response(200, content=json.dumps(self.config), headers={"Etag": self.etag})
+        if self.before_write is not None:
+            self.before_write(request)
         if request.headers.get("If-Match") != self.etag:
             return httpx.Response(412)
         if self.write_status >= 400:
@@ -576,9 +579,12 @@ async def test_a_failed_rollback_keeps_its_record_for_a_retry(tmp_path: Path) ->
     driver = CaddyDriver()
     await driver.apply_step(_step(), graph, graph, caddy.context())
 
+    written = snippet.read_text()
     caddy.write_status = 500
-    with pytest.raises(DriverError, match="HTTP 500"):
+    with pytest.raises(DriverError, match="HTTP 500") as failed:
         await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    # Caddy still runs the applied config, so its snippet goes back on disk for a restart to load the same.
+    assert not isinstance(failed.value, DriverRecoveryError) and snippet.read_text() == written
     caddy.write_status = 200
     await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
 
@@ -730,6 +736,42 @@ async def test_admin_api_rollback_writes_to_the_endpoint_the_apply_changed() -> 
     await driver.rollback_step(_step(), _NO_SNAPSHOT, moved_graph, caddy.context())
 
     assert caddy.config == {"apps": {"http": {"servers": {}}}}
+
+
+@POSIX_ONLY
+async def test_rollback_tells_a_retyped_value_from_its_own_config(tmp_path: Path) -> None:
+    """`1` and `true` are equal to Python but not to Caddy: an edit that only retypes a value is still an edit."""
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    retyped = json.loads(json.dumps(caddy.config).replace('"terminal": true', '"terminal": 1'))
+    assert retyped == caddy.config and json.dumps(retyped) != json.dumps(caddy.config)
+    caddy.config = retyped
+
+    with pytest.raises(DriverError, match="changed after homelab-fleet's load"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert json.dumps(caddy.config) == json.dumps(retyped)
+
+
+@POSIX_ONLY
+async def test_rollback_never_overwrites_a_config_loaded_during_it(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
+
+    def edit(_request: httpx.Request) -> None:
+        caddy.before_write = None
+        caddy.config = edited
+
+    caddy.before_write = edit
+    with pytest.raises(DriverRecoveryError, match="changed after homelab-fleet's load"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert caddy.config == edited and "step-caddy" in driver._applied
 
 
 class _CancelledOnClose(httpx.AsyncClient):
