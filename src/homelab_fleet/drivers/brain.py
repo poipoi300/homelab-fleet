@@ -11,7 +11,7 @@ import httpx
 import yaml
 from pydantic import JsonValue
 
-from homelab_fleet.domain.planner import PlanStep, domain_matches, domain_specificity
+from homelab_fleet.domain.planner import PlanStep, auth_policy_sort_key, effective_auth_policy
 from homelab_fleet.domain.rack import management_ip_of
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
@@ -53,13 +53,6 @@ def _authelia_health_url(node: FleetNode, graph: TopologyGraph) -> str:
     ip = management_ip_of(host) if host is not None else None
     host_fmt = f"[{ip}]" if ip and ":" in ip else (ip or "127.0.0.1")
     return f"http://{host_fmt}:{node.config.port}/api/health"
-
-
-def _policy_sort_key(item: tuple[str, AuthPolicyEdgeData]) -> tuple[int, int, int, int, str, str]:
-    eid, pol = item
-    tier, depth, length = domain_specificity(pol.domain_pattern)
-    # Exact domains first, then deeper wildcards, then longer literals; bypass wins ties at equal specificity.
-    return (-tier, -depth, -length, 0 if pol.policy == "bypass" else 1, pol.domain_pattern.lower(), eid)
 
 
 CADDY_MANAGED_SERVER_PREFIX = "homelab_fleet_"
@@ -148,15 +141,6 @@ def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, Jso
         if host_ip:
             authelia_addr = f"{host_ip}:{authelia_node.config.port}"
 
-    auth_policies = sorted(
-        (
-            (edge.id, edge.data)
-            for edge in graph.edges
-            if edge.target_node == node.id and isinstance(edge.data, AuthPolicyEdgeData)
-        ),
-        key=_policy_sort_key,
-    )
-
     routes_by_entrypoint: dict[str, list[JsonValue]] = {name: [] for name in _CADDY_SERVER_NAMES}
     for edge in sorted(graph.edges, key=lambda e: e.id):
         if edge.source_node != node.id or not isinstance(edge.data, HttpUpstreamEdgeData):
@@ -167,10 +151,7 @@ def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, Jso
             host = node_map.get(target.config.host_node_id)
             upstream_ip = management_ip_of(host) if host else None
         dial = f"{upstream_ip or '127.0.0.1'}:{edge.data.upstream_port}"
-        matched_policy = next(
-            (pol for _eid, pol in auth_policies if domain_matches(edge.data.hostname, pol.domain_pattern)),
-            None,
-        )
+        matched_policy = effective_auth_policy(graph, node.id, edge.data.hostname)
         bypass = (not edge.data.auth_required) or (matched_policy is not None and matched_policy.policy == "bypass")
         if not bypass and authelia_node is None:
             raise DriverError(
@@ -302,7 +283,7 @@ def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str
             for edge in graph.edges
             if edge.source_node == node.id and isinstance(edge.data, AuthPolicyEdgeData)
         ),
-        key=_policy_sort_key,
+        key=auth_policy_sort_key,
     )
     rules: list[dict[str, Any]] = []
     for _edge_id, data in auth_edges:
