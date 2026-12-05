@@ -16,6 +16,8 @@ jobs:
     uses: poipoi300/forge/.github/workflows/gates.yml@a47512d3105319c5521e6a657ec31c1db6cbd80d
     with:
       uv-version: "0.13.8"
+      brew-packages: "curl"
+      choco-packages: "curl"
 
   # Companion Bun/TypeScript gate matrix until poipoi300/forge#15 adds native --bun support
   # to forge's gates.yml. Mirrors forge's 3-OS lane + merged >=90% diff-cover contract.

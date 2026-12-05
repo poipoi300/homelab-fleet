@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import shlex
+import subprocess
+import sys
 from pathlib import Path
+from shutil import which
 
 import pytest
 import yaml
@@ -28,6 +33,44 @@ from homelab_fleet.domain.topology import (
 
 DUMMY_SHA = "a" * 64
 DUMMY_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestsOnly operator@test"
+
+
+@pytest.fixture
+def bash(monkeypatch: pytest.MonkeyPatch) -> str:
+    if sys.platform != "win32":
+        return "bash"
+    git_exec_path = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip())
+    git_root = git_exec_path.parents[2]
+    monkeypatch.setenv("PATH", str(git_root / "usr" / "bin"), prepend=os.pathsep)
+    monkeypatch.setenv("PATH", str(git_exec_path.parents[1] / "bin"), prepend=os.pathsep)
+    return str(git_root / "bin" / "bash.exe")
+
+
+def _write_shell_stub(path: Path, script: str) -> None:
+    path.write_bytes(script.encode("utf-8"))
+    path.chmod(0o755)
+
+
+def _run_register_blade(
+    bash: str, bundle_dir: Path, bin_dir: Path, *, fallback: bool = False
+) -> subprocess.CompletedProcess[str]:
+    executable = shlex.quote(Path(sys.executable).as_posix())
+    _write_shell_stub(bin_dir / "python3", f'#!/usr/bin/env bash\nexec {executable} "$@"\n')
+    system_path = "" if fallback else ":/usr/bin:/bin"
+    return subprocess.run(
+        [
+            bash,
+            "-c",
+            f'export PATH="$PWD/$1{system_path}"\nexec bash "$2"',
+            "register-blade-test",
+            bin_dir.name,
+            (bundle_dir / "bootstrap/register-blade.sh").as_posix(),
+        ],
+        cwd=bin_dir.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> None:
@@ -225,18 +268,34 @@ def test_usb_bundle_builder_hardening_resolved_values_and_secret_scanner() -> No
         )
 
 
-def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytest.TempPathFactory) -> None:
+def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bash: str
+) -> None:
     """Execute generated _tls_pin_snippet against real TLS servers: CA pin must reject spoofed self-signed leaves."""
     import hashlib
     import http.server
     import ssl
-    import subprocess
     import threading
-    from pathlib import Path
 
     from homelab_fleet.domain.provisioning import _tls_pin_snippet
 
-    work = Path(str(tmp_path))
+    curl = "curl"
+    if sys.platform == "darwin":
+        curl_prefix = subprocess.check_output(["brew", "--prefix", "curl"], text=True).strip()
+        curl = str(Path(curl_prefix) / "bin" / "curl")
+    elif sys.platform == "win32":
+        # The Git for Windows curl uses Schannel revocation checks that require a CRL.
+        curl = (Path(os.environ["CHOCOLATEYINSTALL"]) / "bin" / "curl.exe").as_posix()
+    if sys.platform in {"darwin", "win32"}:
+        assert Path(curl).is_file(), "Install the curl package for the live TLS test"
+        version = subprocess.check_output([curl, "--version"], text=True)
+        assert "OpenSSL/" in version or "LibreSSL/" in version, version
+
+    work = tmp_path
+    # Older OpenSSL versions append -addext to the system defaults, which can duplicate basicConstraints.
+    openssl_config = work / "openssl.cnf"
+    openssl_config.write_bytes(b"[req]\ndistinguished_name = dn\n[dn]\n")
+    monkeypatch.setenv("OPENSSL_CONF", openssl_config.as_posix())
     # Generate internal CA, valid hub leaf signed by CA, and attacker self-signed leaf
     ext_cfg = work / "san.cnf"
     ext_cfg.write_text("subjectAltName=IP:127.0.0.1\n", encoding="utf-8")
@@ -544,8 +603,6 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
         *,
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        import os
-
         httpd = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=str(chain_file), keyfile=str(key_file))
@@ -561,10 +618,10 @@ def test_usb_tls_pin_snippet_enforces_ca_chain_verification_live(tmp_path: pytes
                 "TLS_DIR=$(mktemp -d)\n"
                 "trap 'rm -rf \"$TLS_DIR\"' EXIT\n"
                 f"{snippet}"
-                f'curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{url}/api/enroll"\n'
+                f'{shlex.quote(curl)} -fsSL "${{CURL_TLS_ARGS[@]}}" "{url}/api/enroll"\n'
             )
             env = {**os.environ, **(extra_env or {})}
-            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15, env=env)
+            return subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=15, env=env)
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -753,29 +810,25 @@ def test_usb_bundle_sanitizes_hardware_allowlist_and_validates_zfs_pools() -> No
         )
 
 
-def test_cidata_mount_script_unescapes_proc_mounts_octal_sequences(tmp_path: pytest.TempPathFactory) -> None:
-    import subprocess
-    from pathlib import Path
-
+def test_cidata_mount_script_unescapes_proc_mounts_octal_sequences(tmp_path: Path, bash: str) -> None:
     from homelab_fleet.domain.provisioning import _cidata_copy_script
 
-    work = Path(str(tmp_path))
-    fake_mounts = work / "mounts"
-    fake_mounts.write_text("/dev/sdb1 /mnt/ci\\040data\\011tab\\134dir vfat ro 0 0\n", encoding="utf-8")
     script = _cidata_copy_script("/target")
     assert "\\040" in script and "\\011" in script and "\\134" in script
-    # Execute the exact awk extraction from `_cidata_copy_script` against `fake_mounts`
     start = script.index("awk -v d=")
     end = script.index(" /proc/mounts", start)
-    awk_cmd = f"REAL_DEV=/dev/sdb1; {script[start:end]} {fake_mounts}"
-    awk_out = subprocess.run(
-        ["/bin/sh", "-c", awk_cmd],
-        check=True,
+    # A script file preserves the awk backslashes through Windows argument processing.
+    probe = tmp_path / "cidata.sh"
+    probe.write_bytes(f"REAL_DEV=/dev/sdb1\n{script[start:end]}\n".encode())
+    result = subprocess.run(
+        [bash, "--posix", probe.as_posix()],
+        input=b"/dev/sdb1 /mnt/ci\\040data\\011tab\\134dir vfat ro 0 0\n",
+        check=False,
         capture_output=True,
-        text=True,
-    ).stdout
-    assert awk_out == "/mnt/ci data\ttab\\dirX"
-    assert awk_out.removesuffix("X") == "/mnt/ci data\ttab\\dir"
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout == b"/mnt/ci data\ttab\\dirX"
+    assert result.stdout.removesuffix(b"X") == b"/mnt/ci data\ttab\\dir"
 
 
 def test_typed_node_config_precedence_in_planner_and_debian_usb_bundles() -> None:
@@ -848,9 +901,8 @@ def test_typed_node_config_precedence_in_planner_and_debian_usb_bundles() -> Non
     assert "\\012" in _cidata_copy_script("/target")
 
 
-def test_truenas_register_blade_fails_loudly_when_admin_ssh_lookup_fails(tmp_path: Path) -> None:
+def test_truenas_register_blade_fails_loudly_when_admin_ssh_lookup_fails(tmp_path: Path, bash: str) -> None:
     """register-blade.sh must exit non-zero before enrollment if TrueNAS admin SSH user lookup fails."""
-    import subprocess
 
     base = default_topology()
     blade = base.node_map()["truenas-r1-c2"]
@@ -882,37 +934,41 @@ def test_truenas_register_blade_fails_loudly_when_admin_ssh_lookup_fails(tmp_pat
     bundle_dir = tmp_path / "bundle"
     (bundle_dir / "bootstrap").mkdir(parents=True)
     for rel, content in bundle.files.items():
-        (bundle_dir / rel).write_text(content, encoding="utf-8")
+        (bundle_dir / rel).write_bytes(content.encode("utf-8"))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     net_marker = tmp_path / "net-called"
     midclt_stub = bin_dir / "midclt"
-    midclt_stub.write_text(
+    _write_shell_stub(
+        midclt_stub,
         f'#!/usr/bin/env bash\nif [[ "$2" == "user.query" ]]; then echo "[]"; exit 0; fi\n'
-        f'if [[ "$2" == "network.configuration.update" ]]; then touch "{net_marker}"; fi\nexit 0\n',
-        encoding="utf-8",
+        f'if [[ "$2" == "network.configuration.update" ]]; then touch "{net_marker.as_posix()}"; fi\nexit 0\n',
     )
-    midclt_stub.chmod(0o755)
     curl_marker = tmp_path / "curl-called"
     curl_stub = bin_dir / "curl"
-    curl_stub.write_text(f'#!/usr/bin/env bash\ntouch "{curl_marker}"\nexit 0\n', encoding="utf-8")
-    curl_stub.chmod(0o755)
-    res = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    _write_shell_stub(curl_stub, f'#!/usr/bin/env bash\ntouch "{curl_marker.as_posix()}"\nexit 0\n')
+    res = _run_register_blade(bash, bundle_dir, bin_dir)
     assert res.returncode != 0
     assert "Failed to resolve TrueNAS admin user" in res.stderr
     assert not net_marker.exists()
     assert not curl_marker.exists()
 
 
-def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="shasum fallback uses the Unix Perl utility"),
+        ),
+    ],
+    ids=["default", "shasum"],
+)
+def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin(
+    tmp_path: Path, bash: str, fallback: bool
+) -> None:
     """register-blade.sh prefers truenas_admin over admin, fails cleanly on midclt error, and uses curl stdin."""
-    import subprocess
 
     base = default_topology()
     blade = base.node_map()["truenas-r1-c2"]
@@ -971,7 +1027,7 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     bundle_dir = tmp_path / "bundle"
     (bundle_dir / "bootstrap").mkdir(parents=True)
     for rel, content in bundle.files.items():
-        (bundle_dir / rel).write_text(content, encoding="utf-8")
+        (bundle_dir / rel).write_bytes(content.encode("utf-8"))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     uid_log = tmp_path / "updated-uid.txt"
@@ -981,28 +1037,29 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     existing_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingAdminKeyMustStay operator@existing"
     users_json = f'[{{"username":"admin","id":1}},{{"username":"truenas_admin","id":300,"sshpubkey":"{existing_key}"}}]'
     midclt_stub = bin_dir / "midclt"
-    midclt_stub.write_text(
+    _write_shell_stub(
+        midclt_stub,
         f"#!/usr/bin/env bash\n"
-        f'echo "midclt:$2" >> "{call_order_log}"\n'
+        f'echo "midclt:$2" >> "{call_order_log.as_posix()}"\n'
         f'if [[ "$2" == "user.query" ]]; then echo \'{users_json}\'; exit 0; fi\n'
-        f'if [[ "$2" == "user.update" ]]; then echo "$3" > "{uid_log}"; echo "$4" > "{ssh_payload_log}"; exit 0; fi\n'
+        'if [[ "$2" == "user.update" ]]; then\n'
+        f'  echo "$3" > "{uid_log.as_posix()}"\n'
+        f'  echo "$4" > "{ssh_payload_log.as_posix()}"\n'
+        "  exit 0\nfi\n"
         f"exit 0\n",
-        encoding="utf-8",
     )
-    midclt_stub.chmod(0o755)
     curl_stub = bin_dir / "curl"
-    curl_stub.write_text(
-        f'#!/usr/bin/env bash\necho "curl" >> "{call_order_log}"\ncat > "{curl_stdin_log}"\nexit 0\n',
-        encoding="utf-8",
+    _write_shell_stub(
+        curl_stub,
+        f'#!/usr/bin/env bash\necho "curl" >> "{call_order_log.as_posix()}"\n'
+        f'cat > "{curl_stdin_log.as_posix()}"\nexit 0\n',
     )
-    curl_stub.chmod(0o755)
-    res_ok = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    if fallback:
+        for command in ("bash", "cat", "dirname", "env", "mktemp", "rm", "shasum"):
+            executable = which(command)
+            assert executable is not None, f"Missing test dependency: {command}"
+            (bin_dir / command).symlink_to(executable)
+    res_ok = _run_register_blade(bash, bundle_dir, bin_dir, fallback=fallback)
     assert res_ok.returncode == 0, res_ok.stderr
     assert uid_log.read_text(encoding="utf-8").strip() == "300"
     merged_keys = ssh_payload_log.read_text(encoding="utf-8")
@@ -1014,37 +1071,25 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     assert not (bundle_dir / "enrollment.json").exists()
 
     # Re-running after enrollment.json was consumed prints a clear recovery message instead of silent exit
-    res_missing_enroll = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    res_missing_enroll = _run_register_blade(bash, bundle_dir, bin_dir)
     assert res_missing_enroll.returncode != 0
     assert "profiles.reset-enrollment" in res_missing_enroll.stderr
 
     # Live stub test 2: failed midclt network.configuration.update leaves enrollment.json intact & retryable!
-    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
+    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8", newline="\n")
     call_order_log.unlink()
-    midclt_stub.write_text(
+    _write_shell_stub(
+        midclt_stub,
         "#!/usr/bin/env bash\n"
-        f'echo "midclt:$2" >> "{call_order_log}"\n'
+        f'echo "midclt:$2" >> "{call_order_log.as_posix()}"\n'
         'if [[ "$2" == "user.query" ]]; then\n'
         f'  printf \'[{{"id": 300, "username": "truenas_admin", "sshpubkey": "{existing_key}"}}]\'\n'
         "  exit 0\n"
         "fi\n"
         'if [[ "$2" == "network.configuration.update" ]]; then exit 1; fi\n'
         "exit 0\n",
-        encoding="utf-8",
     )
-    res_net_fail = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    res_net_fail = _run_register_blade(bash, bundle_dir, bin_dir)
     assert res_net_fail.returncode != 0
     assert call_order_log.read_text(encoding="utf-8").splitlines() == [
         "midclt:user.query",
@@ -1054,23 +1099,17 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
 
     # Fixing midclt and re-running the exact same bundle succeeds end-to-end without re-minting the USB!
     call_order_log.unlink()
-    midclt_stub.write_text(
+    _write_shell_stub(
+        midclt_stub,
         "#!/usr/bin/env bash\n"
-        f'echo "midclt:$2" >> "{call_order_log}"\n'
+        f'echo "midclt:$2" >> "{call_order_log.as_posix()}"\n'
         'if [[ "$2" == "user.query" ]]; then\n'
         f'  printf \'[{{"id": 300, "username": "truenas_admin", "sshpubkey": "{existing_key}"}}]\'\n'
         "  exit 0\n"
         "fi\n"
         "exit 0\n",
-        encoding="utf-8",
     )
-    res_retry_ok = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    res_retry_ok = _run_register_blade(bash, bundle_dir, bin_dir)
     assert res_retry_ok.returncode == 0, res_retry_ok.stderr
     assert call_order_log.read_text(encoding="utf-8").splitlines() == [
         "midclt:user.query",
@@ -1081,30 +1120,20 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
     assert not (bundle_dir / "enrollment.json").exists()
 
     # Live stub test 3: tampered bundle file fails SHA256SUMS check BEFORE any midclt or curl call!
-    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
+    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8", newline="\n")
     call_order_log.unlink()
-    (bundle_dir / "truenas-seed.json").write_text(bundle.files["truenas-seed.json"] + " ", encoding="utf-8")
-    res_tamper = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
+    (bundle_dir / "truenas-seed.json").write_text(
+        bundle.files["truenas-seed.json"] + " ", encoding="utf-8", newline="\n"
     )
+    res_tamper = _run_register_blade(bash, bundle_dir, bin_dir, fallback=fallback)
     assert res_tamper.returncode != 0
     assert not call_order_log.exists()
-    (bundle_dir / "truenas-seed.json").write_text(bundle.files["truenas-seed.json"], encoding="utf-8")
+    (bundle_dir / "truenas-seed.json").write_text(bundle.files["truenas-seed.json"], encoding="utf-8", newline="\n")
 
     # Live stub test 4: failing midclt user.query exits non-zero WITHOUT Python traceback
-    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8")
-    midclt_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-    res_fail = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    (bundle_dir / "enrollment.json").write_text(bundle.files["enrollment.json"], encoding="utf-8", newline="\n")
+    _write_shell_stub(midclt_stub, "#!/usr/bin/env bash\nexit 1\n")
+    res_fail = _run_register_blade(bash, bundle_dir, bin_dir)
     assert res_fail.returncode != 0
     assert "Traceback" not in res_fail.stderr
 
@@ -1115,10 +1144,9 @@ def test_truenas_register_blade_prefers_truenas_admin_and_pipes_enroll_via_stdin
         scan_bundle_for_secrets(leaked_files)
 
 
-def test_truenas_allowlist_t3_override_sync_and_register_blade_non_json_safety(tmp_path: Path) -> None:
+def test_truenas_allowlist_t3_override_sync_and_register_blade_non_json_safety(tmp_path: Path, bash: str) -> None:
     """TrueNAS allowlist rejects case/extra keys, t3 overrides sync with config, and register-blade handles bad JSON."""
     import json
-    import subprocess
 
     from homelab_fleet.domain.profiles import NodeProfile
 
@@ -1224,19 +1252,12 @@ def test_truenas_allowlist_t3_override_sync_and_register_blade_non_json_safety(t
     bundle_dir = tmp_path / "badjson-bundle"
     (bundle_dir / "bootstrap").mkdir(parents=True)
     for rel, content in http_bundle.files.items():
-        (bundle_dir / rel).write_text(content, encoding="utf-8")
+        (bundle_dir / rel).write_bytes(content.encode("utf-8"))
     bin_dir = tmp_path / "badjson-bin"
     bin_dir.mkdir()
     midclt_stub = bin_dir / "midclt"
-    midclt_stub.write_text('#!/usr/bin/env bash\necho "Error: not authenticated"\nexit 0\n', encoding="utf-8")
-    midclt_stub.chmod(0o755)
-    res_bad = subprocess.run(
-        ["bash", str(bundle_dir / "bootstrap/register-blade.sh")],
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    _write_shell_stub(midclt_stub, '#!/usr/bin/env bash\necho "Error: not authenticated"\nexit 0\n')
+    res_bad = _run_register_blade(bash, bundle_dir, bin_dir)
     assert res_bad.returncode != 0
     assert "Invalid JSON returned by midclt user.query" in res_bad.stderr
     assert "Traceback" not in res_bad.stderr

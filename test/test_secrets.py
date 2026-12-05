@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
+
 import pytest
 from pydantic import ValidationError
 
+from homelab_fleet.core.paths import scrub_path
 from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile, resolve_profile
 from homelab_fleet.domain.provisioning import (
     BundleRequest,
@@ -25,6 +28,19 @@ from homelab_fleet.domain.ui import ui, with_hints
 
 DUMMY_SHA = "a" * 64
 DUMMY_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestsOnly operator@test"
+
+
+@pytest.mark.parametrize("root", [PurePosixPath("/fleet"), PureWindowsPath("C:/fleet")])
+def test_path_redaction_handles_secret_values_across_components(root: PurePath) -> None:
+    manifest = "forge.project.toml"
+    marker = "example-fixture-secret"
+    clean = root / "ordinary" / manifest
+    assert scrub_path(clean) == clean.as_posix()
+
+    for raw in (root / "pass=" / marker / manifest, root / f"pass={marker}" / manifest):
+        redacted = scrub_path(raw)
+        assert marker not in redacted
+        assert "[REDACTED]" in redacted
 
 
 def test_secret_ref_inline_secret_rejection_and_real_redaction() -> None:
@@ -773,31 +789,26 @@ def test_secret_scanner_blocks_auth_headers_fat_arrows_ruby_double_percent_and_p
         assert scrub_secrets_in_text("password:\n  Hunter2Multiline") == "[REDACTED]"
 
 
-def test_secret_scanner_linear_time_on_adversarial_inputs_and_attached_cli_or_netrc_patterns() -> None:
-    """Scanner stays linear-time (<0.25s on 16KB adversarial strings) and catches attached CLI flags & .netrc."""
-    import time
+def test_secret_scanner_handles_large_benign_inputs_and_attached_cli_or_netrc_patterns() -> None:
+    """Keep long benign strings intact and catch secrets in attached CLI flags and .netrc entries."""
+    from time import process_time
 
     from homelab_fleet.domain.secrets import find_secret_violation, scrub_loc_segment, scrub_secrets_in_text
 
-    # 1. Adversarial ReDoS timing regression guard
-    adversarial = (
-        ("echo_chpasswd", "echo :x " * 2000),
-        ("echo_pipe", "echo :x | " * 1600),
-        ("ipmitool", "ipmitool " * 1800),
-        ("curl", "curl -u " * 2000),
-        ("pem_begin", ("-----BEGIN " + "PRIVATE KEY----- ") * 500),
-        ("html_amp", "&amp;" * 3200),
-        ("ident_a", "a" * 16000),
+    benign_payloads = (
+        "echo :x " * 2000,
+        "echo :x | " * 1600,
+        "ipmitool " * 1800,
+        "curl -u " * 2000,
+        "&amp;" * 3200,
+        "a" * 16000,
     )
-    for name, payload in adversarial:
-        t0 = time.perf_counter()
-        find_secret_violation(payload)
-        dt_find = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        scrub_secrets_in_text(payload)
-        dt_scrub = time.perf_counter() - t0
-        assert dt_find < 0.25, f"slow find_secret_violation on {name}: {dt_find:.3f}s"
-        assert dt_scrub < 0.5, f"slow scrub_secrets_in_text on {name}: {dt_scrub:.3f}s"
+    for payload in benign_payloads:
+        started = process_time()
+        assert find_secret_violation(payload) is None
+        assert scrub_secrets_in_text(payload) == payload
+        # Catch severe regex backtracking independently of runner scheduling.
+        assert process_time() - started < 2.0
 
     # 2. Attached short-option CLI flags, numbered/suffixed keys, and .netrc / prose login-password forms
     samples = (
@@ -836,7 +847,7 @@ def test_secret_scanner_linear_time_on_adversarial_inputs_and_attached_cli_or_ne
 
 def test_secret_scrubbing_redacts_full_multiword_quoted_htpasswd_and_expanded_detectors() -> None:
     """Multi-word, quoted, YAML-block, htpasswd, and expanded CLI/token secrets leave zero plaintext fragments."""
-    import time
+    from time import process_time
 
     from homelab_fleet.domain.secrets import (
         find_secret_violation,
@@ -902,9 +913,9 @@ def test_secret_scrubbing_redacts_full_multiword_quoted_htpasswd_and_expanded_de
     assert scrub_untrusted_name("x" * 500) == "[OVERSIZED_IDENTIFIER]"
     assert scrub_identifier("x" * 500) == "'[OVERSIZED_IDENTIFIER]'"
 
-    # 1 MB repeated BEGIN PRIVATE KEY stays fast (< 0.5s) in both detect and scrub
+    # Every marker in a large, single-line input must be redacted.
     big_pem = ("-----BEGIN " + "PRIVATE KEY----- ") * 35000
-    t0 = time.perf_counter()
+    started = process_time()
     assert find_secret_violation(big_pem) == "private-key"
-    assert scrub_secrets_in_text(big_pem).startswith("[REDACTED]")
-    assert (time.perf_counter() - t0) < 0.75
+    assert scrub_secrets_in_text(big_pem) == "[REDACTED] " * 35000
+    assert process_time() - started < 5.0

@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1322,6 +1323,8 @@ def test_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
         data_dir = tmp_path / "r10-services"
         rt1 = build_runtime(DataPaths(data_dir))
         rt2 = build_runtime(DataPaths(data_dir))
+        # Only the explicit callers should be able to consume these database changes.
+        monkeypatch.setattr(rt1, "_watch_db_loop", AsyncMock(return_value=None))
         await rt1.start()
         await rt2.start()
         topo1 = rt1.services["topology"]
@@ -1338,22 +1341,27 @@ def test_sync_lock_mcp_live_enroll_guard_and_discovery_secret_scrub(
             orig_reload = topo1.reload_from_db
             entered = asyncio.Event()
             release = asyncio.Event()
+            second_started = asyncio.Event()
 
             async def _slow_reload() -> object:
                 entered.set()
                 await release.wait()
                 return await orig_reload()
 
+            async def _second_sync() -> bool:
+                second_started.set()
+                return await rt1.sync_external_changes()
+
             with monkeypatch.context() as mp:
                 mp.setattr(topo1, "reload_from_db", _slow_reload)
-                t1 = asyncio.create_task(rt1.sync_external_changes())
-                await entered.wait()
-                t2 = asyncio.create_task(rt1.sync_external_changes())
-                await asyncio.sleep(0.02)
-                assert not t2.done(), "second sync_external_changes caller must wait on _sync_lock"
-                release.set()
-                r1, r2 = await asyncio.gather(t1, t2)
-            assert r1 is True and r2 is False
+                async with asyncio.TaskGroup() as tasks:
+                    t1 = tasks.create_task(rt1.sync_external_changes())
+                    await entered.wait()
+                    t2 = tasks.create_task(_second_sync())
+                    await second_started.wait()
+                    assert not t2.done(), "second sync_external_changes caller must wait on _sync_lock"
+                    release.set()
+            assert t1.result() is True and t2.result() is False
             snap_drafts = [d.draft_id for d in topo1.state.drafts]
             assert "ext-sync-draft" in snap_drafts
 
