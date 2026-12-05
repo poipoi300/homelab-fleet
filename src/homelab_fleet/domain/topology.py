@@ -530,7 +530,8 @@ class CaddyProxyConfig(BaseModel):
                 "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and "
                 "refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a "
                 "Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a "
-                "snippet the Caddyfile imports, then validates and reloads the whole Caddyfile."
+                "snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through "
+                "the Admin API, which the control plane must reach in both modes."
             ),
         ),
     )
@@ -553,16 +554,8 @@ class CaddyProxyConfig(BaseModel):
             group="Management",
             help=(
                 "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under "
-                "docker_compose), which `caddy adapt` and `caddy reload` load."
+                "docker_compose), which Caddy adapts through its Admin API."
             ),
-        ),
-    )
-    container_name: str = Field(
-        default="caddy",
-        json_schema_extra=ui(
-            format="code",
-            group="Management",
-            help="caddyfile_snippet with docker_compose only: the container `docker exec` runs `caddy` in.",
         ),
     )
 
@@ -582,13 +575,6 @@ class CaddyProxyConfig(BaseModel):
             raise ValueError("caddyfile_path must be an absolute file path without '.' or '..'")
         return value
 
-    @field_validator("container_name")
-    @classmethod
-    def _check_container_name(cls, value: str) -> str:
-        if not _CONTAINER_NAME_RE.fullmatch(value):
-            raise ValueError("container_name must be a Docker container name like 'caddy'")
-        return value
-
     @model_validator(mode="after")
     def _check_snippet_mode(self) -> CaddyProxyConfig:
         if self.management == "caddyfile_snippet" and self.caddyfile_snippet_path is None:
@@ -599,9 +585,6 @@ class CaddyProxyConfig(BaseModel):
 def _is_clean_abs_path(value: str) -> bool:
     """True for an absolute POSIX file path with no empty, '.' or '..' segments."""
     return bool(_ABS_PATH_RE.fullmatch(value)) and not {"", ".", ".."} & set(value[1:].split("/"))
-
-
-_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 class AutheliaAuthConfig(BaseModel):
