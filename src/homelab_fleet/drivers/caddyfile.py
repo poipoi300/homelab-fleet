@@ -194,6 +194,8 @@ def read_owned_snippet(path: Path) -> SnippetFile | None:
         raise DriverError(f"cannot inspect {path}: {type(error).__name__}") from error
     if not stat.S_ISREG(info.st_mode):
         raise DriverError(f"refusing to manage {path}: it is not a regular file")
+    if info.st_mode & 0o022:
+        raise DriverError(f"refusing to manage {path}: other users can write to it")
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as handle:

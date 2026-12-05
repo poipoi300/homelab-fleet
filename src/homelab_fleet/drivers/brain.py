@@ -317,16 +317,42 @@ async def _write_caddy_config(client: httpx.AsyncClient, base: str, doc: JsonVal
         raise DriverError(f"Caddy POST /config/ failed (HTTP {resp.status_code}): {detail}")
 
 
-async def _restore_running(client: httpx.AsyncClient, base: str, running: JsonValue, error: BaseException) -> None:
-    """Load `running` back unless Caddy still runs it, after an apply was cut off mid-load.
+def _admin_settings(doc: JsonValue) -> JsonValue:
+    return doc.get("admin") if isinstance(doc, dict) else None
+
+
+async def _put_back_running(client: httpx.AsyncClient, base: str, running: JsonValue, installed: JsonValue) -> None:
+    """Load `running` back if Caddy runs `installed`; refuse to overwrite any third config someone else loaded.
 
     Raises:
-        DriverRecoveryError: The previous config could not be read back or loaded.
+        DriverError: Caddy runs a config this apply did not load, or the read or load failed.
+    """
+    live, etag = await _read_caddy_config(client, base)
+    if live == running:
+        return
+    if live != installed:
+        raise _changed_since_load()
+    await _write_caddy_config(client, base, running, etag)
+
+
+def _changed_since_load() -> DriverError:
+    return DriverError(
+        "Caddy's running config changed after homelab-fleet's load, so it is left as it is; check it and reload "
+        "the Caddyfile by hand"
+    )
+
+
+async def _recover_cut_off_load(
+    ctx: DriverContext, base: str, running: JsonValue, installed: JsonValue, error: BaseException
+) -> None:
+    """After a load cut off mid-request, make sure Caddy runs `running` again, on a client of its own.
+
+    Raises:
+        DriverRecoveryError: The previous config could not be confirmed or loaded back.
     """
     try:
-        live, etag = await _read_caddy_config(client, base)
-        if live != running:
-            await _write_caddy_config(client, base, running, etag)
+        async with ctx.http_client() as client:
+            await _put_back_running(client, base, running, installed)
     except (DriverError, httpx.HTTPError, ValueError) as recovery_error:
         raise DriverRecoveryError(f"{error}; restoring Caddy's previous config failed: {recovery_error}") from error
 
@@ -362,6 +388,7 @@ def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str
 class _AdminChange:
     """The homelab-fleet servers an admin_api apply replaced, read by the same GET its guarded write used."""
 
+    base: str
     prior_managed: dict[str, JsonValue]
 
 
@@ -372,6 +399,7 @@ class _SnippetChange:
     base: str
     priors: dict[Path, SnippetFile | None]
     running: JsonValue
+    installed: JsonValue
 
 
 def _require_caddy_host(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> None:
@@ -465,8 +493,13 @@ class CaddyDriver:
         try:
             async with ctx.http_client() as client:
                 doc, _etag = await _read_caddy_config(client, base)
-        except (httpx.HTTPError, ValueError) as error:
-            raise DriverError(f"Caddy snapshot failed: {type(error).__name__}", retryable=True) from error
+        except (httpx.HTTPError, ValueError, DriverError) as error:
+            # Every apply records what it replaces from the endpoint it writes, so rollback never needs this read.
+            # The committed endpoint may be unreachable, for example while switching to caddyfile_snippet at a new
+            # admin_url; only a rollback with no apply record falls back to the snapshot, and refuses without one.
+            return ApplySnapshot(
+                node_id=node.id, driver_kind="caddy_proxy", payload={"admin_api_unavailable": type(error).__name__}
+            )
         managed, _unmanaged = partition_caddy_config(doc)
         return ApplySnapshot(node_id=node.id, driver_kind="caddy_proxy", payload={"managed_servers": managed})
 
@@ -508,7 +541,7 @@ class CaddyDriver:
                     )
                 desired = merge_managed_caddy_servers(live, rendered)
                 if desired == live:
-                    self._applied[step.step_id] = _AdminChange(managed)
+                    self._applied[step.step_id] = _AdminChange(base, managed)
                     return StepOutcome(
                         step_id=step.step_id,
                         node_id=node.id,
@@ -519,7 +552,7 @@ class CaddyDriver:
                 await _write_caddy_config(client, base, desired, etag)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
-        self._applied[step.step_id] = _AdminChange(managed)
+        self._applied[step.step_id] = _AdminChange(base, managed)
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
@@ -564,10 +597,15 @@ class CaddyDriver:
                 status="skipped",
                 detail="Caddy node absent in before_graph",
             )
+        if change is None and "admin_api_unavailable" in snapshot.payload:
+            raise DriverError(
+                "Caddy rollback has nothing to restore: the apply recorded no prior state and the snapshot could not "
+                f"read the Admin API ({snapshot.payload['admin_api_unavailable']})"
+            )
         prior = change.prior_managed if change is not None else snapshot.payload.get("managed_servers", {})
         if not isinstance(prior, dict):
             raise DriverError("Caddy rollback snapshot has no managed_servers object")
-        base = _caddy_admin_url(node, before_graph)
+        base = change.base if change is not None else _caddy_admin_url(node, before_graph)
         try:
             async with ctx.http_client() as client:
                 live, etag = await _read_caddy_config(client, base)
@@ -621,12 +659,13 @@ class CaddyDriver:
         try:
             async with ctx.http_client() as client:
                 running, etag = await _read_caddy_config(client, base)
-                loaded = await self._write_and_load(
-                    client, base, cfg, desired, priors, running, etag, {route.edge_id for route in routes}
+                installed = await self._write_and_load(
+                    ctx, client, base, cfg, desired, priors, running, etag, {route.edge_id for route in routes}
                 )
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
-        self._applied[step.step_id] = _SnippetChange(base, priors, running)
+        self._applied[step.step_id] = _SnippetChange(base, priors, running, installed)
+        loaded = installed != running
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
@@ -642,6 +681,7 @@ class CaddyDriver:
 
     @staticmethod
     async def _write_and_load(
+        ctx: DriverContext,
         client: httpx.AsyncClient,
         base: str,
         cfg: CaddyProxyConfig,
@@ -650,14 +690,15 @@ class CaddyDriver:
         running: JsonValue,
         etag: str,
         expected_route_ids: set[str],
-    ) -> bool:
-        """Write the snippet files, adapt and check the Caddyfile, and load it unless Caddy already runs it.
+    ) -> JsonValue:
+        """Write the snippet files, adapt and check the Caddyfile, and load the result guarded by `etag`.
 
-        Every failure puts the previous files back, and a load cut off mid-request also loads `running` back. The
-        load is guarded by the `etag` read with `running`, so a config changed meanwhile is never overwritten.
+        The load always goes out with the `etag` read with `running`, even when nothing changed: Caddy skips an
+        identical config, and a config changed meanwhile is refused instead of reported as current. Every failure
+        puts the previous files back, and a load cut off mid-request also loads `running` back.
 
         Returns:
-            Whether a new config was loaded.
+            The adapted config Caddy now runs.
         """
         assert cfg.caddyfile_snippet_path is not None
         try:
@@ -667,11 +708,15 @@ class CaddyDriver:
                 replace_snippet(path, None if content is None else SnippetFile(content, mode))
             adapted = await adapt_caddyfile(client, base, cfg.caddyfile_path)
             check_adapted(adapted, expected_route_ids, cfg.caddyfile_path, cfg.caddyfile_snippet_path)
+            if _admin_settings(adapted) != _admin_settings(running):
+                # A moved or reconfigured Admin API could leave the dead-man rollback unable to reach Caddy.
+                raise DriverError(
+                    f"{cfg.caddyfile_path} changes Caddy's admin settings, which homelab-fleet would then lose to roll "
+                    "back through; reload the Caddyfile by hand first, then apply"
+                )
         except BaseException as error:
             restore_snippets(priors, error)
             raise
-        if adapted == running:
-            return False
         try:
             await _write_caddy_config(client, base, adapted, etag)
         except DriverError as error:
@@ -681,22 +726,26 @@ class CaddyDriver:
         except BaseException as error:
             # Cut off mid-request (a dropped connection, or a cancelled apply): Caddy may run either config.
             restore_snippets(priors, error)
-            await asyncio.shield(_restore_running(client, base, running, error))
+            await asyncio.shield(_recover_cut_off_load(ctx, base, running, adapted, error))
             raise
-        return True
+        return adapted
 
     @staticmethod
     async def _rollback_snippet(
         step: PlanStep, change: _SnippetChange, ctx: DriverContext, started: float
     ) -> StepOutcome:
-        """Put the snippet files back and load the exact config Caddy ran before the apply."""
-        for path, prior in change.priors.items():
-            replace_snippet(path, prior)
+        """Put the snippet files back and load back the config Caddy ran before the apply, if it still runs ours.
+
+        A config someone else loaded since the apply is left alone, with the files, and the rollback fails.
+        """
         try:
             async with ctx.http_client() as client:
-                live, etag = await _read_caddy_config(client, change.base)
-                if live != change.running:
-                    await _write_caddy_config(client, change.base, change.running, etag)
+                live, _etag = await _read_caddy_config(client, change.base)
+                if live not in (change.running, change.installed):
+                    raise _changed_since_load()
+                for path, prior in change.priors.items():
+                    replace_snippet(path, prior)
+                await _put_back_running(client, change.base, change.running, change.installed)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy rollback failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
