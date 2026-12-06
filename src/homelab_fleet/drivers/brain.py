@@ -303,8 +303,17 @@ async def _read_caddy_config(client: httpx.AsyncClient, base: str) -> tuple[Json
     return doc, etag
 
 
+# Statuses a proxy in front of the Admin API answers with; Caddy itself answers a refused load with 4xx or 500.
+_GATEWAY_STATUSES = frozenset({502, 503, 504})
+
+
 async def _write_caddy_config(client: httpx.AsyncClient, base: str, doc: JsonValue, etag: str) -> None:
-    """Replace the whole running config; Caddy keeps the previous one when it refuses the new one."""
+    """Replace the whole running config; Caddy keeps the previous one when it refuses the new one.
+
+    Raises:
+        DriverError: Caddy refused the config, so it still runs the previous one.
+        httpx.HTTPError: No answer from Caddy itself (a lost response, or a gateway's 502-504): it may run either.
+    """
     resp = await client.post(
         f"{base}/config/",
         content=json.dumps(doc),
@@ -312,6 +321,11 @@ async def _write_caddy_config(client: httpx.AsyncClient, base: str, doc: JsonVal
     )
     if resp.status_code == 412:
         raise DriverError("Caddy config changed during the write (HTTP 412); re-run the plan", retryable=True)
+    if resp.status_code in _GATEWAY_STATUSES:
+        # A proxy answered, not Caddy, which may have loaded the config anyway: as uncertain as a cut-off request.
+        raise httpx.HTTPStatusError(
+            f"a gateway answered Caddy POST /config/ with HTTP {resp.status_code}", request=resp.request, response=resp
+        )
     if resp.status_code >= 400:
         detail = scrub_secrets_in_text(resp.text.strip())[:_CADDY_ERROR_LIMIT]
         raise DriverError(f"Caddy POST /config/ failed (HTTP {resp.status_code}): {detail}")

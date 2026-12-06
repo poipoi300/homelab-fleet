@@ -942,6 +942,54 @@ def _admin_graph() -> TopologyGraph:
     return _with_node(base, node)
 
 
+def _gateway_after_load(caddy: _FakeCaddyHost) -> tuple[DriverContext, Callable[[], None]]:
+    """A context whose next `POST /config/` reaches Caddy, which loads it, but is answered 504 by a proxy in between."""
+    armed = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal armed
+        response = caddy.routed(request)
+        if armed and request.method == "POST" and request.url.path == "/config/":
+            armed = False
+            return httpx.Response(504)
+        return response
+
+    def arm() -> None:
+        nonlocal armed
+        armed = True
+
+    ctx = caddy.context()
+    transport = httpx.MockTransport(handler)
+    ctx.http_client_factory = lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+    return ctx, arm
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("stage", ["snippet apply", "admin_api apply", "snippet rollback"])
+async def test_a_gateway_answer_after_caddy_loaded_is_recovered_like_a_cut_off(tmp_path: Path, stage: str) -> None:
+    """A proxy's 504 does not mean Caddy kept its previous config: the driver re-reads it before trusting either."""
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    if stage == "admin_api apply":
+        caddy.config = {}
+        graph = _admin_graph()
+    running = copy.deepcopy(caddy.config)
+    ctx, arm = _gateway_after_load(caddy)
+    driver = CaddyDriver()
+
+    if stage == "snippet rollback":
+        await driver.apply_step(_step(), graph, graph, ctx)
+        arm()
+        outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, ctx)
+        assert outcome.status == "rolled_back" and driver._applied == {}
+    else:
+        arm()
+        with pytest.raises(DriverError, match="HTTPStatusError") as failed:
+            await driver.apply_step(_step(), graph, graph, ctx)
+        assert not isinstance(failed.value, DriverRecoveryError) and driver._applied == {}
+    assert caddy.config == running and not snippet.exists()
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_an_admin_api_load_cut_off_mid_request_puts_the_previous_config_back(cancelled: bool) -> None:
     caddy = _FakeCaddyHost()
