@@ -850,14 +850,17 @@ async def test_a_failed_file_restore_leaves_the_files_of_the_config_caddy_runs(
     driver = CaddyDriver()
     await driver.apply_step(_step(), before, after, caddy.context())
 
+    failures = 0
+
     def unwritable_old_directory(path: Path, file: SnippetFile | None) -> None:
-        if path == snippet:
+        nonlocal failures
+        if path == snippet and (retry_fails or failures == 0):
+            failures += 1
             raise DriverError(f"writing {path} failed: PermissionError")
         replace_snippet(path, file)
 
     monkeypatch.setattr("homelab_fleet.drivers.brain.replace_snippet", unwritable_old_directory)
     if retry_fails:
-        monkeypatch.setattr("homelab_fleet.drivers.caddyfile.replace_snippet", unwritable_old_directory)
         with pytest.raises(DriverRecoveryError, match="restoring the previous Caddy snippet failed"):
             await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
     else:
@@ -940,6 +943,72 @@ def _admin_graph() -> TopologyGraph:
     base = default_topology()
     node = base.node_map()["caddy-1"].model_copy(update={"overrides": {"admin_url": "http://caddy.test:2019"}})
     return _with_node(base, node)
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("response_lost", [False, True])
+async def test_rollback_never_erases_a_snippet_replaced_during_its_load(tmp_path: Path, response_lost: bool) -> None:
+    """Ownership is checked again just before each file is touched, not only before the load."""
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    replacement = "vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n"
+
+    def replace_during_the_load(request: httpx.Request) -> None:
+        caddy.on_write = None
+        snippet.write_text(replacement)
+        if response_lost:
+            raise httpx.ReadTimeout("response lost", request=request)
+
+    caddy.on_write = replace_during_the_load
+    with pytest.raises(DriverRecoveryError, match="homelab-fleet did not write it"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert snippet.read_text() == replacement and caddy.config == running and "step-caddy" in driver._applied
+
+
+async def test_a_recovery_keeps_the_cancellation_it_outlived(tmp_path: Path) -> None:
+    """The cancellation re-raised after a recovery is the caller's own, message included (AnyIO deadlines use it)."""
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    recovering = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    def lose_the_response(request: httpx.Request) -> None:
+        caddy.on_write = None
+        recovering.set()
+        raise httpx.ReadError("connection reset", request=request)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if recovering.is_set() and request.method == "GET":
+            await cancelled.wait()
+        return caddy.routed(request)
+
+    caddy.on_write = lose_the_response
+    ctx = caddy.context()
+    transport = httpx.MockTransport(handler)
+    ctx.http_client_factory = lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+    seen: list[tuple[object, ...]] = []
+
+    async def apply_and_record() -> None:
+        try:
+            await CaddyDriver().apply_step(_step(), graph, graph, ctx)
+        except asyncio.CancelledError as error:
+            seen.append(error.args)  # What the driver raised, before the task wraps it.
+            raise
+
+    apply = asyncio.create_task(apply_and_record())
+    await recovering.wait()
+    await asyncio.sleep(0)
+    apply.cancel("deadline")
+    cancelled.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await apply
+    assert seen == [("deadline",)] and caddy.config == running
 
 
 def _gateway_after_load(caddy: _FakeCaddyHost) -> tuple[DriverContext, Callable[[], None]]:
