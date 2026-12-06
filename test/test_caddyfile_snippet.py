@@ -758,11 +758,17 @@ async def test_rollback_tells_a_retyped_value_from_its_own_config(tmp_path: Path
 
 
 @POSIX_ONLY
-async def test_rollback_never_overwrites_a_config_loaded_during_it(tmp_path: Path) -> None:
-    _snippet, _caddyfile, graph = _host(tmp_path)
+@pytest.mark.parametrize("restored_by_hand", [False, True])
+async def test_rollback_never_overwrites_a_config_loaded_during_it(tmp_path: Path, restored_by_hand: bool) -> None:
+    """The guarded load goes out before any file changes, even when Caddy already runs the previous config."""
+    snippet, _caddyfile, graph = _host(tmp_path)
     caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
     driver = CaddyDriver()
     await driver.apply_step(_step(), graph, graph, caddy.context())
+    written = snippet.read_text()
+    if restored_by_hand:
+        caddy.config = running
     edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
 
     def edit(_request: httpx.Request) -> None:
@@ -770,10 +776,38 @@ async def test_rollback_never_overwrites_a_config_loaded_during_it(tmp_path: Pat
         caddy.config = edited
 
     caddy.before_write = edit
-    with pytest.raises(DriverRecoveryError, match="changed after homelab-fleet's load"):
+    with pytest.raises(DriverError, match="HTTP 412"):
         await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
 
-    assert caddy.config == edited and "step-caddy" in driver._applied
+    assert caddy.config == edited and snippet.read_text() == written and "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_rollback_whose_response_is_lost_succeeds_once_caddy_is_confirmed_restored(
+    tmp_path: Path, cancelled: bool
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+
+    def lose_the_response(request: httpx.Request) -> None:
+        caddy.on_write = None
+        if cancelled:
+            raise asyncio.CancelledError
+        raise httpx.ReadTimeout("response lost", request=request)
+
+    caddy.on_write = lose_the_response
+    if cancelled:
+        with pytest.raises(asyncio.CancelledError):
+            await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+        assert "step-caddy" in driver._applied
+    else:
+        outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+        assert outcome.status == "rolled_back" and driver._applied == {}
+    assert caddy.config == running and not snippet.exists()
 
 
 @POSIX_ONLY
@@ -801,9 +835,9 @@ async def test_rollback_leaves_a_snippet_changed_since_the_apply(
 
 
 @POSIX_ONLY
-@pytest.mark.parametrize("caddy_runs", ["installed", "running"])
+@pytest.mark.parametrize("retry_fails", [False, True])
 async def test_a_failed_file_restore_leaves_the_files_of_the_config_caddy_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caddy_runs: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_fails: bool
 ) -> None:
     """Moving the snippet back fails halfway: the files must still match what Caddy runs, or the error says not."""
     snippet, caddyfile, before = _host(tmp_path)
@@ -815,9 +849,6 @@ async def test_a_failed_file_restore_leaves_the_files_of_the_config_caddy_runs(
     after = _with_node(before, _snippet_node(moved, caddyfile))
     driver = CaddyDriver()
     await driver.apply_step(_step(), before, after, caddy.context())
-    written = moved.read_text()
-    if caddy_runs == "running":
-        caddy.config = copy.deepcopy(running)  # Someone loaded the previous config back by hand.
 
     def unwritable_old_directory(path: Path, file: SnippetFile | None) -> None:
         if path == snippet:
@@ -825,16 +856,16 @@ async def test_a_failed_file_restore_leaves_the_files_of_the_config_caddy_runs(
         replace_snippet(path, file)
 
     monkeypatch.setattr("homelab_fleet.drivers.brain.replace_snippet", unwritable_old_directory)
-    if caddy_runs == "installed":
-        with pytest.raises(DriverError, match="PermissionError") as failed:
-            await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
-        assert not isinstance(failed.value, DriverRecoveryError)
-        assert moved.read_text() == written and not snippet.exists()
-    else:
+    if retry_fails:
         monkeypatch.setattr("homelab_fleet.drivers.caddyfile.replace_snippet", unwritable_old_directory)
         with pytest.raises(DriverRecoveryError, match="restoring the previous Caddy snippet failed"):
             await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
-    assert "step-caddy" in driver._applied
+    else:
+        with pytest.raises(DriverError, match="PermissionError") as failed:
+            await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
+        assert not isinstance(failed.value, DriverRecoveryError)
+        assert snippet.read_text() == _OLD_SNIPPET and not moved.exists()
+    assert caddy.config == running and "step-caddy" in driver._applied
 
 
 @POSIX_ONLY
