@@ -362,7 +362,7 @@ async def _recover_cut_off_load(
         raise DriverRecoveryError(f"{error}; restoring Caddy's previous config failed: {recovery_error}") from error
 
 
-async def _finish(recovery: Coroutine[Any, Any, None]) -> None:
+async def _finish[T](recovery: Coroutine[Any, Any, T]) -> T:
     """Await `recovery` to its end even if this task is cancelled meanwhile, so a failed recovery is never lost.
 
     `asyncio.shield` alone would let the caller see only `CancelledError` while the recovery's error went unseen.
@@ -377,27 +377,35 @@ async def _finish(recovery: Coroutine[Any, Any, None]) -> None:
             if task.cancelled():
                 raise
             cancelled = True
-    task.result()
+    result = task.result()
     if cancelled:
         raise asyncio.CancelledError
+    return result
 
 
-def _match_files(live: JsonValue, change: _SnippetChange, error: BaseException) -> None:
+def _match_files(live: JsonValue, change: _SnippetChange, error: BaseException) -> bool:
     """After a rollback step failed with `error`, leave on disk the snippet files of the config Caddy runs (`live`).
+
+    Returns:
+        Whether Caddy runs the config from before the apply, so the files are the previous ones too.
 
     Raises:
         DriverRecoveryError: Caddy runs a third config, or the files could not be put back.
     """
+    if _same_config(live, change.running):
+        restore_snippets(change.priors, error)
+        return True
     if _same_config(live, change.installed):
         restore_snippets(change.written, error)
-    elif _same_config(live, change.running):
-        restore_snippets(change.priors, error)
-    else:
-        raise DriverRecoveryError(f"{error}; {_changed_since_load()}") from error
+        return False
+    raise DriverRecoveryError(f"{error}; {_changed_since_load()}") from error
 
 
-async def _match_files_to_running(ctx: DriverContext, change: _SnippetChange, error: BaseException) -> None:
-    """After a rollback load failed, re-read Caddy and leave on disk the snippet files of the config it runs.
+async def _match_files_to_running(ctx: DriverContext, change: _SnippetChange, error: BaseException) -> bool:
+    """After a rollback load was cut off, re-read Caddy and leave on disk the snippet files of the config it runs.
+
+    Returns:
+        Whether Caddy runs the config from before the apply, so the files are the previous ones too.
 
     Raises:
         DriverRecoveryError: Caddy's config could not be read, it runs a third config, or the files could not be put
@@ -408,7 +416,7 @@ async def _match_files_to_running(ctx: DriverContext, change: _SnippetChange, er
             live, _etag = await _read_caddy_config(client, change.base)
     except (DriverError, httpx.HTTPError, ValueError) as read_error:
         raise DriverRecoveryError(f"{error}; could not read which config Caddy runs: {read_error}") from error
-    _match_files(live, change, error)
+    return _match_files(live, change, error)
 
 
 def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str:
@@ -802,11 +810,12 @@ class CaddyDriver:
     async def _rollback_snippet(
         step: PlanStep, change: _SnippetChange, ctx: DriverContext, started: float
     ) -> StepOutcome:
-        """Put the snippet files back and load back the config Caddy ran before the apply, if it still runs ours.
+        """Load back the config Caddy ran before the apply, if it still runs ours, then put the snippet files back.
 
-        One read decides, and the load is guarded by its `Etag`. A config someone else loaded since the apply is left
-        alone, with the files, and so is a snippet file changed since the apply wrote it. When restoring the files or
-        the load fails, the files are matched back to whatever Caddy then runs, so a restart loads the same config.
+        One read decides, and the load always goes out guarded by its `Etag` before any file changes (Caddy skips an
+        identical config), so a config someone else loaded meanwhile is refused with the files untouched. So is a
+        snippet file changed since the apply wrote it. When the load is cut off or restoring the files fails, the files
+        are matched back to whatever Caddy then runs, so a restart loads the same config.
         """
         try:
             async with ctx.http_client() as client:
@@ -820,16 +829,20 @@ class CaddyDriver:
                             "reload the Caddyfile by hand"
                         )
                 try:
-                    for path, prior in change.priors.items():
-                        replace_snippet(path, prior)
-                except DriverError as error:
-                    _match_files(live, change, error)
-                    raise
-                if not _same_config(live, change.running):
+                    await _write_caddy_config(client, change.base, change.running, etag)
+                except DriverError:
+                    raise  # Caddy answered: it still runs what it ran, and no file changed.
+                except BaseException as error:
+                    # Cut off mid-request: a lost response is no failure once Caddy is confirmed restored.
+                    restored = await _finish(_match_files_to_running(ctx, change, error))
+                    if not restored or not isinstance(error, httpx.HTTPError):
+                        raise
+                else:
                     try:
-                        await _write_caddy_config(client, change.base, change.running, etag)
-                    except BaseException as error:
-                        await _finish(_match_files_to_running(ctx, change, error))
+                        for path, prior in change.priors.items():
+                            replace_snippet(path, prior)
+                    except DriverError as error:
+                        _match_files(change.running, change, error)
                         raise
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy rollback failed: {type(error).__name__}", retryable=True) from error
