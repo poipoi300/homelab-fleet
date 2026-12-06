@@ -383,18 +383,33 @@ async def _finish[T](recovery: Coroutine[Any, Any, T]) -> T:
     The cancellation is re-raised once the recovery succeeded; a recovery error takes its place.
     """
     task = asyncio.ensure_future(recovery)
-    cancelled = False
+    cancellation: asyncio.CancelledError | None = None
     while not task.done():
         try:
             await asyncio.shield(task)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
             if task.cancelled():
                 raise
-            cancelled = True
+            cancellation = error
     result = task.result()
-    if cancelled:
-        raise asyncio.CancelledError
+    if cancellation is not None:
+        raise cancellation
     return result
+
+
+def _restore_files(change: _SnippetChange, target: Mapping[Path, SnippetFile | None]) -> None:
+    """Put each snippet file to `target`, checking just before each write that it is still one this apply knows.
+
+    Raises:
+        DriverError: A file changed since the apply wrote it (it is neither that nor the prior), or a write failed.
+    """
+    for path, wanted in target.items():
+        if read_owned_snippet(path) not in (change.written[path], change.priors[path]):
+            raise DriverError(
+                f"refusing to roll back {path}: it changed after homelab-fleet wrote it; check it and reload the "
+                "Caddyfile by hand"
+            )
+        replace_snippet(path, wanted)
 
 
 def _match_files(live: JsonValue, change: _SnippetChange, error: BaseException) -> bool:
@@ -406,13 +421,14 @@ def _match_files(live: JsonValue, change: _SnippetChange, error: BaseException) 
     Raises:
         DriverRecoveryError: Caddy runs a third config, or the files could not be put back.
     """
-    if _same_config(live, change.running):
-        restore_snippets(change.priors, error)
-        return True
-    if _same_config(live, change.installed):
-        restore_snippets(change.written, error)
-        return False
-    raise DriverRecoveryError(f"{error}; {_changed_since_load()}") from error
+    if not _same_config(live, change.running) and not _same_config(live, change.installed):
+        raise DriverRecoveryError(f"{error}; {_changed_since_load()}") from error
+    restored = _same_config(live, change.running)
+    try:
+        _restore_files(change, change.priors if restored else change.written)
+    except DriverError as recovery_error:
+        raise DriverRecoveryError(f"{error}; restoring the previous Caddy snippet failed: {recovery_error}") from error
+    return restored
 
 
 async def _match_files_to_running(ctx: DriverContext, change: _SnippetChange, error: BaseException) -> bool:
@@ -837,6 +853,7 @@ class CaddyDriver:
                 if not _same_config(live, change.running) and not _same_config(live, change.installed):
                     raise _changed_since_load()
                 for path, wrote in change.written.items():
+                    # Checked before the load too, so a refusal leaves Caddy as it is.
                     if read_owned_snippet(path) not in (wrote, change.priors[path]):
                         raise DriverError(
                             f"refusing to roll back {path}: it changed after homelab-fleet wrote it; check it and "
@@ -853,8 +870,7 @@ class CaddyDriver:
                         raise
                 else:
                     try:
-                        for path, prior in change.priors.items():
-                            replace_snippet(path, prior)
+                        _restore_files(change, change.priors)
                     except DriverError as error:
                         _match_files(change.running, change, error)
                         raise
