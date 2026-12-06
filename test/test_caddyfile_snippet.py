@@ -29,8 +29,10 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.drivers.brain import CaddyDriver
 from homelab_fleet.drivers.caddyfile import (
     CaddyRoute,
+    SnippetFile,
     read_owned_snippet,
     render_caddyfile_snippet,
+    replace_snippet,
     route_markers,
     shadowed_hosts,
 )
@@ -772,6 +774,109 @@ async def test_rollback_never_overwrites_a_config_loaded_during_it(tmp_path: Pat
         await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
 
     assert caddy.config == edited and "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("replacement", "refusal"),
+    [
+        ("vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n", "homelab-fleet did not write it"),
+        ("# Managed by homelab-fleet.\nvault.box {\n\trespond 503\n}\n", "changed after homelab-fleet wrote it"),
+    ],
+)
+async def test_rollback_leaves_a_snippet_changed_since_the_apply(
+    tmp_path: Path, replacement: str, refusal: str
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    installed = copy.deepcopy(caddy.config)
+    snippet.write_text(replacement)
+
+    with pytest.raises(DriverError, match=refusal):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert snippet.read_text() == replacement and caddy.config == installed and "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("caddy_runs", ["installed", "running"])
+async def test_a_failed_file_restore_leaves_the_files_of_the_config_caddy_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caddy_runs: str
+) -> None:
+    """Moving the snippet back fails halfway: the files must still match what Caddy runs, or the error says not."""
+    snippet, caddyfile, before = _host(tmp_path)
+    snippet.write_text(_OLD_SNIPPET)
+    snippet.chmod(0o600)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    moved = tmp_path / "fleet.d" / "moved.caddy"
+    after = _with_node(before, _snippet_node(moved, caddyfile))
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), before, after, caddy.context())
+    written = moved.read_text()
+    if caddy_runs == "running":
+        caddy.config = copy.deepcopy(running)  # Someone loaded the previous config back by hand.
+
+    def unwritable_old_directory(path: Path, file: SnippetFile | None) -> None:
+        if path == snippet:
+            raise DriverError(f"writing {path} failed: PermissionError")
+        replace_snippet(path, file)
+
+    monkeypatch.setattr("homelab_fleet.drivers.brain.replace_snippet", unwritable_old_directory)
+    if caddy_runs == "installed":
+        with pytest.raises(DriverError, match="PermissionError") as failed:
+            await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
+        assert not isinstance(failed.value, DriverRecoveryError)
+        assert moved.read_text() == written and not snippet.exists()
+    else:
+        monkeypatch.setattr("homelab_fleet.drivers.caddyfile.replace_snippet", unwritable_old_directory)
+        with pytest.raises(DriverRecoveryError, match="restoring the previous Caddy snippet failed"):
+            await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
+    assert "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("recovery_fails", [False, True])
+async def test_a_cancellation_during_recovery_never_hides_its_outcome(tmp_path: Path, recovery_fails: bool) -> None:
+    """Cancelled while a cut-off load is recovered: the caller still learns when the recovery failed."""
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    recovering = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    def lose_the_response(request: httpx.Request) -> None:
+        caddy.on_write = None
+        if recovery_fails:
+            caddy.write_status = 500
+        recovering.set()
+        raise httpx.ReadError("connection reset", request=request)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if recovering.is_set() and request.method == "GET":
+            await cancelled.wait()  # The recovery's read is in flight when the apply is cancelled.
+        return caddy.routed(request)
+
+    caddy.on_write = lose_the_response
+    ctx = caddy.context()
+    transport = httpx.MockTransport(handler)
+    ctx.http_client_factory = lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+    apply = asyncio.create_task(CaddyDriver().apply_step(_step(), graph, graph, ctx))
+    await recovering.wait()
+    await asyncio.sleep(0)
+    apply.cancel()
+    cancelled.set()
+
+    if recovery_fails:
+        with pytest.raises(DriverRecoveryError, match="HTTP 500"):
+            await apply
+        assert caddy.config != running
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await apply
+        assert caddy.config == running
 
 
 class _CancelledOnClose(httpx.AsyncClient):
