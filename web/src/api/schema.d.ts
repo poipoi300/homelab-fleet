@@ -1434,6 +1434,13 @@ export interface components {
         /** CaddyProxyConfig */
         CaddyProxyConfig: {
             /**
+             * Caddyfile Path
+             * @default /etc/caddy/Caddyfile
+             */
+            caddyfile_path: string;
+            /** Caddyfile Snippet Path */
+            caddyfile_snippet_path?: string | null;
+            /**
              * Deployment
              * @default docker_compose
              * @enum {string}
@@ -1456,6 +1463,12 @@ export interface components {
              * @enum {string}
              */
             kind: "caddy_proxy";
+            /**
+             * Management
+             * @default admin_api
+             * @enum {string}
+             */
+            management: "admin_api" | "caddyfile_snippet";
             /**
              * Tls Mode
              * @default internal
