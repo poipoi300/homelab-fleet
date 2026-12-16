@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import JsonValue, ValidationError
 
+from homelab_fleet.core import db as db_module
 from homelab_fleet.core.db import MIGRATIONS, Database
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.domain.planner import FieldChange, PlanStep, VerificationSpec
@@ -22,6 +24,7 @@ from homelab_fleet.domain.topology import (
     SecretRef,
     TopologyEdge,
     TopologyGraph,
+    canonical_topology_hash,
     drop_cname_target_ips,
 )
 from homelab_fleet.drivers.pihole import PiholeDriver, desired_dns_records
@@ -238,6 +241,7 @@ def test_cname15_drop_cname_target_ips_only_touches_legacy_cname_edges() -> None
         "kind": "dns_record",
         "fqdn": "legacy15.home.arpa",
         "record_type": "CNAME",
+        "target_ip": None,
     }
     legacy_edges = legacy["edges"]
     assert isinstance(legacy_edges, list)
@@ -306,13 +310,97 @@ async def test_cname15_legacy_stored_cname_target_ip_is_migrated_and_loads(
     finally:
         conn.close()
 
-    # Reopening a migrated database, or racing a process that already migrated it, rewrites nothing.
+    # The rewritten draft row hashes like the loaded model, so commit's stored-draft check still matches.
+    conn = sqlite3.connect(paths.database)
+    try:
+        raw_draft = json.loads(
+            conn.execute("SELECT value FROM kv WHERE namespace = 'drafts' AND key = 'cname15-legacy-draft'").fetchone()[
+                0
+            ]
+        )
+    finally:
+        conn.close()
+    stored_hash = hashlib.sha256(
+        json.dumps(raw_draft["graph"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert stored_hash == canonical_topology_hash(TopologyGraph.model_validate(raw_draft["graph"]))
+    assert raw_draft["topology_hash"] == stored_hash
+
+    # Reopening a migrated database rewrites nothing.
     caplog.clear()
     database = await Database.open(paths.database)
+    await database.close()
+    assert not any("rewrote stored" in record.getMessage() for record in caplog.records)
+
+
+async def test_cname15_migration_rereads_version_under_the_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A process that read a stale user_version before another finished migrating must not re-run or downgrade."""
+    db_path = tmp_path / "data-cname15-race" / "fleet.db"
+    _cname15_seed_legacy_db(db_path)
+    database = await Database.open(db_path)
     try:
-        last = MIGRATIONS[-1]
-        assert not isinstance(last, str)
-        await database._run_kv_migration(len(MIGRATIONS), last)
+        real_user_version = Database._user_version
+        reads: list[int] = []
+
+        async def first_read_stale(self: Database) -> int:
+            if not reads:
+                reads.append(0)
+                return 0
+            return await real_user_version(self)
+
+        monkeypatch.setattr(Database, "_user_version", first_read_stale)
+        caplog.clear()
+        await database._migrate()
     finally:
         await database.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
+    finally:
+        conn.close()
     assert not any("rewrote stored" in record.getMessage() for record in caplog.records)
+
+
+async def test_cname15_failed_migration_rolls_back_and_keeps_the_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db_path = tmp_path / "data-cname15-fail" / "fleet.db"
+    _cname15_seed_legacy_db(db_path)
+
+    def boom(namespace: str, value: JsonValue) -> JsonValue | None:
+        if namespace == "topology":
+            raise RuntimeError("cname15 migration failure")
+        return None
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", (*MIGRATIONS, boom))
+    with pytest.raises(RuntimeError, match="cname15 migration failure"):
+        await Database.open(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        committed = json.loads(conn.execute("SELECT value FROM kv WHERE namespace = 'topology'").fetchone()[0])
+    finally:
+        conn.close()
+    legacy_edge = next(edge for edge in committed["edges"] if edge["id"] == "dns-cname15-legacy")
+    assert legacy_edge["data"]["target_ip"] == "192.168.2.2"
+    assert not any("rewrote stored" in record.getMessage() for record in caplog.records)
+
+
+def test_cname15_migration_helpers_handle_odd_rows() -> None:
+    assert db_module._sql_statements("CREATE TABLE a (x INT);\n  CREATE TABLE b (y INT);\n") == [
+        "CREATE TABLE a (x INT);",
+        "CREATE TABLE b (y INT);",
+    ]
+    with pytest.raises(ValueError, match="incomplete SQL statement"):
+        db_module._sql_statements("CREATE TABLE a (x INT)")
+    legacy = _cname15_legacy_graph()
+    # A draft that fails validation for an unrelated reason is still rewritten, just not canonicalized.
+    broken_draft: JsonValue = {"draft_id": "cname15-broken", "graph": legacy}
+    rewritten = db_module._drop_stored_cname_target_ips("drafts", broken_draft)
+    assert isinstance(rewritten, dict) and set(rewritten) == {"draft_id", "graph"}
+    assert (
+        db_module._drop_stored_cname_target_ips("drafts", {"graph": default_topology().model_dump(mode="json")}) is None
+    )
+    assert db_module._drop_stored_cname_target_ips("config", legacy) is None

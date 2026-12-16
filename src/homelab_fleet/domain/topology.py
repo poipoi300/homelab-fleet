@@ -1233,7 +1233,7 @@ class DnsRecordEdgeData(BaseModel):
 
 
 def drop_cname_target_ips(graph: JsonValue) -> tuple[JsonValue, list[str]]:
-    """Remove `target_ip` from stored CNAME `dns_record` edges, returning the graph and the changed edge ids.
+    """Clear `target_ip` on stored CNAME `dns_record` edges, returning the graph and the changed edge ids.
 
     Before `target_host` existed, CNAME edges could only carry an IP literal in `target_ip`, which Pi-hole
     cannot use as a CNAME target. Dropping it lets those graphs load; the alias falls back to the target
@@ -1255,7 +1255,7 @@ def drop_cname_target_ips(graph: JsonValue) -> tuple[JsonValue, list[str]]:
             and data.get("record_type") == "CNAME"
             and data.get("target_ip") is not None
         ):
-            migrated.append({**edge, "data": {key: val for key, val in data.items() if key != "target_ip"}})
+            migrated.append({**edge, "data": {**data, "target_ip": None}})
             changed.append(str(edge.get("id")))
         else:
             migrated.append(edge)

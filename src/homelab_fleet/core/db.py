@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text
-from homelab_fleet.domain.topology import drop_cname_target_ips
+from homelab_fleet.domain.topology import Draft, TopologyGraph, drop_cname_target_ips
 
 SqlParams = Sequence[Any] | dict[str, Any]
 
@@ -64,13 +64,35 @@ KvMigration = Callable[[str, JsonValue], JsonValue | None]
 """Rewrite one stored `kv` value given its namespace; return None to leave the row unchanged."""
 
 
+def _sql_statements(script: str) -> list[str]:
+    """Split a migration script into complete statements, so it can run inside an already-open transaction."""
+    statements: list[str] = []
+    pending = ""
+    for line in script.splitlines(keepends=True):
+        pending += line
+        if sqlite3.complete_statement(pending):
+            statements.append(pending.strip())
+            pending = ""
+    if pending.strip():
+        raise ValueError(f"incomplete SQL statement in migration: {pending.strip()[:60]!r}")
+    return statements
+
+
+def _canonical(model: type[TopologyGraph] | type[Draft], value: JsonValue) -> JsonValue:
+    """Store a rewritten row as the model writes it, so stored-row hashes match the loaded model's hash."""
+    try:
+        return model.model_validate(value).model_dump(mode="json")
+    except ValidationError:
+        return value
+
+
 def _drop_stored_cname_target_ips(namespace: str, value: JsonValue) -> JsonValue | None:
     if namespace == "topology":
         graph, changed = drop_cname_target_ips(value)
-        return graph if changed else None
+        return _canonical(TopologyGraph, graph) if changed else None
     if namespace == "drafts" and isinstance(value, dict):
         graph, changed = drop_cname_target_ips(value.get("graph"))
-        return {**value, "graph": graph} if changed else None
+        return _canonical(Draft, {**value, "graph": graph}) if changed else None
     return None
 
 
@@ -169,7 +191,7 @@ class Database:
             raise
         return database
 
-    async def _migrate(self) -> None:
+    async def _user_version(self) -> int:
         async with self._connection.execute("PRAGMA user_version") as cursor:
             row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
@@ -177,27 +199,41 @@ class Database:
             raise RuntimeError(
                 f"database schema user_version {version} is outside supported range 0..{len(MIGRATIONS)}"
             )
-        for index, step in enumerate(MIGRATIONS[version:], start=version + 1):
-            try:
-                if isinstance(step, str):
-                    await self._connection.executescript(f"BEGIN;\n{step}\nPRAGMA user_version = {index};\nCOMMIT;")
-                else:
-                    await self._run_kv_migration(index, step)
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+        return version
 
-    async def _run_kv_migration(self, index: int, migration: KvMigration) -> None:
-        """Rewrite stored `kv` values in one transaction, unless another process already reached `index`."""
-        await self._connection.execute("BEGIN IMMEDIATE")
-        async with self._connection.execute("PRAGMA user_version") as cursor:
-            row = await cursor.fetchone()
-        if row is not None and int(row[0]) >= index:
-            await self._connection.execute("ROLLBACK")
+    async def _migrate(self) -> None:
+        """Apply pending migrations in one write transaction that re-reads `user_version` under the lock.
+
+        Re-reading inside `BEGIN IMMEDIATE` keeps concurrent opens from re-running steps or moving
+        `user_version` backwards.
+        """
+        if await self._user_version() == len(MIGRATIONS):
             return
+        await self._connection.execute("BEGIN IMMEDIATE")
+        rewritten: list[str] = []
+        try:
+            version = await self._user_version()
+            for step in MIGRATIONS[version:]:
+                if isinstance(step, str):
+                    for statement in _sql_statements(step):
+                        await self._connection.execute(statement)
+                else:
+                    rewritten.extend(await self._rewrite_kv(step))
+            await self._connection.execute(f"PRAGMA user_version = {len(MIGRATIONS)}")
+            await self._connection.execute("COMMIT")
+        except BaseException:
+            if self._connection.in_transaction:
+                await self._connection.execute("ROLLBACK")
+            raise
+        for label in rewritten:
+            _log.warning("schema migration rewrote stored %s", label)
+
+    async def _rewrite_kv(self, migration: KvMigration) -> list[str]:
+        """Apply `migration` to every stored `kv` value inside the open transaction; return the rewritten rows."""
         async with self._connection.execute("SELECT namespace, key, value FROM kv ORDER BY namespace, key") as cursor:
             rows = await cursor.fetchall()
         now = time.time()
+        rewritten: list[str] = []
         for stored in rows:
             migrated = migration(str(stored["namespace"]), json.loads(stored["value"]))
             if migrated is None:
@@ -206,14 +242,8 @@ class Database:
                 "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = ? AND key = ?",
                 (json.dumps(migrated), now, stored["namespace"], stored["key"]),
             )
-            _log.warning(
-                "migration %d rewrote stored %s/%s",
-                index,
-                stored["namespace"],
-                scrub_identifier(str(stored["key"])),
-            )
-        await self._connection.execute(f"PRAGMA user_version = {index}")
-        await self._connection.execute("COMMIT")
+            rewritten.append(f"{stored['namespace']}/{scrub_identifier(str(stored['key']))}")
+        return rewritten
 
     async def close(self) -> None:
         try:
