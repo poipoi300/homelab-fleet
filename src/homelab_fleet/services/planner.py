@@ -63,6 +63,8 @@ RunStatus = Literal[
 ]
 # A committed live run is `failed` when a monitoring failure could not be rolled back.
 CommittedRunStatus = Literal["completed", "monitoring_rolled_back", "failed"]
+# Rollback outcomes that leave their node as it was before the run.
+_RESTORED_STATUSES = frozenset({"rolled_back", "skipped"})
 
 
 class PlannerConfig(BaseModel):
@@ -264,6 +266,8 @@ class _PendingDeadManRun:
     executed_pairs: list[tuple[PlanStep, ApplySnapshot]]
     driver_ctx: DriverContext
     done_status: CommittedRunStatus = "completed"
+    # Nodes whose failing step raised `DriverRecoveryError`: no rollback of `executed_pairs` restores them.
+    unrecovered_nodes: tuple[str, ...] = ()
     timer_task: asyncio.Task[None] | None = None
 
 
@@ -538,8 +542,32 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         )
 
     @staticmethod
-    def _rollback_succeeded(outcomes: list[StepOutcome]) -> bool:
-        return all(item.status in {"rolled_back", "skipped"} for item in outcomes)
+    def _unrestored_steps(
+        executed_pairs: Iterable[tuple[PlanStep, ApplySnapshot]], rollback_outcomes: Iterable[StepOutcome]
+    ) -> list[PlanStep]:
+        """Executed steps that a rollback did not undo: only a `rolled_back` or `skipped` outcome undoes a step."""
+        restored = {outcome.step_id for outcome in rollback_outcomes if outcome.status in _RESTORED_STATUSES}
+        return [step for step, _snap in executed_pairs if step.step_id not in restored]
+
+    @classmethod
+    def _unrestored_note(
+        cls,
+        executed_pairs: Sequence[tuple[PlanStep, ApplySnapshot]],
+        rollback_outcomes: Sequence[StepOutcome],
+        unrecovered: Iterable[str] = (),
+        *,
+        label: str = "rollback",
+    ) -> str | None:
+        """Name the nodes a rollback left changed, or return None when it restored every one.
+
+        `unrecovered` names nodes whose failing step could not undo itself; no rollback touches them.
+        """
+        failed = sorted({step.node_id for step in cls._unrestored_steps(executed_pairs, rollback_outcomes)})
+        stuck = sorted(set(unrecovered) - set(failed))
+        notes = [f"{label} FAILED for {', '.join(failed)}"] if failed else []
+        if stuck:
+            notes.append(f"failed step could not undo itself: {', '.join(stuck)}")
+        return "; ".join(notes) or None
 
     async def _rollback_shielded(
         self,
@@ -819,13 +847,11 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                         error.message if isinstance(error, ActionError) else (str(error) or type(error).__name__)
                     )
                     rb_outcomes = await self._rollback_shielded(executed_pairs, graph, driver_ctx)
-                    rb_ok = self._rollback_succeeded(rb_outcomes)
-                    run_status: RunStatus = "rolled_back" if rb_ok else "failed"
-                    rb_reason = (
-                        f"commit failed: {reason_detail}"
-                        if rb_ok
-                        else f"commit failed ({reason_detail}) and compensating rollback FAILED"
-                    )
+                    unrestored = self._unrestored_note(executed_pairs, rb_outcomes, label="compensating rollback")
+                    run_status: RunStatus = "failed" if unrestored else "rolled_back"
+                    rb_reason = f"commit failed: {reason_detail}"
+                    if unrestored:
+                        rb_reason = f"{rb_reason}; {unrestored}"
                     rolled_run = ExecutionRun(
                         run_id=run_id,
                         plan_id=plan.plan_id,
@@ -840,13 +866,10 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     self._active_run = None
                     self._recent_runs.append(rolled_run)
                     self._publish_state(last_plan=self.state.last_plan)
-                    if rb_ok:
+                    if not unrestored:
                         self.publish(PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason="commit failed"))
                     elif isinstance(error, ActionError):
-                        raise ActionError(
-                            f"{error.message}; compensating rollback FAILED for {node.id!r}",
-                            status=error.status,
-                        ) from error
+                        raise ActionError(f"{error.message}; {unrestored}", status=error.status) from error
                     raise
 
                 done_run = ExecutionRun(
@@ -1043,7 +1066,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         )
         rb_outcomes = await self._rollback_executed_steps(monitoring_pairs, before_graph, driver_ctx)
         step_results.extend(rb_outcomes)
-        still_deployed = {outcome.step_id for outcome in rb_outcomes if not self._rollback_succeeded([outcome])}
+        still_deployed = {step.step_id for step in self._unrestored_steps(monitoring_pairs, rb_outcomes)}
         executed_pairs.extend(pair for pair in monitoring_pairs if pair[0].step_id in still_deployed)
         rb_note = (
             "rolled back and left out of the commit"
@@ -1079,7 +1102,9 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         *,
         reason: str,
         actor: str,
-    ) -> ExecutionRun:
+        label: str = "rollback",
+    ) -> tuple[ExecutionRun, str | None]:
+        """Roll back an armed run and record it; return the run and the note naming nodes left changed, if any."""
         if pending.timer_task is not None and pending.timer_task is not asyncio.current_task():
             pending.timer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1089,11 +1114,15 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             pending.before_graph,
             pending.driver_ctx,
         )
+        unrestored = self._unrestored_note(
+            pending.executed_pairs, rollback_outcomes, pending.unrecovered_nodes, label=label
+        )
+        full_reason = scrub_secrets_in_text(f"{reason}; {unrestored}" if unrestored else reason)
         finished = pending.run.model_copy(
             update={
-                "status": "rolled_back",
+                "status": "failed" if unrestored else "rolled_back",
                 "finished_at": time.time(),
-                "rollback_reason": scrub_secrets_in_text(reason),
+                "rollback_reason": full_reason,
                 "step_results": [*pending.run.step_results, *rollback_outcomes],
             }
         )
@@ -1101,16 +1130,21 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self._active_run = None
         self._recent_runs.append(finished)
         self._publish_state(last_plan=self.state.last_plan)
-        self.publish(PlanRolledBack(run_id=finished.run_id, plan_id=finished.plan_id, reason=reason))
+        if not unrestored:
+            self.publish(PlanRolledBack(run_id=finished.run_id, plan_id=finished.plan_id, reason=full_reason))
         await self.runtime.record_audit(
             actor=actor,
             channel="system" if actor == "dead-man-daemon" else "api",
             tier="full_operator",
             action="planner.rollback-run",
-            summary=f"Rolled back run {finished.run_id} ({finished.plan_id}): {reason}",
-            outcome="rolled_back",
+            summary=(
+                f"Run {finished.run_id} ({finished.plan_id}) was not fully rolled back: {full_reason}"
+                if unrestored
+                else f"Rolled back run {finished.run_id} ({finished.plan_id}): {full_reason}"
+            ),
+            outcome="error:rollback_failed" if unrestored else "rolled_back",
         )
-        return finished
+        return finished, unrestored
 
     @action(title="Run preflight plan", query=True, min_tier="read_only")
     async def simulate(self, request: SimulateInput) -> ExecutionPlan:
@@ -1309,6 +1343,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             commit_graph = draft.graph
             monitoring_failure: str | None = None
             done_status: CommittedRunStatus = "completed"
+            # A failing step that raised `DriverRecoveryError` could not undo itself, and no later rollback will.
+            unrecovered: list[str] = []
             for index, step in enumerate(all_steps):
                 if step.node_kind == "rack":
                     step_results.append(
@@ -1355,6 +1391,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     step_results.append(
                         StepOutcome(step_id=step.step_id, node_id=step.node_id, status="failed", detail=err_msg)
                     )
+                    if isinstance(error, DriverRecoveryError):
+                        unrecovered.append(step.node_id)
                     remaining = all_steps[index:]
                     if all(item.node_kind in MONITORING_KINDS for item in remaining):
                         # Monitoring runs last, so nothing still pending depends on it: undo only monitoring and
@@ -1368,20 +1406,26 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                             done_status = "failed"
                         break
                     rb_outcomes = await self._rollback_executed_steps(executed_pairs, before_graph, driver_ctx)
+                    unrestored = self._unrestored_note(executed_pairs, rb_outcomes, unrecovered)
+                    failure = f"step {step.step_id} failed: {err_msg}"
                     failed_run = ExecutionRun(
                         run_id=run_id,
                         plan_id=plan.plan_id,
                         draft_id=draft.draft_id,
                         execution_mode="live_driver_apply",
-                        status="rolled_back",
+                        status="failed" if unrestored else "rolled_back",
                         started_at=now,
                         finished_at=time.time(),
                         step_results=[*step_results, *rb_outcomes],
-                        rollback_reason=f"step {step.step_id} failed: {err_msg}",
+                        rollback_reason=f"{failure}; {unrestored}" if unrestored else failure,
                     )
                     self._active_run = None
                     self._recent_runs.append(failed_run)
                     self._publish_state(last_plan=self.state.last_plan)
+                    if unrestored:
+                        raise ActionError(
+                            f"live apply failed at {step.step_id}: {err_msg}; {unrestored}", status=502
+                        ) from error
                     self.publish(
                         PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason=f"step {step.step_id} failed")
                     )
@@ -1420,6 +1464,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     forbid_actor_norm=None,
                     executed_pairs=executed_pairs,
                     driver_ctx=driver_ctx,
+                    unrecovered_nodes=tuple(unrecovered),
                 )
                 pending.timer_task = asyncio.create_task(self._dead_man_watchdog(run_id, grace_s))
                 self._pending_dead_man = pending
@@ -1449,13 +1494,13 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     error.message if isinstance(error, ActionError) else (str(error) or type(error).__name__)
                 )
                 rb_outcomes = await self._rollback_shielded(executed_pairs, before_graph, driver_ctx)
-                rb_ok = self._rollback_succeeded(rb_outcomes)
-                run_status: RunStatus = "rolled_back" if rb_ok else "failed"
-                rb_reason = (
-                    f"commit conflict: {reason_detail}"
-                    if rb_ok
-                    else f"commit failed ({reason_detail}) and compensating rollback FAILED"
+                unrestored = self._unrestored_note(
+                    executed_pairs, rb_outcomes, unrecovered, label="compensating rollback"
                 )
+                run_status: RunStatus = "failed" if unrestored else "rolled_back"
+                rb_reason = f"commit conflict: {reason_detail}"
+                if unrestored:
+                    rb_reason = f"{rb_reason}; {unrestored}"
                 failed_run = ExecutionRun(
                     run_id=run_id,
                     plan_id=plan.plan_id,
@@ -1470,10 +1515,10 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 self._active_run = None
                 self._recent_runs.append(failed_run)
                 self._publish_state(last_plan=self.state.last_plan)
-                if rb_ok:
+                if not unrestored:
                     self.publish(PlanRolledBack(run_id=run_id, plan_id=plan.plan_id, reason="commit conflict"))
                 elif isinstance(error, ActionError):
-                    raise ActionError(f"{error.message}; compensating rollback FAILED", status=error.status) from error
+                    raise ActionError(f"{error.message}; {unrestored}", status=error.status) from error
                 raise
             step_results.extend(await self._release_rollbacks(executed_pairs, driver_ctx))
             done_run = ExecutionRun(
@@ -1525,11 +1570,14 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     forbid_actor_norm=pending.forbid_actor_norm,
                 )
             except ActionError as error:
-                await self._finalize_rollback_locked(
+                _finished, unrestored = await self._finalize_rollback_locked(
                     pending,
                     reason=f"commit failed during confirmation: {scrub_secrets_in_text(error.message)}",
                     actor="dead-man-daemon",
+                    label="compensating rollback",
                 )
+                if unrestored:
+                    raise ActionError(f"{error.message}; {unrestored}", status=error.status) from error
                 raise
             confirmed_at = time.time()
             done_status = pending.done_status
@@ -1579,8 +1627,11 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 raise ActionError(f"no armed dead-man run matching {request.run_id!r}", status=404)
             ctx = current_invocation()
             actor = ctx.actor if ctx is not None else "operator"
-            return await self._finalize_rollback_locked(
+            finished, unrestored = await self._finalize_rollback_locked(
                 pending,
                 reason="operator requested manual rollback",
                 actor=actor,
             )
+            if unrestored:
+                raise ActionError(f"run {finished.run_id} was not fully rolled back: {unrestored}", status=502)
+            return finished
