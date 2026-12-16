@@ -41,6 +41,8 @@ Run Python tools through `uv` and frontend tools through `bun`.
 | Install Python deps | `uv sync --group dev` |
 | Install WebUI deps | `bun install --cwd web --frozen-lockfile` |
 | Python tests | `uv run pytest -q` |
+| Python tests against a real Caddy (loopback only; skipped without it) | `HOMELAB_FLEET_TEST_CADDY=/path/to/caddy uv run pytest -q test/test_caddyfile_snippet.py` |
+| Re-record `test/fixtures/caddy_adapt.json` after a Caddy upgrade or snippet renderer change | `HOMELAB_FLEET_RECORD_CADDY_ADAPT=1 HOMELAB_FLEET_TEST_CADDY=/path/to/caddy uv run pytest -q test/test_caddyfile_snippet.py -k recorded_adapter` |
 | Python format | `uv run ruff format .` |
 | Python lint | `uv run ruff check .` |
 | Python types | `uv run mypy .` |
