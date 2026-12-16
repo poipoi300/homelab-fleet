@@ -7,6 +7,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -17,8 +18,11 @@ import aiosqlite
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text
+from homelab_fleet.domain.topology import drop_cname_target_ips
 
 SqlParams = Sequence[Any] | dict[str, Any]
+
+_log = logging.getLogger("homelab_fleet")
 
 
 class TopologyConflictError(Exception):
@@ -56,7 +60,21 @@ class AuditEntry(BaseModel):
 
 AuditListener = Callable[[AuditEntry], None]
 
-MIGRATIONS: tuple[str, ...] = (
+KvMigration = Callable[[str, JsonValue], JsonValue | None]
+"""Rewrite one stored `kv` value given its namespace; return None to leave the row unchanged."""
+
+
+def _drop_stored_cname_target_ips(namespace: str, value: JsonValue) -> JsonValue | None:
+    if namespace == "topology":
+        graph, changed = drop_cname_target_ips(value)
+        return graph if changed else None
+    if namespace == "drafts" and isinstance(value, dict):
+        graph, changed = drop_cname_target_ips(value.get("graph"))
+        return {**value, "graph": graph} if changed else None
+    return None
+
+
+MIGRATIONS: tuple[str | KvMigration, ...] = (
     """
     CREATE TABLE IF NOT EXISTS kv (
         namespace TEXT NOT NULL,
@@ -95,6 +113,7 @@ MIGRATIONS: tuple[str, ...] = (
         consumed_at REAL
     );
     """,
+    _drop_stored_cname_target_ips,
 )
 
 
@@ -158,12 +177,43 @@ class Database:
             raise RuntimeError(
                 f"database schema user_version {version} is outside supported range 0..{len(MIGRATIONS)}"
             )
-        for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
+        for index, step in enumerate(MIGRATIONS[version:], start=version + 1):
             try:
-                await self._connection.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {index};\nCOMMIT;")
+                if isinstance(step, str):
+                    await self._connection.executescript(f"BEGIN;\n{step}\nPRAGMA user_version = {index};\nCOMMIT;")
+                else:
+                    await self._run_kv_migration(index, step)
             except BaseException:
                 await self._connection.execute("ROLLBACK")
                 raise
+
+    async def _run_kv_migration(self, index: int, migration: KvMigration) -> None:
+        """Rewrite stored `kv` values in one transaction, unless another process already reached `index`."""
+        await self._connection.execute("BEGIN IMMEDIATE")
+        async with self._connection.execute("PRAGMA user_version") as cursor:
+            row = await cursor.fetchone()
+        if row is not None and int(row[0]) >= index:
+            await self._connection.execute("ROLLBACK")
+            return
+        async with self._connection.execute("SELECT namespace, key, value FROM kv ORDER BY namespace, key") as cursor:
+            rows = await cursor.fetchall()
+        now = time.time()
+        for stored in rows:
+            migrated = migration(str(stored["namespace"]), json.loads(stored["value"]))
+            if migrated is None:
+                continue
+            await self._connection.execute(
+                "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = ? AND key = ?",
+                (json.dumps(migrated), now, stored["namespace"], stored["key"]),
+            )
+            _log.warning(
+                "migration %d rewrote stored %s/%s",
+                index,
+                stored["namespace"],
+                scrub_identifier(str(stored["key"])),
+            )
+        await self._connection.execute(f"PRAGMA user_version = {index}")
+        await self._connection.execute("COMMIT")
 
     async def close(self) -> None:
         try:

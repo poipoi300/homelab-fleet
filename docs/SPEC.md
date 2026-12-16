@@ -79,7 +79,7 @@ Every node kind declares its allowed input and output `SocketSpec`s. A `Topology
 | --- | --- | --- |
 | `ethernet` | `unifi_switch` port -> NIC/BMC/gateway | `switch_port: int`, `vlan_id: int`, `trunk_vlans: list[int]`, `poe: bool`, `speed_mbps: int | None` |
 | `manages_bmc` | `ipmi_bmc` -> `truenas_blade` / `linux_host` | `channel: str` |
-| `dns_record` | `pihole_dns` -> `caddy_proxy` / host / app | `fqdn: str`, `record_type: "A" | "AAAA" | "CNAME"`, `target_ip: str | None` |
+| `dns_record` | `pihole_dns` -> `caddy_proxy` / host / app | `fqdn: str`, `record_type: "A" | "AAAA" | "CNAME"`, `target_ip: str | None` (A/AAAA only), `target_host: str | None` (CNAME only, RFC 1123 hostname) |
 | `http_upstream` | `caddy_proxy` -> `app_service` / `docker_stack` / `truenas_blade` / `pihole_dns` / `authelia_auth` / `t3_environment` | `hostname: str`, `entrypoint: "https" | "lan_http"` (TLS site on the HTTPS port, or plain-HTTP site such as `.box` on the HTTP port served only to private-range LAN/WireGuard clients), `upstream_port: int`, `tls_upstream: bool`, `websocket: bool`, `auth_required: bool` |
 | `auth_policy` | `authelia_auth` -> `caddy_proxy` | `domain_pattern: str`, `policy: "bypass" | "one_factor" | "two_factor" | "deny"`, `justification: str | None` |
 | `wireguard_peer` | `wireguard_vpn` -> `linux_host` / `client_device` | `allowed_ips: list[str]`, `keepalive_s: int | None` |

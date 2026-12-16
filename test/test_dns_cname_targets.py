@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from pathlib import Path
 from urllib.parse import unquote
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
+from homelab_fleet.core.db import MIGRATIONS, Database
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.domain.planner import FieldChange, PlanStep, VerificationSpec
 from homelab_fleet.domain.seed import default_topology
@@ -19,11 +22,13 @@ from homelab_fleet.domain.topology import (
     SecretRef,
     TopologyEdge,
     TopologyGraph,
+    drop_cname_target_ips,
 )
 from homelab_fleet.drivers.pihole import PiholeDriver, desired_dns_records
 from homelab_fleet.drivers.protocol import DriverContext
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver
-from homelab_fleet.server import build_app
+from homelab_fleet.server import build_app, build_runtime
+from homelab_fleet.services.topology import TopologyService
 
 
 def _cname15_edge(edge_id: str, data: DnsRecordEdgeData) -> TopologyEdge:
@@ -52,6 +57,10 @@ def test_cname15_accepts_and_normalizes_hostname_target() -> None:
         ({"record_type": "CNAME", "target_host": "brain-1\n.home.arpa"}, "control"),
         ({"record_type": "CNAME", "target_host": ""}, "RFC 1123 hostname"),
         ({"record_type": "CNAME", "target_ip": "192.168.2.2"}, "target_host"),
+        ({"record_type": "CNAME", "target_host": "192.168.2.2"}, "not an IP address"),
+        ({"record_type": "CNAME", "target_host": "2130706433"}, "not an IP address"),
+        ({"record_type": "CNAME", "target_host": "brain-1.123"}, "not an IP address"),
+        ({"record_type": "CNAME", "target_host": "fd00::2"}, "RFC 1123 hostname"),
         ({"record_type": "CNAME", "target_host": "SillyTavern.box."}, "itself"),
         ({"record_type": "A", "target_host": "brain-1.home.arpa"}, "target_ip"),
         ({"record_type": "AAAA", "target_host": "brain-1.home.arpa"}, "target_ip"),
@@ -196,3 +205,114 @@ def test_cname15_upsert_edge_api_accepts_hostname_and_rejects_ip_mismatch(tmp_pa
             "/api/services/topology/actions/upsert-edge", json={"draft_id": "cname15-draft", "edge": bad_edge}
         )
         assert bad.status_code == 422
+
+
+def _cname15_legacy_graph() -> dict[str, JsonValue]:
+    graph = default_topology()
+    edges: list[JsonValue] = [edge.model_dump(mode="json") for edge in graph.edges]
+    edges.append(
+        {
+            "id": "dns-cname15-legacy",
+            "source_node": "pihole-1",
+            "source_socket": "records",
+            "target_node": "brain-1",
+            "target_socket": "dns-target",
+            "data": {
+                "kind": "dns_record",
+                "fqdn": "legacy15.home.arpa",
+                "record_type": "CNAME",
+                "target_ip": "192.168.2.2",
+            },
+        }
+    )
+    return {**graph.model_dump(mode="json"), "edges": edges}
+
+
+def test_cname15_drop_cname_target_ips_only_touches_legacy_cname_edges() -> None:
+    legacy = _cname15_legacy_graph()
+    migrated, changed = drop_cname_target_ips(legacy)
+    assert changed == ["dns-cname15-legacy"]
+    assert isinstance(migrated, dict) and isinstance(migrated["edges"], list)
+    by_id = {edge["id"]: edge for edge in migrated["edges"] if isinstance(edge, dict)}
+    assert by_id["dns-cname15-legacy"]["data"] == {
+        "kind": "dns_record",
+        "fqdn": "legacy15.home.arpa",
+        "record_type": "CNAME",
+    }
+    legacy_edges = legacy["edges"]
+    assert isinstance(legacy_edges, list)
+    assert migrated["edges"][:-1] == legacy_edges[:-1]  # A records keep target_ip
+    assert TopologyGraph.model_validate(migrated).revision == legacy["revision"]
+    assert drop_cname_target_ips(migrated) == (migrated, [])
+    assert drop_cname_target_ips(None) == (None, [])
+    assert drop_cname_target_ips({"edges": "nope"}) == ({"edges": "nope"}, [])
+
+
+def _cname15_seed_legacy_db(path: Path) -> None:
+    """Write a database the way the previous schema left it: user_version 1, CNAME edges holding target_ip."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    first = MIGRATIONS[0]
+    assert isinstance(first, str)
+    legacy = _cname15_legacy_graph()
+    draft = {
+        "draft_id": "cname15-legacy-draft",
+        "title": "Legacy CNAME draft",
+        "base_revision": legacy["revision"],
+        "source": "ui",
+        "created_at": 1.0,
+        "graph": legacy,
+        "topology_hash": "",
+    }
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(f"BEGIN;\n{first}\nPRAGMA user_version = 1;\nCOMMIT;")
+        conn.executemany(
+            "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, 0)",
+            [
+                ("topology", "committed", json.dumps(legacy)),
+                ("drafts", "cname15-legacy-draft", json.dumps(draft)),
+                ("config", "topology", json.dumps({"auto_seed_default_network": True})),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def test_cname15_legacy_stored_cname_target_ip_is_migrated_and_loads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    paths = DataPaths(tmp_path / "data-cname15-legacy")
+    _cname15_seed_legacy_db(paths.database)
+
+    runtime = build_runtime(paths)
+    await runtime.start()
+    try:
+        topology = runtime.services["topology"]
+        assert isinstance(topology, TopologyService)
+        for graph in (topology.committed, topology.get_draft("cname15-legacy-draft").graph):
+            legacy_edge = next(edge for edge in graph.edges if edge.id == "dns-cname15-legacy")
+            assert isinstance(legacy_edge.data, DnsRecordEdgeData)
+            assert legacy_edge.data.target_ip is None and legacy_edge.data.target_host is None
+    finally:
+        await runtime.stop()
+    assert sum("rewrote stored" in record.getMessage() for record in caplog.records) == 2
+
+    conn = sqlite3.connect(paths.database)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
+        config_row = conn.execute("SELECT value FROM kv WHERE namespace = 'config'").fetchone()[0]
+        assert json.loads(config_row) == {"auto_seed_default_network": True}
+    finally:
+        conn.close()
+
+    # Reopening a migrated database, or racing a process that already migrated it, rewrites nothing.
+    caplog.clear()
+    database = await Database.open(paths.database)
+    try:
+        last = MIGRATIONS[-1]
+        assert not isinstance(last, str)
+        await database._run_kv_migration(len(MIGRATIONS), last)
+    finally:
+        await database.close()
+    assert not any("rewrote stored" in record.getMessage() for record in caplog.records)

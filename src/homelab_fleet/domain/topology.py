@@ -1214,7 +1214,11 @@ class DnsRecordEdgeData(BaseModel):
             return None
         cleaned = validate_no_control_chars(value, "dns_record.target_host").strip().rstrip(".")
         assert_no_inline_secrets(cleaned, "dns_record.target_host")
-        return validate_hostname(cleaned, "dns_record.target_host")
+        hostname = validate_hostname(cleaned, "dns_record.target_host")
+        if hostname.rsplit(".", 1)[-1].isdigit():
+            # An all-numeric top label is an IPv4 literal or a numeric TLD, neither a valid CNAME target.
+            raise ValueError("dns_record.target_host must be a hostname, not an IP address; use target_ip on A/AAAA")
+        return hostname
 
     @model_validator(mode="after")
     def _check_target_matches_record_type(self) -> DnsRecordEdgeData:
@@ -1226,6 +1230,36 @@ class DnsRecordEdgeData(BaseModel):
         elif self.target_host is not None:
             raise ValueError(f"{self.record_type} records point at an IP address: set target_ip, not target_host")
         return self
+
+
+def drop_cname_target_ips(graph: JsonValue) -> tuple[JsonValue, list[str]]:
+    """Remove `target_ip` from stored CNAME `dns_record` edges, returning the graph and the changed edge ids.
+
+    Before `target_host` existed, CNAME edges could only carry an IP literal in `target_ip`, which Pi-hole
+    cannot use as a CNAME target. Dropping it lets those graphs load; the alias falls back to the target
+    node's hostname.
+    """
+    if not isinstance(graph, dict):
+        return graph, []
+    edges = graph.get("edges")
+    if not isinstance(edges, list):
+        return graph, []
+    changed: list[str] = []
+    migrated: list[JsonValue] = []
+    for edge in edges:
+        data = edge.get("data") if isinstance(edge, dict) else None
+        if (
+            isinstance(edge, dict)
+            and isinstance(data, dict)
+            and data.get("kind") == "dns_record"
+            and data.get("record_type") == "CNAME"
+            and data.get("target_ip") is not None
+        ):
+            migrated.append({**edge, "data": {key: val for key, val in data.items() if key != "target_ip"}})
+            changed.append(str(edge.get("id")))
+        else:
+            migrated.append(edge)
+    return ({**graph, "edges": migrated}, changed) if changed else (graph, [])
 
 
 class HttpUpstreamEdgeData(BaseModel):

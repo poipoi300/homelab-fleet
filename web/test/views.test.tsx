@@ -9,7 +9,7 @@ import type { JsonSchema } from "@/schema/schema";
 import { AuditView } from "@/views/AuditView";
 import { DashboardView } from "@/views/DashboardView";
 import { computeDomain, formatMetricValue, formatSpecDate, MetricsView } from "@/views/MetricsView";
-import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
+import { clearStaleDnsTarget, NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
 import { lineDiff, PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
 import { RackMapView } from "@/views/RackMapView";
@@ -2055,6 +2055,31 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(calledPaths.some((p) => p.includes("/profiles/actions/reset-enrollment"))).toBe(true),
     );
+  });
+
+  test("clearStaleDnsTarget drops the target field the new dns_record type rejects", () => {
+    const cname = {
+      kind: "dns_record",
+      fqdn: "sillytavern.box",
+      record_type: "CNAME",
+      target_ip: null,
+      target_host: "brain-1.home.arpa",
+    };
+    expect(clearStaleDnsTarget(cname, { ...cname, record_type: "A" })).toEqual({
+      ...cname,
+      record_type: "A",
+      target_host: null,
+    });
+    const aRecord = { ...cname, record_type: "AAAA", target_ip: "fd00::2", target_host: null };
+    expect(clearStaleDnsTarget(aRecord, { ...aRecord, record_type: "CNAME" })).toEqual({
+      ...aRecord,
+      record_type: "CNAME",
+      target_ip: null,
+    });
+    const typing = { ...cname, target_host: "brain-1.home" };
+    expect(clearStaleDnsTarget(cname, typing)).toBe(typing);
+    const other = { kind: "depends_on", hard: false };
+    expect(clearStaleDnsTarget({ kind: "depends_on", hard: true }, other)).toBe(other);
   });
 
   test("syncProfileBackedNode keeps profile overrides and templated mgmt_ip params consistent", () => {
