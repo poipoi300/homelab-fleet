@@ -60,22 +60,11 @@ class AuditEntry(BaseModel):
 
 AuditListener = Callable[[AuditEntry], None]
 
+SqlMigration = tuple[str, ...]
+"""Single SQL statements run in order inside the migration transaction (`execute` runs one at a time)."""
+
 KvMigration = Callable[[str, JsonValue], JsonValue | None]
 """Rewrite one stored `kv` value given its namespace; return None to leave the row unchanged."""
-
-
-def _sql_statements(script: str) -> list[str]:
-    """Split a migration script into complete statements, so it can run inside an already-open transaction."""
-    statements: list[str] = []
-    pending = ""
-    for line in script.splitlines(keepends=True):
-        pending += line
-        if sqlite3.complete_statement(pending):
-            statements.append(pending.strip())
-            pending = ""
-    if pending.strip():
-        raise ValueError(f"incomplete SQL statement in migration: {pending.strip()[:60]!r}")
-    return statements
 
 
 def _canonical(model: type[TopologyGraph] | type[Draft], value: JsonValue) -> JsonValue:
@@ -96,45 +85,53 @@ def _drop_stored_cname_target_ips(namespace: str, value: JsonValue) -> JsonValue
     return None
 
 
-MIGRATIONS: tuple[str | KvMigration, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS kv (
-        namespace TEXT NOT NULL,
-        key TEXT NOT NULL,
-        value TEXT NOT NULL,
-        updated_at REAL NOT NULL,
-        PRIMARY KEY (namespace, key)
-    );
-    CREATE TABLE IF NOT EXISTS audit_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts REAL NOT NULL,
-        actor TEXT NOT NULL,
-        channel TEXT NOT NULL,
-        tier TEXT NOT NULL,
-        action TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        outcome TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts);
-    CREATE TABLE IF NOT EXISTS enrollment_tokens (
-        token_id TEXT PRIMARY KEY,
-        node_id TEXT NOT NULL,
-        token_hash TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        expires_at REAL NOT NULL,
-        consumed_at REAL,
-        revoked_at REAL
-    );
-    CREATE TABLE IF NOT EXISTS approval_tokens (
-        token_hash TEXT PRIMARY KEY,
-        plan_id TEXT NOT NULL,
-        topology_hash TEXT NOT NULL,
-        issued_by TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        expires_at REAL NOT NULL,
-        consumed_at REAL
-    );
-    """,
+MIGRATIONS: tuple[SqlMigration | KvMigration, ...] = (
+    (
+        """
+        CREATE TABLE IF NOT EXISTS kv (
+            namespace TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (namespace, key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            actor TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            action TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            outcome TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts)",
+        """
+        CREATE TABLE IF NOT EXISTS enrollment_tokens (
+            token_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            consumed_at REAL,
+            revoked_at REAL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS approval_tokens (
+            token_hash TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL,
+            topology_hash TEXT NOT NULL,
+            issued_by TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            consumed_at REAL
+        )
+        """,
+    ),
     _drop_stored_cname_target_ips,
 )
 
@@ -213,9 +210,13 @@ class Database:
         rewritten: list[str] = []
         try:
             version = await self._user_version()
+            if version == len(MIGRATIONS):
+                # Another process migrated while this one waited for the lock: write nothing.
+                await self._connection.execute("ROLLBACK")
+                return
             for step in MIGRATIONS[version:]:
-                if isinstance(step, str):
-                    for statement in _sql_statements(step):
+                if isinstance(step, tuple):
+                    for statement in step:
                         await self._connection.execute(statement)
                 else:
                     rewritten.extend(await self._rewrite_kv(step))

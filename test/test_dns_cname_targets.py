@@ -256,7 +256,7 @@ def _cname15_seed_legacy_db(path: Path) -> None:
     """Write a database the way the previous schema left it: user_version 1, CNAME edges holding target_ip."""
     path.parent.mkdir(parents=True, exist_ok=True)
     first = MIGRATIONS[0]
-    assert isinstance(first, str)
+    assert isinstance(first, tuple)
     legacy = _cname15_legacy_graph()
     draft = {
         "draft_id": "cname15-legacy-draft",
@@ -269,7 +269,9 @@ def _cname15_seed_legacy_db(path: Path) -> None:
     }
     conn = sqlite3.connect(path)
     try:
-        conn.executescript(f"BEGIN;\n{first}\nPRAGMA user_version = 1;\nCOMMIT;")
+        for statement in first:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 1")
         conn.executemany(
             "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, 0)",
             [
@@ -334,13 +336,21 @@ async def test_cname15_legacy_stored_cname_target_ip_is_migrated_and_loads(
 
 
 async def test_cname15_migration_rereads_version_under_the_write_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A process that read a stale user_version before another finished migrating must not re-run or downgrade."""
+    """A process that read a stale user_version before another finished migrating must not re-run or write."""
     db_path = tmp_path / "data-cname15-race" / "fleet.db"
     _cname15_seed_legacy_db(db_path)
+    calls: list[str] = []
+
+    def counting(namespace: str, _value: JsonValue) -> JsonValue | None:
+        calls.append(namespace)
+        return None
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", (*MIGRATIONS, counting))
     database = await Database.open(db_path)
     try:
+        calls.clear()
         real_user_version = Database._user_version
         reads: list[int] = []
 
@@ -351,16 +361,18 @@ async def test_cname15_migration_rereads_version_under_the_write_lock(
             return await real_user_version(self)
 
         monkeypatch.setattr(Database, "_user_version", first_read_stale)
-        caplog.clear()
+        version_before = await database.data_version()
         await database._migrate()
+        assert calls == []
+        assert not database._connection.in_transaction
+        assert await database.data_version() == version_before
     finally:
         await database.close()
     conn = sqlite3.connect(db_path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) + 1
     finally:
         conn.close()
-    assert not any("rewrote stored" in record.getMessage() for record in caplog.records)
 
 
 async def test_cname15_failed_migration_rolls_back_and_keeps_the_original_error(
@@ -389,12 +401,6 @@ async def test_cname15_failed_migration_rolls_back_and_keeps_the_original_error(
 
 
 def test_cname15_migration_helpers_handle_odd_rows() -> None:
-    assert db_module._sql_statements("CREATE TABLE a (x INT);\n  CREATE TABLE b (y INT);\n") == [
-        "CREATE TABLE a (x INT);",
-        "CREATE TABLE b (y INT);",
-    ]
-    with pytest.raises(ValueError, match="incomplete SQL statement"):
-        db_module._sql_statements("CREATE TABLE a (x INT)")
     legacy = _cname15_legacy_graph()
     # A draft that fails validation for an unrelated reason is still rewritten, just not canonicalized.
     broken_draft: JsonValue = {"draft_id": "cname15-broken", "graph": legacy}
