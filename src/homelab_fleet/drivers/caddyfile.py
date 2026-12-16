@@ -8,6 +8,7 @@ edited, and a restart reads the same files back.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -30,8 +31,10 @@ PRIVATE_RANGES = ("192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8", "127.0.0.0/8"
 AUTHELIA_FORWARD_AUTH_URI = "/api/authz/forward-auth"
 # First line of every snippet homelab-fleet writes; a file without it is someone else's and is never overwritten.
 SNIPPET_HEADER = "# Managed by homelab-fleet."
-# Each site block sets this variable to its edge id, so the adapted config proves the Caddyfile imports the snippet.
+# Each site block sets this variable to its edge id, so the adapted config proves the Caddyfile imports the snippet,
 ROUTE_MARKER_VAR = "homelab_fleet_route"
+# and this one to a digest of the whole render, so a stale copy or another snippet with the same ids is told apart.
+RENDER_MARKER_VAR = "homelab_fleet_render"
 DEFAULT_SNIPPET_MODE = 0o644
 _LAN_MATCHER = "homelab_fleet_lan"
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
@@ -51,6 +54,14 @@ class CaddyRoute:
 
 
 @dataclass(frozen=True)
+class RenderedSnippet:
+    """A rendered snippet, and the digest each of its site blocks carries in `RENDER_MARKER_VAR`."""
+
+    text: str
+    render_id: str
+
+
+@dataclass(frozen=True)
 class SnippetFile:
     """A snippet file's content and permission bits, as read before an apply replaces it."""
 
@@ -65,11 +76,16 @@ def _token(value: str, what: str) -> str:
     return value
 
 
-def _site_block(route: CaddyRoute, *, http_port: int, https_port: int) -> list[str]:
+def _site_block(route: CaddyRoute, *, http_port: int, https_port: int, render_id: str) -> list[str]:
     """Render one site; `route` keeps the handlers in written order, so headers are stripped before the auth check."""
     host = _token(route.hostname, "hostname")
     # Quoted, so an id such as `123` or `true` stays a string in the adapted JSON.
-    body = [f'vars {ROUTE_MARKER_VAR} "{_token(route.edge_id, "route id")}"']
+    body = [
+        "vars {",
+        f'\t{ROUTE_MARKER_VAR} "{_token(route.edge_id, "route id")}"',
+        f'\t{RENDER_MARKER_VAR} "{render_id}"',
+        "}",
+    ]
     body += [f"request_header -{header}" for header in IDENTITY_HEADERS]
     if route.authelia_addr is not None:
         body += [
@@ -98,32 +114,53 @@ def _site_block(route: CaddyRoute, *, http_port: int, https_port: int) -> list[s
     ]
 
 
-def render_caddyfile_snippet(proxy_id: str, routes: Iterable[CaddyRoute], *, http_port: int, https_port: int) -> str:
+def render_caddyfile_snippet(
+    proxy_id: str, routes: Iterable[CaddyRoute], *, http_port: int, https_port: int
+) -> RenderedSnippet:
     """Render the snippet: one site block per route, `lan_http` sites answering 403 outside private ranges.
+
+    Every site carries the render's id: a digest of the snippet rendered without it.
 
     Raises:
         DriverError: A hostname, route id or address holds characters that could change the Caddyfile's structure.
     """
-    lines = [f"{SNIPPET_HEADER} Every apply rewrites this file for {_token(proxy_id, 'proxy id')}; edit the topology."]
-    for route in routes:
-        lines += ["", *_site_block(route, http_port=http_port, https_port=https_port)]
-    return "\n".join(lines) + "\n"
+    routes = list(routes)
+
+    def render(render_id: str) -> str:
+        lines = [
+            f"{SNIPPET_HEADER} Every apply rewrites this file for {_token(proxy_id, 'proxy id')}; edit the topology."
+        ]
+        for route in routes:
+            lines += ["", *_site_block(route, http_port=http_port, https_port=https_port, render_id=render_id)]
+        return "\n".join(lines) + "\n"
+
+    render_id = hashlib.sha256(render("").encode("utf-8")).hexdigest()[:16]
+    return RenderedSnippet(render(render_id), render_id)
 
 
-def route_markers(doc: JsonValue) -> set[str]:
-    """Collect the route ids the snippet's `vars` markers left anywhere in an adapted Caddy JSON config."""
+def _vars_markers(doc: JsonValue, name: str) -> set[str]:
     found: set[str] = set()
     stack: list[JsonValue] = [doc]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            marker = item.get(ROUTE_MARKER_VAR)
+            marker = item.get(name)
             if item.get("handler") == "vars" and isinstance(marker, str):
                 found.add(marker)
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
     return found
+
+
+def route_markers(doc: JsonValue) -> set[str]:
+    """Collect the route ids the snippet's `vars` markers left anywhere in an adapted Caddy JSON config."""
+    return _vars_markers(doc, ROUTE_MARKER_VAR)
+
+
+def render_markers(doc: JsonValue) -> set[str]:
+    """Collect the render ids homelab-fleet snippets left anywhere in an adapted Caddy JSON config."""
+    return _vars_markers(doc, RENDER_MARKER_VAR)
 
 
 def _route_hosts(route: JsonValue) -> set[str]:
@@ -133,6 +170,25 @@ def _route_hosts(route: JsonValue) -> set[str]:
         names = matcher.get("host") if isinstance(matcher, dict) else None
         if isinstance(names, list):
             hosts.update(name.lower() for name in names if isinstance(name, str))
+    return hosts
+
+
+def _claimed_hosts(route: JsonValue) -> set[str]:
+    """The hosts a route matches, including `host` matchers on the routes of its subroutes.
+
+    A wildcard or host-less site serves a named host that way (`@app host app.example` with `handle @app`), and the
+    snippet's exact-host route would take that host from it.
+    """
+    hosts: set[str] = set()
+    stack: list[JsonValue] = [route]
+    while stack:
+        item = stack.pop()
+        hosts |= _route_hosts(item)
+        handlers = item.get("handle") if isinstance(item, dict) else None
+        for handler in handlers if isinstance(handlers, list) else []:
+            if isinstance(handler, dict) and handler.get("handler") == "subroute":
+                routes = handler.get("routes")
+                stack.extend(routes if isinstance(routes, list) else [])
     return hosts
 
 
@@ -149,7 +205,8 @@ def shadowed_hosts(doc: JsonValue) -> list[str]:
 
     Caddy rejects two site blocks with the same address, but `app.example` and `https://app.example:443` differ as
     text: it merges them into one route whose first site silently wins, or keeps overlapping routes side by side. A
-    site bound to one address (`bind`) gets a server of its own on the same port, which wins for that address.
+    site bound to one address (`bind`) gets a server of its own on the same port, which wins for that address. A
+    wildcard or host-less site that names the host in a matcher of its own serves it too.
     """
     apps = doc.get("apps") if isinstance(doc, dict) else None
     http_app = apps.get("http") if isinstance(apps, dict) else None
@@ -163,7 +220,7 @@ def shadowed_hosts(doc: JsonValue) -> list[str]:
         for route in routes if isinstance(routes, list) else []:
             handlers = route.get("handle") if isinstance(route, dict) else None
             if not route_markers(route):
-                theirs |= _route_hosts(route)
+                theirs |= _claimed_hosts(route)
             elif isinstance(handlers, list) and len(handlers) > 1:
                 shadowed |= _route_hosts(route)
             else:
@@ -282,18 +339,30 @@ async def adapt_caddyfile(client: httpx.AsyncClient, base: str, caddyfile_path: 
     return result
 
 
-def check_adapted(doc: JsonValue, expected_route_ids: set[str], caddyfile_path: str, snippet_path: str) -> None:
-    """Check the adapted config serves every snippet route and no other site block claims their hosts.
+def check_adapted(
+    doc: JsonValue, expected_route_ids: set[str], render_id: str, caddyfile_path: str, snippet_path: str
+) -> None:
+    """Check the adapted config serves exactly the snippet just written, and no other site block claims its hosts.
 
     Raises:
-        DriverError: The Caddyfile does not import the snippet, or a hand-written site shadows one of its hosts.
+        DriverError: The Caddyfile does not import the snippet; it imports homelab-fleet sites from another file or a
+            stale copy; or a hand-written site shadows one of the snippet's hosts.
     """
-    missing = expected_route_ids - route_markers(doc)
+    found = route_markers(doc)
+    missing = expected_route_ids - found
     if missing:
         raise DriverError(
             f"{caddyfile_path} does not import {snippet_path}: routes {', '.join(sorted(missing))} are missing "
             "from the adapted config. Add an `import` of the snippet (at the path Caddy sees) at the top level of "
             "the Caddyfile."
+        )
+    foreign = sorted(found - expected_route_ids)
+    if foreign or render_markers(doc) - {render_id}:
+        extra = f" (routes {', '.join(foreign)})" if foreign else ""
+        raise DriverError(
+            f"{caddyfile_path} imports homelab-fleet sites that are not the ones just written to {snippet_path}"
+            f"{extra}: another snippet file in the import, or a stale copy where Caddy looks for the snippet. Remove "
+            "it, or fix the mount so Caddy reads the file homelab-fleet writes."
         )
     shadowed = shadowed_hosts(doc)
     if shadowed:

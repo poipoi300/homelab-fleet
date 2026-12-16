@@ -397,6 +397,19 @@ async def _finish[T](recovery: Coroutine[Any, Any, T]) -> T:
     return result
 
 
+def _require_unchanged_since_apply(change: _SnippetChange, path: Path) -> None:
+    """Refuse a snippet file that is neither what the apply wrote nor what it replaced: someone changed it since.
+
+    Raises:
+        DriverError: The file changed since the apply, or it cannot be read.
+    """
+    if read_owned_snippet(path) not in (change.written[path], change.priors[path]):
+        raise DriverError(
+            f"refusing to roll back {path}: it changed after homelab-fleet wrote it; check it and reload the "
+            "Caddyfile by hand"
+        )
+
+
 def _restore_files(change: _SnippetChange, target: Mapping[Path, SnippetFile | None]) -> None:
     """Put each snippet file to `target`, checking just before each write that it is still one this apply knows.
 
@@ -404,11 +417,7 @@ def _restore_files(change: _SnippetChange, target: Mapping[Path, SnippetFile | N
         DriverError: A file changed since the apply wrote it (it is neither that nor the prior), or a write failed.
     """
     for path, wanted in target.items():
-        if read_owned_snippet(path) not in (change.written[path], change.priors[path]):
-            raise DriverError(
-                f"refusing to roll back {path}: it changed after homelab-fleet wrote it; check it and reload the "
-                "Caddyfile by hand"
-            )
+        _require_unchanged_since_apply(change, path)
         replace_snippet(path, wanted)
 
 
@@ -739,8 +748,8 @@ class CaddyDriver:
         assert isinstance(cfg, CaddyProxyConfig) and cfg.caddyfile_snippet_path is not None
         _require_caddy_host(node, after_graph, ctx)
         routes = collect_caddy_routes(node, after_graph)
-        text = render_caddyfile_snippet(node.id, routes, http_port=cfg.http_port, https_port=cfg.https_port)
-        desired: dict[Path, str | None] = {Path(cfg.caddyfile_snippet_path): text}
+        rendered = render_caddyfile_snippet(node.id, routes, http_port=cfg.http_port, https_port=cfg.https_port)
+        desired: dict[Path, str | None] = {Path(cfg.caddyfile_snippet_path): rendered.text}
         before = before_graph.node_map().get(node.id)
         before_cfg = before.config if before is not None else None
         if (
@@ -766,8 +775,9 @@ class CaddyDriver:
         try:
             async with ctx.http_client() as client:
                 running, etag = await _read_caddy_config(client, base)
+                route_ids = {route.edge_id for route in routes}
                 installed = await self._write_and_load(
-                    ctx, client, base, cfg, written, priors, running, etag, {route.edge_id for route in routes}
+                    ctx, client, base, cfg, written, priors, running, etag, route_ids, rendered.render_id
                 )
                 # Recorded before the client closes, so a cancellation during the close cannot lose it.
                 self._applied[step.step_id] = _SnippetChange(base, priors, written, running, installed)
@@ -798,6 +808,7 @@ class CaddyDriver:
         running: JsonValue,
         etag: str,
         expected_route_ids: set[str],
+        render_id: str,
     ) -> JsonValue:
         """Write the snippet files, adapt and check the Caddyfile, and load the result guarded by `etag`.
 
@@ -813,7 +824,7 @@ class CaddyDriver:
             for path, snippet in written.items():
                 replace_snippet(path, snippet)
             adapted = await adapt_caddyfile(client, base, cfg.caddyfile_path)
-            check_adapted(adapted, expected_route_ids, cfg.caddyfile_path, cfg.caddyfile_snippet_path)
+            check_adapted(adapted, expected_route_ids, render_id, cfg.caddyfile_path, cfg.caddyfile_snippet_path)
             if not _same_config(_admin_settings(adapted), _admin_settings(running)):
                 # A moved or reconfigured Admin API could leave the dead-man rollback unable to reach Caddy.
                 raise DriverError(
@@ -852,13 +863,9 @@ class CaddyDriver:
                 live, etag = await _read_caddy_config(client, change.base)
                 if not _same_config(live, change.running) and not _same_config(live, change.installed):
                     raise _changed_since_load()
-                for path, wrote in change.written.items():
+                for path in change.written:
                     # Checked before the load too, so a refusal leaves Caddy as it is.
-                    if read_owned_snippet(path) not in (wrote, change.priors[path]):
-                        raise DriverError(
-                            f"refusing to roll back {path}: it changed after homelab-fleet wrote it; check it and "
-                            "reload the Caddyfile by hand"
-                        )
+                    _require_unchanged_since_apply(change, path)
                 try:
                     await _write_caddy_config(client, change.base, change.running, etag)
                 except DriverError:
