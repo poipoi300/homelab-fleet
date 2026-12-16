@@ -47,7 +47,13 @@ const DEFAULT_EDGE_DATA: Record<EdgeKind, Record<string, unknown>> = {
     speed_mbps: 1000,
   },
   manages_bmc: { kind: "manages_bmc", channel: "lanplus" },
-  dns_record: { kind: "dns_record", fqdn: "app.home.arpa", record_type: "A", target_ip: null },
+  dns_record: {
+    kind: "dns_record",
+    fqdn: "app.home.arpa",
+    record_type: "A",
+    target_ip: null,
+    target_host: null,
+  },
   http_upstream: {
     kind: "http_upstream",
     hostname: "app.home.arpa",
@@ -109,6 +115,14 @@ const FALLBACK_EDGE_SCHEMAS: Record<EdgeKind, JsonSchema> = {
       fqdn: { type: "string" },
       record_type: { type: "string", enum: ["A", "AAAA", "CNAME"], default: "A" },
       target_ip: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
+      target_host: {
+        anyOf: [{ type: "string" }, { type: "null" }],
+        default: null,
+        "x-ui": {
+          visible_if: { field: "record_type", equals: "CNAME" },
+          help: "CNAME only: hostname the alias points at.",
+        },
+      },
     },
   },
   http_upstream: {

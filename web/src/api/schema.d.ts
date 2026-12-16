@@ -1713,6 +1713,8 @@ export interface components {
              * @enum {string}
              */
             record_type: "A" | "AAAA" | "CNAME";
+            /** Target Host */
+            target_host?: string | null;
             /** Target Ip */
             target_ip?: string | null;
         };

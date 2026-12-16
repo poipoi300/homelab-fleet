@@ -48,7 +48,7 @@ def desired_dns_records(node: FleetNode, graph: TopologyGraph) -> tuple[list[str
                 if entry not in hosts:
                     hosts.append(entry)
         elif edge.data.record_type == "CNAME":
-            cname_target = edge.data.target_ip or (
+            cname_target = edge.data.target_host or (
                 getattr(target_node.config, "hostname", edge.target_node) if target_node else edge.target_node
             )
             entry = f"{edge.data.fqdn},{cname_target}"
