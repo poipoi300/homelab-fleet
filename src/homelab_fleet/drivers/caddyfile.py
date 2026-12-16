@@ -312,14 +312,21 @@ def replace_snippet(path: Path, snippet: SnippetFile | None) -> None:
 def restore_snippets(priors: Mapping[Path, SnippetFile | None], error: BaseException) -> None:
     """Put the snippet files back as they were before an apply that failed with `error`.
 
+    Attempts every path even if an earlier restore fails, so one unwritable directory does not abandon restoring
+    another file.
+
     Raises:
-        DriverRecoveryError: A file could not be restored.
+        DriverRecoveryError: One or more files could not be restored.
     """
-    try:
-        for path, prior in priors.items():
+    failures: list[str] = []
+    for path, prior in priors.items():
+        try:
             replace_snippet(path, prior)
-    except DriverError as recovery_error:
-        raise DriverRecoveryError(f"{error}; restoring the previous Caddy snippet failed: {recovery_error}") from error
+        except DriverError as recovery_error:
+            failures.append(str(recovery_error))
+    if failures:
+        detail = "; ".join(failures)
+        raise DriverRecoveryError(f"{error}; restoring the previous Caddy snippet failed: {detail}") from error
 
 
 async def adapt_caddyfile(client: httpx.AsyncClient, base: str, caddyfile_path: str) -> JsonValue:

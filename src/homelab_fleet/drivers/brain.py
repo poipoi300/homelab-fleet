@@ -413,7 +413,12 @@ def _moved_snippet(before: object, snippet_path: str) -> Path | None:
     if before.caddyfile_snippet_path is None:
         return None
     old = Path(before.caddyfile_snippet_path)
-    if old.resolve() == Path(snippet_path).resolve() or not old.parent.is_dir():
+    try:
+        same = old.resolve() == Path(snippet_path).resolve()
+        parent_exists = old.parent.is_dir()
+    except (OSError, RuntimeError) as error:
+        raise DriverError(f"cannot inspect previous Caddy snippet path {old}: {type(error).__name__}") from error
+    if same or not parent_exists:
         return None
     return old
 
@@ -721,27 +726,33 @@ class CaddyDriver:
     ) -> StepOutcome:
         """Put the replaced homelab-fleet servers back (the snapshot's when the apply recorded none: not live yet)."""
         node = before_graph.node_map().get(snapshot.node_id)
-        if node is None or not isinstance(node.config, CaddyProxyConfig):
+        if change is None and (node is None or not isinstance(node.config, CaddyProxyConfig)):
             return StepOutcome(
                 step_id=step.step_id,
                 node_id=snapshot.node_id,
                 status="skipped",
                 detail="Caddy node absent in before_graph",
             )
-        if change is None and "admin_api_unavailable" in snapshot.payload:
-            raise DriverError(
-                "Caddy rollback has nothing to restore: the apply recorded no prior state and the snapshot could not "
-                f"read the Admin API ({snapshot.payload['admin_api_unavailable']})"
-            )
-        if change is None and "management" in snapshot.payload:
-            # A snippet node's snapshot holds no servers: only the apply's record says what to put back.
-            raise DriverError(
-                "Caddy rollback has nothing to restore: the snippet apply recorded no previous files or config"
-            )
+        if change is None:
+            assert node is not None and isinstance(node.config, CaddyProxyConfig)
+            if "admin_api_unavailable" in snapshot.payload:
+                raise DriverError(
+                    "Caddy rollback has nothing to restore: the apply recorded no prior state and the snapshot could "
+                    f"not read the Admin API ({snapshot.payload['admin_api_unavailable']})"
+                )
+            if "management" in snapshot.payload or node.config.management == "caddyfile_snippet":
+                # A snippet node's snapshot holds no servers: only the apply's record says what to put back.
+                raise DriverError(
+                    "Caddy rollback has nothing to restore: the snippet apply recorded no previous files or config"
+                )
         prior = change.prior_managed if change is not None else snapshot.payload.get("managed_servers", {})
         if not isinstance(prior, dict):
             raise DriverError("Caddy rollback snapshot has no managed_servers object")
-        base = change.base if change is not None else _caddy_admin_url(node, before_graph)
+        if change is not None:
+            base = change.base
+        else:
+            assert node is not None
+            base = _caddy_admin_url(node, before_graph)
         try:
             async with ctx.http_client() as client:
                 live, etag = await _read_caddy_config(client, base)
@@ -750,7 +761,7 @@ class CaddyDriver:
             raise DriverError(f"Caddy rollback failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
             step_id=step.step_id,
-            node_id=node.id,
+            node_id=snapshot.node_id,
             status="rolled_back",
             detail="Restored prior homelab-fleet Caddy servers",
             duration_ms=int((time.perf_counter() - started) * 1000),
@@ -845,9 +856,11 @@ class CaddyDriver:
             # Read again after the config read, so a file someone wrote meanwhile is refused, not overwritten.
             if read_owned_snippet(path) != priors[path]:
                 raise DriverError(f"refusing to write {path}: it changed while homelab-fleet read Caddy's config")
+        touched: dict[Path, SnippetFile | None] = {}
         try:
             for path, snippet in written.items():
                 replace_snippet(path, snippet)
+                touched[path] = priors[path]
             adapted = await adapt_caddyfile(client, base, cfg.caddyfile_path)
             check_adapted(adapted, expected_route_ids, render_id, cfg.caddyfile_path, cfg.caddyfile_snippet_path)
             if not _same_config(_admin_settings(adapted), _admin_settings(running)):
@@ -857,7 +870,8 @@ class CaddyDriver:
                     "back through; reload the Caddyfile by hand first, then apply"
                 )
         except BaseException as error:
-            restore_snippets(priors, error)
+            if touched:
+                restore_snippets(touched, error)
             raise
         try:
             await _write_caddy_config(client, base, adapted, etag)

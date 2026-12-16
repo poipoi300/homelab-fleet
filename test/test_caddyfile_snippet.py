@@ -533,12 +533,13 @@ def test_route_markers_and_shadowed_hosts() -> None:
                 "servers": {
                     "srv80": {"listen": [":80"], "routes": [_route("vault.box", ours)]},
                     "srv_bound": {"listen": ["192.168.2.2:80"], "routes": [_route("vault.box", theirs)]},
-                    "srv443": {"listen": ["udp/[::]:443"], "routes": [_route("other.example", theirs)]},
+                    "srv443": {"listen": [":443"], "routes": [_route("app.example", ours)]},
+                    "srv_v6": {"listen": ["udp/[::]:443"], "routes": [_route("app.example", theirs)]},
                 }
             }
         }
     }
-    assert shadowed_hosts(bound) == ["vault.box"]
+    assert shadowed_hosts(bound) == ["app.example", "vault.box"]
 
 
 @pytest.mark.parametrize(
@@ -548,7 +549,12 @@ def test_route_markers_and_shadowed_hosts() -> None:
         ({"caddyfile_snippet_path": "fleet.d/homelab-fleet.caddy"}, "absolute '.caddy'"),
         ({"caddyfile_snippet_path": "/srv/homelab/Caddy/Caddyfile"}, "absolute '.caddy'"),
         ({"caddyfile_snippet_path": "/srv/homelab/../etc/x.caddy"}, "absolute '.caddy'"),
+        ({"caddyfile_snippet_path": "/srv/homelab/./x.caddy"}, "absolute '.caddy'"),
+        ({"caddyfile_snippet_path": "/srv/homelab//x.caddy"}, "absolute '.caddy'"),
         ({"caddyfile_path": "/etc/caddy/../Caddyfile"}, "caddyfile_path"),
+        ({"caddyfile_path": "/etc/caddy/./Caddyfile"}, "caddyfile_path"),
+        ({"caddyfile_path": "/etc/caddy//Caddyfile"}, "caddyfile_path"),
+        ({"caddyfile_path": "/etc/caddy/"}, "caddyfile_path"),
         ({"caddyfile_path": "/etc/caddy/Caddyfile\nrespond 200"}, "caddyfile_path"),
     ],
 )
@@ -782,9 +788,10 @@ async def test_files_and_directories_homelab_fleet_does_not_own_are_refused(tmp_
     assert target.read_text() == "# Managed by homelab-fleet.\n"
 
     snippet.unlink()
-    snippet.parent.chmod(0o775)
-    with pytest.raises(DriverError, match="other users can write"):
-        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+    for bad_dir_mode in (0o775, 0o757):
+        snippet.parent.chmod(bad_dir_mode)
+        with pytest.raises(DriverError, match="other users can write"):
+            await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
     snippet.parent.chmod(0o755)
 
     real_dir = tmp_path / "real.d"
@@ -914,10 +921,11 @@ async def test_a_caddyfile_that_moves_the_admin_api_is_refused(tmp_path: Path) -
 
 
 @POSIX_ONLY
-async def test_a_group_writable_snippet_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", [0o664, 0o646])
+async def test_a_group_or_world_writable_snippet_is_refused(tmp_path: Path, mode: int) -> None:
     snippet, _caddyfile, graph = _host(tmp_path)
     snippet.write_text(_OLD_SNIPPET)
-    snippet.chmod(0o664)
+    snippet.chmod(mode)
 
     with pytest.raises(DriverError, match="other users can write to it"):
         await CaddyDriver().apply_step(_step(), graph, graph, _FakeCaddyHost().context())
@@ -945,27 +953,38 @@ async def test_an_edit_after_the_read_is_not_reported_as_current(tmp_path: Path)
 
 
 @POSIX_ONLY
-async def test_a_snippet_written_during_the_config_read_is_never_overwritten(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("written_during_read", "expected_error"),
+    [
+        ("vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n", "homelab-fleet did not write it"),
+        (
+            "# Managed by homelab-fleet.\nvault.box {\n\treverse_proxy 10.0.0.9:80\n}\n",
+            "changed while homelab-fleet read Caddy's config",
+        ),
+    ],
+)
+async def test_a_snippet_written_during_the_config_read_is_never_overwritten(
+    tmp_path: Path, written_during_read: str, expected_error: str
+) -> None:
     snippet, _caddyfile, graph = _host(tmp_path)
     caddy = _FakeCaddyHost()
-    theirs = "vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n"
 
-    def write_theirs(request: httpx.Request) -> httpx.Response:
+    def write_concurrently(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/config/":
-            snippet.write_text(theirs)
+            snippet.write_text(written_during_read)
             snippet.chmod(0o644)
         return caddy.routed(request)
 
-    transport = httpx.MockTransport(write_theirs)
+    transport = httpx.MockTransport(write_concurrently)
     ctx = DriverContext(
         http_client_factory=lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s),
         local_host_node_id="brain-1",
         observed_hostname="brain-1",
     )
-    with pytest.raises(DriverError, match="homelab-fleet did not write it"):
+    with pytest.raises(DriverError, match=expected_error):
         await CaddyDriver().apply_step(_step(), graph, graph, ctx)
 
-    assert snippet.read_text() == theirs and caddy.loads == []
+    assert snippet.read_text() == written_during_read and caddy.loads == []
 
 
 @POSIX_ONLY
@@ -1323,8 +1342,8 @@ async def test_a_recovery_keeps_the_cancellation_it_outlived(tmp_path: Path) -> 
     assert seen == [("deadline",)] and caddy.config == running
 
 
-def _gateway_after_load(caddy: _FakeCaddyHost) -> tuple[DriverContext, Callable[[], None]]:
-    """A context whose next `POST /config/` reaches Caddy, which loads it, but is answered 504 by a proxy in between."""
+def _gateway_after_load(caddy: _FakeCaddyHost, *, status: int = 504) -> tuple[DriverContext, Callable[[], None]]:
+    """A context whose next `POST /config/` reaches Caddy, which loads it, but is answered with a gateway status."""
     armed = False
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1332,7 +1351,7 @@ def _gateway_after_load(caddy: _FakeCaddyHost) -> tuple[DriverContext, Callable[
         response = caddy.routed(request)
         if armed and request.method == "POST" and request.url.path == "/config/":
             armed = False
-            return httpx.Response(504)
+            return httpx.Response(status)
         return response
 
     def arm() -> None:
@@ -1346,16 +1365,19 @@ def _gateway_after_load(caddy: _FakeCaddyHost) -> tuple[DriverContext, Callable[
 
 
 @POSIX_ONLY
+@pytest.mark.parametrize("status", [502, 503, 504])
 @pytest.mark.parametrize("stage", ["snippet apply", "admin_api apply", "snippet rollback"])
-async def test_a_gateway_answer_after_caddy_loaded_is_recovered_like_a_cut_off(tmp_path: Path, stage: str) -> None:
-    """A proxy's 504 does not mean Caddy kept its previous config: the driver re-reads it before trusting either."""
+async def test_a_gateway_answer_after_caddy_loaded_is_recovered_like_a_cut_off(
+    tmp_path: Path, stage: str, status: int
+) -> None:
+    """A proxy's 502-504 does not mean Caddy kept its previous config: the driver re-reads it before trusting either."""
     snippet, _caddyfile, graph = _host(tmp_path)
     caddy = _FakeCaddyHost()
     if stage == "admin_api apply":
         caddy.config = {}
         graph = _admin_graph()
     running = copy.deepcopy(caddy.config)
-    ctx, arm = _gateway_after_load(caddy)
+    ctx, arm = _gateway_after_load(caddy, status=status)
     driver = CaddyDriver()
 
     if stage == "snippet rollback":
@@ -1712,3 +1734,217 @@ async def test_real_caddy_checks_authelia_before_the_upstream_and_drops_forged_i
         for server in (upstream, auth):
             server.shutdown()
             server.server_close()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("endpoint", ["/adapt", "/config/"])
+async def test_caddy_error_responses_have_secrets_scrubbed(tmp_path: Path, endpoint: str) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+    # Place the secret across the 300-char error-limit boundary so scrubbing must happen before truncation.
+    body = ("x" * 284) + " " + secret
+
+    def fail_with_secret(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == endpoint:
+            return httpx.Response(400, text=body)
+        return caddy.routed(request)
+
+    ctx = caddy.context()
+    transport = httpx.MockTransport(fail_with_secret)
+    ctx.http_client_factory = lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+
+    with pytest.raises(DriverError, match=r"\[REDACTED\]") as failed:
+        await CaddyDriver().apply_step(_step(), graph, graph, ctx)
+
+    assert "ghp_" not in str(failed.value) and not snippet.exists()
+
+
+@POSIX_ONLY
+async def test_a_cut_off_apply_that_never_reached_caddy_recovers_cleanly(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+
+    def fail_before_load(request: httpx.Request) -> None:
+        caddy.before_write = None
+        raise httpx.ConnectError("connection dropped before Caddy received it", request=request)
+
+    caddy.before_write = fail_before_load
+    with pytest.raises(DriverError, match="ConnectError") as failed:
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert caddy.config == running and caddy.loads == [] and not snippet.exists()
+
+
+@POSIX_ONLY
+async def test_a_cut_off_rollback_that_never_reached_caddy_fails_and_keeps_its_record(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    installed = copy.deepcopy(caddy.config)
+    written = snippet.read_text()
+
+    def fail_before_load(request: httpx.Request) -> None:
+        caddy.before_write = None
+        raise httpx.ReadTimeout("dropped before Caddy saw rollback", request=request)
+
+    caddy.before_write = fail_before_load
+    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert caddy.config == installed and snippet.read_text() == written and "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+async def test_a_cut_off_rollback_with_a_third_config_refuses_without_overwriting_snippets(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    written = snippet.read_text()
+    edited: JsonValue = {"apps": {"http": {"servers": {"edited": {"listen": [":8443"]}}}}}
+
+    def replace_with_third_config(request: httpx.Request) -> None:
+        caddy.on_write = None
+        caddy.config = edited
+        raise httpx.ReadTimeout("connection dropped", request=request)
+
+    caddy.on_write = replace_with_third_config
+    with pytest.raises(DriverRecoveryError, match="changed after homelab-fleet's load"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+
+    assert caddy.config == edited and snippet.read_text() == written and "step-caddy" in driver._applied
+
+
+@POSIX_ONLY
+async def test_an_empty_preexisting_snippet_file_is_accepted_and_replaced(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    snippet.write_text("")
+    snippet.chmod(0o644)
+    caddy = _FakeCaddyHost()
+
+    outcome = await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert outcome.status == "ok" and read_owned_snippet(snippet) is not None
+
+
+@POSIX_ONLY
+async def test_observe_in_snippet_mode_does_not_report_unmanaged_site_blocking(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    node = graph.node_map()["caddy-1"]
+
+    obs = await CaddyDriver().observe(node, graph, caddy.context())
+
+    assert obs.status == "online" and "live apply blocked" not in obs.detail
+
+
+async def test_noop_admin_api_apply_records_rollback_state() -> None:
+    graph = _admin_graph()
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    driver = CaddyDriver()
+    # First apply installs the desired servers; second apply is a no-op on Caddy.
+    await driver.apply_step(_step("first"), graph, graph, caddy.context())
+    installed = copy.deepcopy(caddy.config)
+    outcome = await driver.apply_step(_step("noop"), graph, graph, caddy.context())
+    assert outcome.status == "ok" and "noop" in driver._applied
+
+    # Even with an empty/snippet snapshot, the recorded _AdminChange allows rollback.
+    rollback = await driver.rollback_step(_step("noop"), _NO_SNAPSHOT, graph, caddy.context())
+    assert rollback.status == "rolled_back" and caddy.config == installed and "noop" not in driver._applied
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX modes that bind a non-root writer"
+)
+async def test_readonly_snippet_dir_fails_with_driver_error_not_recovery_error(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    snippet.write_text(_OLD_SNIPPET)
+    snippet.chmod(0o644)
+    snippet.parent.chmod(0o555)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    try:
+        with pytest.raises(DriverError, match="writing") as failed:
+            await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+        assert not isinstance(failed.value, DriverRecoveryError)
+        assert snippet.read_text() == _OLD_SNIPPET and caddy.config == running
+    finally:
+        snippet.parent.chmod(0o755)
+
+
+@POSIX_ONLY
+async def test_snippet_rollback_with_empty_snapshot_and_no_apply_record_refuses(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    empty_snapshot = ApplySnapshot(node_id="caddy-1", driver_kind="caddy_proxy", payload={})
+
+    with pytest.raises(DriverError, match="recorded no previous files or config"):
+        await CaddyDriver().rollback_step(_step(), empty_snapshot, graph, caddy.context())
+
+    assert caddy.config == running and caddy.loads == []
+
+
+@POSIX_ONLY
+async def test_restore_snippets_still_restores_other_paths_when_one_restore_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from homelab_fleet.drivers.caddyfile import restore_snippets
+
+    first = tmp_path / "first.caddy"
+    second = tmp_path / "second.caddy"
+    prior_first = SnippetFile(_OLD_SNIPPET, 0o644)
+    prior_second = SnippetFile("# Managed by homelab-fleet.\n# second\n", 0o640)
+
+    def fail_only_first(path: Path, file: SnippetFile | None) -> None:
+        if path == first:
+            raise DriverError(f"writing {path} failed: PermissionError")
+        replace_snippet(path, file)
+
+    monkeypatch.setattr("homelab_fleet.drivers.caddyfile.replace_snippet", fail_only_first)
+    with pytest.raises(DriverRecoveryError, match="PermissionError"):
+        restore_snippets({first: prior_first, second: prior_second}, DriverError("adapt failed"))
+
+    assert second.read_text() == prior_second.text and (second.stat().st_mode & 0o777) == 0o640
+
+
+async def test_rollback_of_newly_created_admin_api_node_restores_recorded_state() -> None:
+    after = _admin_graph()
+    before = TopologyGraph(
+        schema_version=after.schema_version,
+        revision=after.revision,
+        racks=after.racks,
+        nodes=[n for n in after.nodes if n.id != "caddy-1"],
+        edges=[e for e in after.edges if e.source_node != "caddy-1" and e.target_node != "caddy-1"],
+    )
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), before, after, caddy.context())
+    assert caddy.config != {}
+
+    outcome = await driver.rollback_step(
+        _step(), ApplySnapshot(node_id="caddy-1", driver_kind="caddy_proxy", payload={}), before, caddy.context()
+    )
+    assert outcome.status == "rolled_back" and caddy.config == {"apps": {"http": {"servers": {}}}}
+
+
+@POSIX_ONLY
+async def test_moving_snippet_from_symlink_loop_raises_driver_error(tmp_path: Path) -> None:
+    snippet, caddyfile, after = _host(tmp_path)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    before = _with_node(after, _snippet_node(loop_a / "old.caddy", caddyfile))
+
+    with pytest.raises(DriverError, match="cannot inspect previous Caddy snippet path"):
+        await CaddyDriver().apply_step(_step(), before, after, _FakeCaddyHost().context())
+
+    assert not snippet.exists()
