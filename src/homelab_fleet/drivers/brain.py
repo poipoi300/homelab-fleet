@@ -7,6 +7,7 @@ import copy
 import json
 import time
 from collections.abc import Coroutine, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,11 @@ from homelab_fleet.drivers.protocol import (
 from homelab_fleet.drivers.service_contract import resolve_verified_contract, systemd_user_bus_available
 
 
+def _join_host_port(host: str, port: int) -> str:
+    """`host:port`, with an IPv6 literal in brackets so its colons cannot be read as the port's."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _caddy_admin_url(node: FleetNode, graph: TopologyGraph) -> str:
     override_url = node.overrides.get("admin_url")
     if isinstance(override_url, str) and override_url.strip():
@@ -63,16 +69,14 @@ def _caddy_admin_url(node: FleetNode, graph: TopologyGraph) -> str:
     assert isinstance(node.config, CaddyProxyConfig)
     host = graph.node_map().get(node.config.host_node_id)
     ip = management_ip_of(host) if host is not None else None
-    host_fmt = f"[{ip}]" if ip and ":" in ip else (ip or "127.0.0.1")
-    return f"http://{host_fmt}:2019"
+    return f"http://{_join_host_port(ip or '127.0.0.1', 2019)}"
 
 
 def _authelia_health_url(node: FleetNode, graph: TopologyGraph) -> str:
     assert isinstance(node.config, AutheliaAuthConfig)
     host = graph.node_map().get(node.config.host_node_id)
     ip = management_ip_of(host) if host is not None else None
-    host_fmt = f"[{ip}]" if ip and ":" in ip else (ip or "127.0.0.1")
-    return f"http://{host_fmt}:{node.config.port}/api/health"
+    return f"http://{_join_host_port(ip or '127.0.0.1', node.config.port)}/api/health"
 
 
 CADDY_MANAGED_SERVER_PREFIX = "homelab_fleet_"
@@ -149,7 +153,7 @@ def collect_caddy_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRou
         authelia_host = node_map.get(authelia_node.config.host_node_id)
         host_ip = management_ip_of(authelia_host) if authelia_host is not None else None
         if host_ip:
-            authelia_addr = f"{host_ip}:{authelia_node.config.port}"
+            authelia_addr = _join_host_port(host_ip, authelia_node.config.port)
 
     routes: list[CaddyRoute] = []
     for edge in sorted(graph.edges, key=lambda e: e.id):
@@ -160,7 +164,7 @@ def collect_caddy_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRou
         if upstream_ip is None and target is not None and isinstance(target.config, AppServiceConfig):
             host = node_map.get(target.config.host_node_id)
             upstream_ip = management_ip_of(host) if host else None
-        dial = f"{upstream_ip or '127.0.0.1'}:{edge.data.upstream_port}"
+        dial = _join_host_port(upstream_ip or "127.0.0.1", edge.data.upstream_port)
         matched_policy = effective_auth_policy(graph, node.id, edge.data.hostname)
         bypass = (not edge.data.auth_required) or (matched_policy is not None and matched_policy.policy == "bypass")
         if not bypass and authelia_node is None:
@@ -395,6 +399,23 @@ async def _finish[T](recovery: Coroutine[Any, Any, T]) -> T:
     if cancellation is not None:
         raise cancellation
     return result
+
+
+def _moved_snippet(before: object, snippet_path: str) -> Path | None:
+    """Return the snippet file an apply moves away from, which must not stay imported beside its replacement.
+
+    A moved snippet left in place would define every site twice. None when nothing is left to remove: the snippet did
+    not move, the old path names the same file through a symlink, or the old directory is gone (a copy that Caddy
+    still sees through a mount of its own is refused once the Caddyfile is adapted).
+    """
+    if not isinstance(before, CaddyProxyConfig) or before.management != "caddyfile_snippet":
+        return None
+    if before.caddyfile_snippet_path is None:
+        return None
+    old = Path(before.caddyfile_snippet_path)
+    if old.resolve() == Path(snippet_path).resolve() or not old.parent.is_dir():
+        return None
+    return old
 
 
 def _require_unchanged_since_apply(change: _SnippetChange, path: Path) -> None:
@@ -712,6 +733,11 @@ class CaddyDriver:
                 "Caddy rollback has nothing to restore: the apply recorded no prior state and the snapshot could not "
                 f"read the Admin API ({snapshot.payload['admin_api_unavailable']})"
             )
+        if change is None and "management" in snapshot.payload:
+            # A snippet node's snapshot holds no servers: only the apply's record says what to put back.
+            raise DriverError(
+                "Caddy rollback has nothing to restore: the snippet apply recorded no previous files or config"
+            )
         prior = change.prior_managed if change is not None else snapshot.payload.get("managed_servers", {})
         if not isinstance(prior, dict):
             raise DriverError("Caddy rollback snapshot has no managed_servers object")
@@ -751,14 +777,9 @@ class CaddyDriver:
         rendered = render_caddyfile_snippet(node.id, routes, http_port=cfg.http_port, https_port=cfg.https_port)
         desired: dict[Path, str | None] = {Path(cfg.caddyfile_snippet_path): rendered.text}
         before = before_graph.node_map().get(node.id)
-        before_cfg = before.config if before is not None else None
-        if (
-            isinstance(before_cfg, CaddyProxyConfig)
-            and before_cfg.management == "caddyfile_snippet"
-            and before_cfg.caddyfile_snippet_path not in (None, cfg.caddyfile_snippet_path)
-        ):
-            # A moved snippet must not stay imported beside its replacement, which would define every site twice.
-            desired[Path(before_cfg.caddyfile_snippet_path)] = None
+        moved_from = _moved_snippet(before.config if before is not None else None, cfg.caddyfile_snippet_path)
+        if moved_from is not None:
+            desired[moved_from] = None
         priors = {path: read_owned_snippet(path) for path in desired}
         written = {
             path: None
@@ -807,7 +828,7 @@ class CaddyDriver:
         priors: Mapping[Path, SnippetFile | None],
         running: JsonValue,
         etag: str,
-        expected_route_ids: set[str],
+        expected_route_ids: AbstractSet[str],
         render_id: str,
     ) -> JsonValue:
         """Write the snippet files, adapt and check the Caddyfile, and load the result guarded by `etag`.
@@ -820,6 +841,10 @@ class CaddyDriver:
             The adapted config Caddy now runs.
         """
         assert cfg.caddyfile_snippet_path is not None
+        for path in written:
+            # Read again after the config read, so a file someone wrote meanwhile is refused, not overwritten.
+            if read_owned_snippet(path) != priors[path]:
+                raise DriverError(f"refusing to write {path}: it changed while homelab-fleet read Caddy's config")
         try:
             for path, snippet in written.items():
                 replace_snippet(path, snippet)
@@ -841,8 +866,13 @@ class CaddyDriver:
             restore_snippets(priors, error)
             raise
         except BaseException as error:
-            # Cut off mid-request (a dropped connection, or a cancelled apply): Caddy may run either config.
-            restore_snippets(priors, error)
+            # Cut off mid-request (a dropped connection, or a cancelled apply): Caddy may run either config, and
+            # `running` goes back even when the files cannot.
+            try:
+                restore_snippets(priors, error)
+            except DriverRecoveryError as files_error:
+                await _finish(_recover_cut_off_load(ctx, base, running, adapted, files_error))
+                raise
             await _finish(_recover_cut_off_load(ctx, base, running, adapted, error))
             raise
         return adapted

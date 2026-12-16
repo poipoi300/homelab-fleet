@@ -37,6 +37,7 @@ from homelab_fleet.domain.topology import (
 )
 from homelab_fleet.drivers.brain import CaddyDriver, collect_caddy_routes
 from homelab_fleet.drivers.caddyfile import (
+    SNIPPET_HEADER,
     CaddyRoute,
     RenderedSnippet,
     SnippetFile,
@@ -481,6 +482,30 @@ def test_snippet_refuses_tokens_that_could_add_directives(route: CaddyRoute) -> 
         render_caddyfile_snippet("caddy-1", [route], http_port=80, https_port=443)
 
 
+def test_ipv6_addresses_are_bracketed_for_caddy() -> None:
+    """Unbracketed, Caddy would read an IPv6 address's last group as its port, or dial the whole address on :80."""
+    snippet, caddyfile = Path("/srv/homelab/Caddy/fleet.d/homelab-fleet.caddy"), Path("/etc/caddy/Caddyfile")
+    authenticated = TopologyEdge(
+        id="http-app",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="bitwarden-app",
+        target_socket="http-in",
+        data=HttpUpstreamEdgeData(hostname="app.homelab.example", upstream_port=8222, auth_required=True),
+    )
+    graph = _with_node(default_topology(), _snippet_node(snippet, caddyfile), authenticated)
+    brain = graph.node_map()["brain-1"]
+    v6 = brain.config.model_copy(update={"management_ip": "fd00::2"})
+    graph = _with_node(graph, brain.model_copy(update={"config": v6}))
+
+    routes = collect_caddy_routes(graph.node_map()["caddy-1"], graph)
+    text = render_caddyfile_snippet("caddy-1", routes, http_port=80, https_port=443).text
+
+    app = next(route for route in routes if route.edge_id == "http-app")
+    assert app.dial == "[fd00::2]:8222" and app.authelia_addr == "[fd00::2]:9091"
+    assert "forward_auth [fd00::2]:9091 {" in text and "reverse_proxy [fd00::2]:8222\n" in text
+
+
 def _route(host: str, *handlers: JsonValue) -> JsonValue:
     return {"match": [{"host": [host]}], "handle": list(handlers)}
 
@@ -571,7 +596,7 @@ async def test_unchanged_snippet_still_proves_the_import(tmp_path: Path) -> None
 
 
 @POSIX_ONLY
-@pytest.mark.parametrize("leftover", ["another snippet", "stale copy"])
+@pytest.mark.parametrize("leftover", ["another snippet", "stale copy", "copy without a digest"])
 async def test_homelab_fleet_sites_it_did_not_just_write_are_refused(tmp_path: Path, leftover: str) -> None:
     """A leftover fleet snippet, or a stale copy Caddy reads instead of the file just written, never passes as current.
 
@@ -588,8 +613,11 @@ async def test_homelab_fleet_sites_it_did_not_just_write_are_refused(tmp_path: P
     else:
         stale_dir = tmp_path / "stale.d"
         stale_dir.mkdir()
-        stale = [replace(route, dial="10.0.0.8:1") for route in routes]
+        stale = [replace(route, dial="10.0.0.8:1") for route in routes] if leftover == "stale copy" else routes
         stale_text = render_caddyfile_snippet("caddy-1", stale, http_port=80, https_port=443).text
+        if leftover == "copy without a digest":
+            # The same sites, written without the render digest: the route ids alone match.
+            stale_text = "".join(line for line in stale_text.splitlines(True) if "homelab_fleet_render" not in line)
         (stale_dir / "homelab-fleet.caddy").write_text(stale_text)
         caddyfile.write_text(caddyfile.read_text().replace(str(snippet.parent), str(stale_dir)))
 
@@ -696,6 +724,30 @@ async def test_a_cut_off_load_that_cannot_be_undone_is_a_recovery_error(tmp_path
 
 
 @POSIX_ONLY
+async def test_a_cut_off_load_puts_the_config_back_even_when_the_files_cannot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+
+    def drop_connection(request: httpx.Request) -> None:
+        caddy.on_write = None  # Caddy loaded the config; only its answer is lost.
+        raise httpx.ReadError("connection reset", request=request)
+
+    def unwritable(path: Path, _snippet: SnippetFile | None) -> None:
+        raise DriverError(f"writing {path} failed: PermissionError")
+
+    caddy.on_write = drop_connection
+    # Only the restore fails: the apply's own write goes through brain's import of replace_snippet.
+    monkeypatch.setattr("homelab_fleet.drivers.caddyfile.replace_snippet", unwritable)
+    with pytest.raises(DriverRecoveryError, match="restoring the previous Caddy snippet failed"):
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert caddy.config == running
+
+
+@POSIX_ONLY
 async def test_cancellation_after_the_write_restores_the_previous_snippet(tmp_path: Path) -> None:
     snippet, _caddyfile, graph = _host(tmp_path)
     snippet.write_text(_OLD_SNIPPET)
@@ -779,6 +831,25 @@ async def test_moving_the_snippet_removes_the_old_file_and_rollback_restores_bot
 
 
 @POSIX_ONLY
+@pytest.mark.parametrize("old", ["same file through a symlink", "directory removed"])
+async def test_a_move_that_leaves_nothing_behind_removes_nothing(tmp_path: Path, old: str) -> None:
+    """A path that names the same file, or a directory that is gone, is not an old snippet to remove."""
+    snippet, caddyfile, after = _host(tmp_path)
+    if old == "same file through a symlink":
+        (tmp_path / "alias").symlink_to(tmp_path)
+        before_path = tmp_path / "alias" / "fleet.d" / snippet.name
+    else:
+        before_path = tmp_path / "removed.d" / snippet.name
+    before = _with_node(after, _snippet_node(before_path, caddyfile))
+    caddy = _FakeCaddyHost()
+
+    outcome = await CaddyDriver().apply_step(_step(), before, after, caddy.context())
+
+    assert outcome.changes == [f"file:{snippet}", "caddy:load"]
+    assert snippet.read_text().startswith(SNIPPET_HEADER) and caddy.loads == [{"http-fleet-box", "http-vault"}]
+
+
+@POSIX_ONLY
 async def test_a_failed_rollback_keeps_its_record_for_a_retry(tmp_path: Path) -> None:
     snippet, _caddyfile, graph = _host(tmp_path)
     caddy = _FakeCaddyHost()
@@ -796,6 +867,18 @@ async def test_a_failed_rollback_keeps_its_record_for_a_retry(tmp_path: Path) ->
     await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
 
     assert caddy.config == running and not snippet.exists() and driver._applied == {}
+
+
+async def test_a_snippet_rollback_without_the_apply_record_refuses(tmp_path: Path) -> None:
+    """A snippet node's snapshot holds no servers: without the apply's record there is nothing to put back."""
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    snapshot = await CaddyDriver().snapshot(graph.node_map()["caddy-1"], graph, caddy.context())
+
+    with pytest.raises(DriverError, match="recorded no previous files or config"):
+        await CaddyDriver().rollback_step(_step(), snapshot, graph, caddy.context())
+
+    assert caddy.loads == []
 
 
 async def test_admin_api_rollback_restores_what_the_apply_itself_read() -> None:
@@ -859,6 +942,30 @@ async def test_an_edit_after_the_read_is_not_reported_as_current(tmp_path: Path)
         await driver.apply_step(_step("again"), graph, graph, caddy.context())
 
     assert caddy.config == edited and applied != edited
+
+
+@POSIX_ONLY
+async def test_a_snippet_written_during_the_config_read_is_never_overwritten(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    theirs = "vault.box {\n\treverse_proxy 10.0.0.9:80\n}\n"
+
+    def write_theirs(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/config/":
+            snippet.write_text(theirs)
+            snippet.chmod(0o644)
+        return caddy.routed(request)
+
+    transport = httpx.MockTransport(write_theirs)
+    ctx = DriverContext(
+        http_client_factory=lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s),
+        local_host_node_id="brain-1",
+        observed_hostname="brain-1",
+    )
+    with pytest.raises(DriverError, match="homelab-fleet did not write it"):
+        await CaddyDriver().apply_step(_step(), graph, graph, ctx)
+
+    assert snippet.read_text() == theirs and caddy.loads == []
 
 
 @POSIX_ONLY

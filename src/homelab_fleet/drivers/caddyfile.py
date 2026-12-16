@@ -13,7 +13,8 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -38,6 +39,8 @@ RENDER_MARKER_VAR = "homelab_fleet_render"
 DEFAULT_SNIPPET_MODE = 0o644
 _LAN_MATCHER = "homelab_fleet_lan"
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+# A dial address: a host name or IPv4 literal, or a bracketed IPv6 literal, and a port.
+_ADDRESS_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):[0-9]+$")
 _ERROR_LIMIT = 300
 
 
@@ -69,9 +72,9 @@ class SnippetFile:
     mode: int
 
 
-def _token(value: str, what: str) -> str:
+def _token(value: str, what: str, pattern: re.Pattern[str] = _SAFE_TOKEN_RE) -> str:
     """Return `value` unchanged, refusing anything that could break out of its Caddyfile token."""
-    if not _SAFE_TOKEN_RE.fullmatch(value):
+    if not pattern.fullmatch(value):
         raise DriverError(f"refusing to render Caddyfile {what} {value!r}: unexpected characters")
     return value
 
@@ -89,12 +92,12 @@ def _site_block(route: CaddyRoute, *, http_port: int, https_port: int, render_id
     body += [f"request_header -{header}" for header in IDENTITY_HEADERS]
     if route.authelia_addr is not None:
         body += [
-            f"forward_auth {_token(route.authelia_addr, 'Authelia address')} {{",
+            f"forward_auth {_token(route.authelia_addr, 'Authelia address', _ADDRESS_RE)} {{",
             f"\turi {AUTHELIA_FORWARD_AUTH_URI}",
             f"\tcopy_headers {' '.join(IDENTITY_HEADERS)}",
             "}",
         ]
-    upstream = _token(route.dial, "upstream")
+    upstream = _token(route.dial, "upstream", _ADDRESS_RE)
     if route.tls_upstream:
         # A transport block, not an `https://` address, so TLS works on any modeled port (Caddy rejects https on :80).
         body += [f"reverse_proxy {upstream} {{", "\ttransport http {", "\t\ttls", "\t}", "}"]
@@ -138,29 +141,31 @@ def render_caddyfile_snippet(
     return RenderedSnippet(render(render_id), render_id)
 
 
-def _vars_markers(doc: JsonValue, name: str) -> set[str]:
-    found: set[str] = set()
+def _vars_handlers(doc: JsonValue) -> Iterator[dict[str, JsonValue]]:
+    """Yield every `vars` handler anywhere in an adapted Caddy JSON config."""
     stack: list[JsonValue] = [doc]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            marker = item.get(name)
-            if item.get("handler") == "vars" and isinstance(marker, str):
-                found.add(marker)
+            if item.get("handler") == "vars":
+                yield item
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
-    return found
 
 
 def route_markers(doc: JsonValue) -> set[str]:
     """Collect the route ids the snippet's `vars` markers left anywhere in an adapted Caddy JSON config."""
-    return _vars_markers(doc, ROUTE_MARKER_VAR)
+    return {marker for handler in _vars_handlers(doc) if isinstance(marker := handler.get(ROUTE_MARKER_VAR), str)}
 
 
-def render_markers(doc: JsonValue) -> set[str]:
-    """Collect the render ids homelab-fleet snippets left anywhere in an adapted Caddy JSON config."""
-    return _vars_markers(doc, RENDER_MARKER_VAR)
+def render_markers(doc: JsonValue) -> set[str | None]:
+    """Collect the render id each homelab-fleet `vars` marker carries, None for one that carries none."""
+    return {
+        render_id if isinstance(render_id := handler.get(RENDER_MARKER_VAR), str) else None
+        for handler in _vars_handlers(doc)
+        if ROUTE_MARKER_VAR in handler or RENDER_MARKER_VAR in handler
+    }
 
 
 def _route_hosts(route: JsonValue) -> set[str]:
@@ -340,7 +345,7 @@ async def adapt_caddyfile(client: httpx.AsyncClient, base: str, caddyfile_path: 
 
 
 def check_adapted(
-    doc: JsonValue, expected_route_ids: set[str], render_id: str, caddyfile_path: str, snippet_path: str
+    doc: JsonValue, expected_route_ids: AbstractSet[str], render_id: str, caddyfile_path: str, snippet_path: str
 ) -> None:
     """Check the adapted config serves exactly the snippet just written, and no other site block claims its hosts.
 
