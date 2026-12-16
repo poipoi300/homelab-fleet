@@ -45,6 +45,7 @@ from homelab_fleet.domain.topology import (
     FleetNode,
     GatewayConfig,
     HostsWorkloadEdgeData,
+    HttpUpstreamEdgeData,
     LinuxHostConfig,
     NodeKind,
     NodeLifecycle,
@@ -74,7 +75,7 @@ from homelab_fleet.drivers.protocol import (
 )
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver
 from homelab_fleet.server import build_runtime
-from homelab_fleet.services.dashboard import DashboardService
+from homelab_fleet.services.dashboard import DashboardService, _is_loopback
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService
 from homelab_fleet.services.monitoring import MonitoringService
 from homelab_fleet.services.planner import (
@@ -1181,6 +1182,85 @@ async def test_dashboard_card_and_monitoring_api_report_ready_probe_and_targets(
         assert by_address["192.0.2.11:9100"]["health"] == "down"
         assert "connection refused" in by_address["192.0.2.11:9100"]["last_error"]
         assert by_address["198.51.100.9:9100"]["modeled"] is False
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize(
+    ("host", "loopback"),
+    [
+        ("localhost", True),
+        ("LocalHost.", True),
+        (" 127.0.0.1 ", True),
+        ("127.0.0.2", True),
+        ("::1", True),
+        ("::ffff:127.0.0.1", True),
+        ("192.0.2.10", False),
+        ("::ffff:192.0.2.10", False),
+        ("fd00::1", False),
+        ("nas.home.arpa", False),
+    ],
+)
+def test_loopback_detection_covers_names_ranges_and_mapped_addresses(host: str, loopback: bool) -> None:
+    assert _is_loopback(host) is loopback
+
+
+def _prometheus_card(dash: DashboardService, graph: TopologyGraph) -> tuple[str | None, str | None]:
+    dash._rebuild(graph)
+    card = next(card for card in dash.state.cards if card.node_id == "prometheus-1")
+    return card.launch_url, card.launch_note
+
+
+async def test_dashboard_links_loopback_prometheus_only_on_the_control_plane_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_id = InventoryConfig().local_host_node_id
+    base = _graph(extra_nodes=[_host(local_id, "192.0.2.20")])
+
+    def with_prom(*edges: TopologyEdge, **cfg: object) -> TopologyGraph:
+        graph = _replace_node(base, _prometheus(**cfg))
+        return graph.model_copy(update={"edges": [*graph.edges, *edges]})
+
+    route = TopologyEdge(
+        id="caddy-prometheus",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="prometheus-1",
+        target_socket="ingress",
+        data=HttpUpstreamEdgeData(hostname="prometheus.home.arpa", upstream_port=9090),
+    )
+    hint = "Add an http_upstream route from Caddy to open it from here."
+    rt = build_runtime(DataPaths(tmp_path / "data"))
+    await rt.start()
+    try:
+        dash = rt.services["dashboard"]
+        planner = rt.services["planner"]
+        assert isinstance(dash, DashboardService) and isinstance(planner, PlannerService)
+
+        # Remote loopback binds never send the viewer to its own machine, and the card says why.
+        for bind in ("127.0.0.1", "::1"):
+            note = f"Listens on loopback {bind} on host-a, which is not this control plane's host. {hint}"
+            assert _prometheus_card(dash, with_prom(bind_host=bind)) == (None, note)
+        # A wildcard bind on a remote host with no modeled address has nothing reachable to link.
+        note = f"Listens on all addresses on ghost-host, which has no modeled management IP. {hint}"
+        assert _prometheus_card(dash, with_prom(bind_host="0.0.0.0", host_node_id="ghost-host")) == (None, note)
+        assert _prometheus_card(dash, with_prom(bind_host="::", host_node_id=local_id))[0] == "http://192.0.2.20:9090/"
+
+        # Unchanged: the local host's loopback, a remote LAN address, and routed Prometheus keep their links.
+        assert _prometheus_card(dash, with_prom(host_node_id=local_id)) == ("http://127.0.0.1:9090/", None)
+        assert _prometheus_card(dash, with_prom(bind_host="::1", host_node_id=local_id)) == ("http://[::1]:9090/", None)
+        assert _prometheus_card(dash, with_prom(bind_host="0.0.0.0")) == ("http://192.0.2.10:9090/", None)
+        assert _prometheus_card(dash, with_prom(route)) == ("https://prometheus.home.arpa", None)
+
+        # Live apply trusts the local host only once the observed hostname matches, the same rule app cards use.
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply"))
+        observed = "some-other-machine"
+        monkeypatch.setattr(dash, "_observed_hostname", lambda: observed)
+        unverified = "the observed hostname does not confirm this control plane runs there"
+        note = f"Listens on loopback 127.0.0.1 on {local_id}, {unverified}. {hint}"
+        assert _prometheus_card(dash, with_prom(host_node_id=local_id)) == (None, note)
+        observed = f"{local_id}.home.arpa"
+        assert _prometheus_card(dash, with_prom(host_node_id=local_id)) == ("http://127.0.0.1:9090/", None)
     finally:
         await rt.stop()
 

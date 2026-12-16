@@ -25526,9 +25526,29 @@
                   "title": "Host Label",
                   "type": "string"
                 },
+                "launch_note": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+                  "title": "Launch Note"
+                },
                 "launch_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
                   "title": "Launch Url",
-                  "type": "string",
                   "x-ui": {
                     "format": "url"
                   }
@@ -25738,9 +25758,29 @@
               "title": "Host Label",
               "type": "string"
             },
+            "launch_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+              "title": "Launch Note"
+            },
             "launch_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Launch Url",
-              "type": "string",
               "x-ui": {
                 "format": "url"
               }
@@ -25938,9 +25978,29 @@
               "title": "Host Label",
               "type": "string"
             },
+            "launch_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+              "title": "Launch Note"
+            },
             "launch_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Launch Url",
-              "type": "string",
               "x-ui": {
                 "format": "url"
               }

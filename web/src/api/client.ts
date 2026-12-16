@@ -76,6 +76,28 @@ export function safeHttpUrl(raw: string): string | null {
   return null;
 }
 
+/** Whether a URL hostname names the machine resolving it: localhost, 127.0.0.0/8, ::1, or IPv4-mapped loopback. */
+export function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    /^127(\.\d{1,3}){3}$/.test(host) ||
+    host === "::1" ||
+    /^::ffff:(127\.|7f[0-9a-f]{2}:)/.test(host)
+  );
+}
+
+/** A loopback launch URL opens the viewer's own machine unless this page was itself opened over loopback. */
+export function reachableFromViewer(href: string, viewerHostname: string): boolean {
+  if (viewerHostname === "" || isLoopbackHostname(viewerHostname)) return true;
+  return !isLoopbackHostname(new URL(href).hostname);
+}
+
 export function applyStreamMessage(
   current: FleetStates,
   message: StreamMessage,

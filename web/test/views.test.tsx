@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "@/App";
 import type { FleetNode, MetricsQueryResult } from "@/api/client";
+import { isLoopbackHostname, reachableFromViewer } from "@/api/client";
 import { buildAllowedDevOrigins, isAllowedDevOrigin, isLoopbackHost } from "@/api/devOrigin";
 import { SchemaForm } from "@/schema/SchemaForm";
 import { SchemaView } from "@/schema/SchemaView";
@@ -2159,6 +2160,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8000",
+            launch_note: null,
             public_url: null,
             port: 8000,
             status: "offline",
@@ -2177,6 +2179,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8002",
+            launch_note: null,
             public_url: null,
             port: 8002,
             status: "starting",
@@ -2195,6 +2198,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8003",
+            launch_note: null,
             public_url: null,
             port: 8003,
             status: "stopping",
@@ -2355,6 +2359,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8000",
+            launch_note: null,
             public_url: null,
             port: 8000,
             status: "degraded",
@@ -2391,6 +2396,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8000",
+            launch_note: null,
             public_url: "https://vault.homelab.example",
             port: 8000,
             status: "offline",
@@ -2409,6 +2415,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "AI & Creative",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://127.0.0.1:8001",
+            launch_note: null,
             public_url: "javascript:alert(1)",
             port: 8001,
             status: "online",
@@ -2496,6 +2503,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
               category: "AI & Creative",
               host_label: "workstation-1.home.arpa",
               launch_url: "http://127.0.0.1:8000",
+              launch_note: null,
               public_url: null,
               port: 8000,
               status: "offline",
@@ -2514,6 +2522,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
               category: "AI & Creative",
               host_label: "workstation-1.home.arpa",
               launch_url: "http://127.0.0.1:8004",
+              launch_note: null,
               public_url: null,
               port: 8004,
               status: "offline",
@@ -2659,6 +2668,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "Apps",
             host_label: "brain-1",
             launch_url: "https://vault.homelab.example",
+            launch_note: null,
             public_url: "https://vault.homelab.example/",
             status: "online",
             status_source: "observed",
@@ -2677,6 +2687,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "Apps",
             host_label: "brain-1",
             launch_url: "javascript:alert(1)",
+            launch_note: null,
             public_url: "https://auth.homelab.example",
             status: "online",
             status_source: "observed",
@@ -2701,6 +2712,121 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(screen.getByRole("link", { name: "Public" }).getAttribute("href")).toBe(
       "https://auth.homelab.example/",
     );
+  });
+
+  test("shows why a card has no launch link instead of an invalid one", () => {
+    const note =
+      "Listens on loopback 127.0.0.1 on host-a, which is not this control plane's host. Add an http_upstream route from Caddy to open it from here.";
+    const card = {
+      category: "Monitoring",
+      host_label: "host-a",
+      launch_url: null,
+      launch_note: note,
+      status: "online" as const,
+      status_source: "observed" as const,
+      drift: false,
+      controllable: false,
+      enabled: true,
+      lifecycle_policy: "desired_state" as const,
+      has_capabilities: false,
+      port: 9090,
+      runtime: "prometheus",
+      tags: [],
+    };
+    render(
+      <DashboardView
+        cards={[
+          { ...card, node_id: "prometheus-1", title: "Prometheus", public_url: null },
+          {
+            ...card,
+            node_id: "prometheus-2",
+            title: "Public Prometheus",
+            public_url: "https://metrics.homelab.example",
+          },
+        ]}
+        categories={["Monitoring"]}
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("link", { name: "Prometheus" })).toBeNull();
+    expect(screen.getAllByText(note)).toHaveLength(1);
+    expect(screen.getByText("No link")).toBeTruthy();
+    expect(screen.queryByText("Invalid URL")).toBeNull();
+    // A public route still wins, and the note about the missing local link is not shown for it.
+    expect(screen.getByRole("link", { name: "Public" }).getAttribute("href")).toBe(
+      "https://metrics.homelab.example/",
+    );
+  });
+
+  test("links a loopback launch URL only when the dashboard itself is opened over loopback", () => {
+    for (const host of [
+      "localhost",
+      "app.localhost",
+      "127.0.0.1",
+      "127.8.9.10",
+      "[::1]",
+      "[::ffff:7f00:1]",
+    ]) {
+      expect(isLoopbackHostname(host)).toBe(true);
+    }
+    for (const host of [
+      "fleet.home.arpa",
+      "192.0.2.10",
+      "[fd00::1]",
+      "[::ffff:c000:20a]",
+      "127.example",
+    ]) {
+      expect(isLoopbackHostname(host)).toBe(false);
+    }
+    expect(reachableFromViewer("http://127.0.0.1:9090/", "")).toBe(true);
+    expect(reachableFromViewer("http://127.0.0.1:9090/", "localhost")).toBe(true);
+    expect(reachableFromViewer("http://192.0.2.10:9090/", "fleet.home.arpa")).toBe(true);
+    expect(reachableFromViewer("http://[::1]:9090/", "fleet.home.arpa")).toBe(false);
+
+    const card = {
+      node_id: "prometheus-1",
+      title: "Prometheus",
+      category: "Monitoring",
+      host_label: "workstation-1",
+      launch_url: "http://127.0.0.1:9090/",
+      launch_note: null,
+      public_url: null,
+      status: "online" as const,
+      status_source: "observed" as const,
+      drift: false,
+      controllable: false,
+      enabled: true,
+      lifecycle_policy: "desired_state" as const,
+      has_capabilities: false,
+      port: 9090,
+      runtime: "prometheus",
+      tags: [],
+    };
+    const view = () => (
+      <DashboardView cards={[card]} categories={["Monitoring"]} onToggle={() => {}} />
+    );
+    const happyDOM = (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM;
+    try {
+      happyDOM.setURL("http://127.0.0.1:8780/");
+      const local = render(view());
+      expect(screen.getByRole("link", { name: "Open" }).getAttribute("href")).toBe(
+        "http://127.0.0.1:9090/",
+      );
+      local.unmount();
+
+      happyDOM.setURL("https://fleet.home.arpa/");
+      render(view());
+      expect(screen.queryByRole("link", { name: "Open" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "Prometheus" })).toBeNull();
+      expect(screen.getByText("No link")).toBeTruthy();
+      expect(
+        screen.getByText(
+          "http://127.0.0.1:9090/ is a loopback address on the control plane's machine, so it cannot open from this browser.",
+        ),
+      ).toBeTruthy();
+    } finally {
+      happyDOM.setURL("about:blank");
+    }
   });
 
   test("MetricsView renders Grafana-style SVG panels, hover crosshair, filters, and DashboardView sparklines", async () => {
@@ -3011,6 +3137,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "Infrastructure",
             host_label: "192.168.2.3",
             launch_url: "http://192.168.2.3:8080/admin",
+            launch_note: null,
             public_url: null,
             status: "online",
             status_source: "observed",
@@ -3029,6 +3156,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             category: "Hosts",
             host_label: "workstation-1.home.arpa",
             launch_url: "http://192.168.2.10:8780",
+            launch_note: null,
             public_url: null,
             status: "online",
             status_source: "observed",
