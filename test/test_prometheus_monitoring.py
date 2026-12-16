@@ -1576,8 +1576,10 @@ async def test_dead_man_expiry_after_failed_in_step_recovery_keeps_the_previous_
 
         await planner._dead_man_watchdog(armed.run_id, 0)
 
+        # The spine rolled back, but the previous Prometheus stack never restarted, so the run is not a clean revert.
         run = planner.state.recent_runs[-1]
-        assert run.run_id == armed.run_id and run.status == "rolled_back"
+        assert run.run_id == armed.run_id and run.status == "failed"
+        assert (run.rollback_reason or "").endswith("; failed step could not undo itself: prometheus-1")
         prometheus_results = [outcome for outcome in run.step_results if outcome.node_id == "prometheus-1"]
         assert [outcome.status for outcome in prometheus_results] == ["failed"]
         assert _file_bytes(managed_root / "a") == deployed
@@ -1590,6 +1592,67 @@ class _UnrollbackableDriver(_StubDriver):
         self, step: PlanStep, snapshot: ApplySnapshot, _b: TopologyGraph, _ctx: DriverContext
     ) -> StepOutcome:
         raise DriverError(f"compose down failed for {snapshot.node_id}")
+
+
+class _UnrecoverableDriver(_StubDriver):
+    """Its `fail_on` steps fail and cannot put the previous stack back either."""
+
+    async def apply_step(
+        self, step: PlanStep, before: TopologyGraph, after: TopologyGraph, ctx: DriverContext
+    ) -> StepOutcome:
+        if step.node_id in self.fail_on:
+            raise DriverRecoveryError(f"previous stack of {step.node_id} did not restart")
+        return await super().apply_step(step, before, after, ctx)
+
+
+async def test_dead_man_expiry_after_an_unrecovered_monitoring_step_fails_the_run(tmp_path: Path) -> None:
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    rt, topo, planner = await _live_planner(
+        tmp_path, spine, _UnrecoverableDriver("prometheus_server", fail_on=["prometheus-1"])
+    )
+    try:
+        await _stage(topo, "spine", _e1_spine_draft(topo.committed))
+        armed = await _approved_apply(planner, "spine")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+
+        await planner._dead_man_watchdog(armed.run_id, 0)
+
+        run = planner.state.recent_runs[-1]
+        assert run.status == "failed" and set(spine.rolled_back) == set(spine.applied)
+        assert (run.rollback_reason or "").endswith("; failed step could not undo itself: prometheus-1")
+    finally:
+        await rt.stop()
+
+
+async def test_commit_conflict_after_an_unrecovered_monitoring_step_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spine = _StubDriver("linux_host")
+    rt, topo, planner = await _live_planner(
+        tmp_path, spine, _UnrecoverableDriver("prometheus_server", fail_on=["prometheus-1"])
+    )
+    try:
+        await _stage(topo, "toggle", _replace_node(topo.committed, _host("host-c", "192.0.2.12", node_exporter=True)))
+
+        async def _conflict(*_args: object, **_kwargs: object) -> TopologyGraph:
+            raise ActionError("simulated revision conflict", status=409)
+
+        monkeypatch.setattr(topo, "commit_draft", _conflict)
+        with pytest.raises(ActionError) as raised:
+            await _approved_apply(planner, "toggle")
+
+        assert raised.value.message == "simulated revision conflict; failed step could not undo itself: prometheus-1"
+        run = planner.state.recent_runs[-1]
+        assert run.status == "failed" and spine.rolled_back == ["host-c"]
+    finally:
+        await rt.stop()
+
+
+class _UnregisteredSnapshotDriver(_StubDriver):
+    """Its snapshots name a driver kind nobody registered, so no rollback outcome ever comes back for its steps."""
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        return ApplySnapshot(node_id=node.id, driver_kind="caddy_proxy")
 
 
 async def test_failed_monitoring_rollback_fails_the_run_and_keeps_the_still_deployed_node(tmp_path: Path) -> None:
@@ -1611,6 +1674,29 @@ async def test_failed_monitoring_rollback_fails_the_run_and_keeps_the_still_depl
         committed = topo.committed.node_map()
         assert committed["prometheus-2"] == second
         assert committed["prometheus-1"] == before_prometheus
+    finally:
+        await rt.stop()
+
+
+async def test_monitoring_step_without_a_rollback_outcome_stays_deployed_and_fails_the_run(tmp_path: Path) -> None:
+    second = _prometheus(port=9091, config_dir="/srv/homelab-fleet/p2", compose_project="p2").model_copy(
+        update={"id": "prometheus-2"}
+    )
+    monitoring = _UnregisteredSnapshotDriver("prometheus_server", fail_on=["prometheus-2"])
+    rt, topo, planner = await _live_planner(
+        tmp_path, _StubDriver("gateway", "unifi_switch", "linux_host"), monitoring, graph=_graph(extra_nodes=[second])
+    )
+    try:
+        updated = _prometheus(retention_days=30)
+        after = _replace_node(_replace_node(topo.committed, updated), second.model_copy(update={"label": "P2"}))
+        await _stage(topo, "both", after)
+
+        result = await _approved_apply(planner, "both")
+
+        assert monitoring.applied == ["prometheus-1"] and monitoring.rolled_back == []
+        assert result.status == "failed"
+        assert "rollback FAILED for update-prometheus-1" in (planner.state.recent_runs[-1].rollback_reason or "")
+        assert topo.committed.node_map()["prometheus-1"] == updated
     finally:
         await rt.stop()
 

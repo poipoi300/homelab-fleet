@@ -3034,14 +3034,16 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(topo, "commit_direct", _conflict_and_fail_rollback)
-            with pytest.raises(ActionError, match="compensating rollback FAILED"):
+            with pytest.raises(ActionError, match=r"compensating rollback FAILED for sillytavern-app$"):
                 await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
         live_runner._responses.clear()
         assert planner.state.active_run is None
         rb_fail_status: str = planner.state.recent_runs[-1].status
         assert rb_fail_status == "failed"
         assert planner.state.recent_runs[-1].rollback_reason is not None
-        assert "FAILED" in planner.state.recent_runs[-1].rollback_reason
+        assert planner.state.recent_runs[-1].rollback_reason.endswith(
+            "; compensating rollback FAILED for sillytavern-app"
+        )
     finally:
         await rt.stop()
 
