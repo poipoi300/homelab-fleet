@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 import jsonpatch
 from pydantic import BaseModel, JsonValue, ValidationError
 
+from homelab_fleet.core.cancellation import cancel_and_await, run_shielded
 from homelab_fleet.core.db import AuditEntry, Database
 from homelab_fleet.core.events import Event, EventBus, EventEnvelope, Severity
 from homelab_fleet.core.metrics_db import MetricsDatabase
@@ -218,25 +219,58 @@ class Runtime:
             await self.stop()
             raise
 
-    async def stop(self) -> None:
-        if self._watch_task is not None:
-            self._watch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._watch_task
-            self._watch_task = None
-        for service in reversed(list(self.services.values())):
-            try:
-                await service.stop()
-            except Exception:
-                self.log.exception("service %s failed to stop", service.id)
+    async def _close_services_and_databases(self) -> None:
         try:
-            if self._metrics_db is not None:
-                await self._metrics_db.close()
-                self._metrics_db = None
+            for service in reversed(list(self.services.values())):
+                try:
+                    await service.stop()
+                except Exception:
+                    self.log.exception("service %s failed to stop", service.id)
         finally:
-            if self._db is not None:
-                await self._db.close()
-                self._db = None
+            metrics_db = self._metrics_db
+            self._metrics_db = None
+            db = self._db
+            self._db = None
+            try:
+                if metrics_db is not None:
+                    await metrics_db.close()
+            finally:
+                if db is not None:
+                    await db.close()
+
+    async def stop(self) -> None:
+        watch_task = self._watch_task
+        self._watch_task = None
+        caller_cancelled = False
+        cleanup_error: Exception | None = None
+
+        async def _run_cleanup() -> None:
+            nonlocal cleanup_error
+            try:
+                await self._close_services_and_databases()
+            except Exception as error:
+                cleanup_error = error
+                raise
+
+        try:
+            if watch_task is not None:
+                try:
+                    await cancel_and_await(watch_task)
+                except asyncio.CancelledError:
+                    caller_cancelled = True
+                    raise
+        finally:
+            try:
+                await run_shielded(_run_cleanup())
+            except asyncio.CancelledError:
+                if cleanup_error is not None:
+                    self.log.exception("cleanup failed while propagating shutdown cancellation", exc_info=cleanup_error)
+                raise
+            except Exception:
+                if caller_cancelled:
+                    self.log.exception("cleanup failed while propagating shutdown cancellation")
+                else:
+                    raise
 
     def register(self, services: Iterable[Service[Any, Any]]) -> None:
         for service in services:
