@@ -148,6 +148,12 @@ label = "WebUI production build"
 argv = ["bun", "run", "--cwd", "web", "build"]
 stage = "ci"
 
+[[checks]]
+id = "caddy-snippet"
+label = "Real Caddy snippet tests (Linux)"
+argv = ["uv", "run", "--locked", "python", ".github/scripts/test_caddy_snippet.py"]
+stage = "ci"
+
 [[services]]
 id = "fleet"
 label = "homelab-fleet (dev data)"
