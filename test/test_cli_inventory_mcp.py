@@ -593,9 +593,11 @@ def _leaked_sqlite_worker_threads(
         for thread in threading.enumerate()
         if thread not in threads_before and "connection_worker" in thread.name
     ]
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    budget = max(0.0, timeout_seconds)
+    deadline = time.monotonic() + budget
     for thread in candidates:
-        remaining = deadline - time.monotonic()
+        # A clock that has not moved can make `deadline - now` round just above the budget.
+        remaining = min(budget, deadline - time.monotonic())
         if remaining > 0:
             thread.join(timeout=remaining)
     return [thread for thread in candidates if thread.is_alive()]
@@ -724,6 +726,24 @@ def test_sqlite_worker_leak_check_reports_never_exiting_workers_within_bounded_b
         # Shared deadline ensures the second worker does not receive a fresh full budget after expiry.
         total_budget_requested = sum(timeout for timeout in recorded if timeout is not None)
         assert total_budget_requested < budget_seconds * 1.5
+
+
+def test_sqlite_worker_leak_check_never_waits_past_its_budget_when_the_clock_stands_still(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows' coarse monotonic clock can read the same value twice, and (t0 + b) - t0 may round above b."""
+    frozen = 123456.789
+    budget_seconds = 0.05
+    assert (frozen + budget_seconds) - frozen > budget_seconds
+    with _managed_held_threads() as spawn:
+        threads_before = set(threading.enumerate())
+        leaked = spawn(name="Thread-leaked (_connection_worker_thread)")
+        monkeypatch.setattr(time, "monotonic", lambda: frozen)
+
+        assert _leaked_sqlite_worker_threads(threads_before, timeout_seconds=budget_seconds) == [leaked]
+        monkeypatch.undo()
+
+        assert leaked.join_timeouts == [budget_seconds]
 
 
 def test_sqlite_worker_leak_check_scopes_to_new_workers_even_when_ident_is_reused() -> None:
