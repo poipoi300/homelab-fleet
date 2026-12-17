@@ -320,6 +320,31 @@ class _RealCaddy:
                     raise RuntimeError(f"Caddy did not start:\n{log_tail}") from None
                 time.sleep(0.05)
 
+    def wait_for_tls(self, hostname: str, trusted: ssl.SSLContext) -> None:
+        """Wait for Caddy's background issuance to make this hostname usable over TLS."""
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                with (
+                    socket.create_connection(("127.0.0.1", self.https_port), timeout=1) as connection,
+                    trusted.wrap_socket(connection, server_hostname=hostname),
+                ):
+                    return
+            except OSError as error:
+                # Caddy sends this alert if the listener has started but has no certificate for the hostname yet.
+                if (
+                    isinstance(error, ssl.SSLError)
+                    and error.reason == "TLSV1_ALERT_INTERNAL_ERROR"
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                    continue
+                if self._process is not None and (status := self._process.poll()) is not None:
+                    error.add_note(f"Caddy exited with status {status}")
+                log_tail = (self.root / "caddy.log").read_text()[-2000:]
+                error.add_note(f"Caddy TLS did not become ready for {hostname}:\n{log_tail}")
+                raise
+
     def stop(self) -> None:
         if self._process is not None:
             self._process.terminate()
@@ -2005,6 +2030,7 @@ async def test_real_caddy_checks_authelia_before_the_upstream_and_drops_forged_i
         assert "forward_auth" in snippet.read_text()
         root_ca = real_caddy.root / "data" / "caddy" / "pki" / "authorities" / "local" / "root.crt"
         trusted = ssl.create_default_context(cafile=str(root_ca))
+        real_caddy.wait_for_tls("app.homelab.example", trusted)
 
         def get(cookie: str | None) -> httpx.Response:
             forged = {"Remote-User": "mallory", "Remote-Groups": "admins"}
