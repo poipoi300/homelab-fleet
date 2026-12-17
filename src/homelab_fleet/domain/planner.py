@@ -1928,9 +1928,15 @@ def build_plan(
     before_edges = current.edge_map()
     after_edges = draft.graph.edge_map()
 
+    # A planned or retired proxy can point to a live proxy's admin endpoint.
+    caddy_targets = {
+        node.id for node in after_nodes.values() if node.kind == "caddy_proxy" and node.lifecycle == "live"
+    }
+    caddy_by_authelia: dict[str, set[str]] = defaultdict(set)
+
     # Track ALL edge changes across BOTH before and after owners with endpoint risk floors
     # (prevents edge-ID rebinding from downgrading critical spine/auth/ingress edge mutations).
-    edge_changes_by_node: dict[str, list[FieldChange]] = defaultdict(list)
+    related_changes_by_node: dict[str, list[FieldChange]] = defaultdict(list)
     edge_risk_floor: dict[str, RiskLevel] = {}
     critical_edge_kinds = {
         "ethernet",
@@ -1944,6 +1950,8 @@ def build_plan(
     for edge_id in sorted(set(before_edges) | set(after_edges)):
         b_edge = before_edges.get(edge_id)
         a_edge = after_edges.get(edge_id)
+        if a_edge is not None and isinstance(a_edge.data, AuthPolicyEdgeData) and a_edge.target_node in caddy_targets:
+            caddy_by_authelia[a_edge.source_node].add(a_edge.target_node)
         if b_edge == a_edge:
             continue
         endpoints = {
@@ -1974,11 +1982,17 @@ def build_plan(
         for edge in (b_edge, a_edge):
             if edge is None:
                 continue
+            is_auth_policy = isinstance(edge.data, AuthPolicyEdgeData)
+            targets_live_caddy = is_auth_policy and edge.target_node in caddy_targets
             owner = edge.source_node
-            if owner not in after_nodes and edge.target_node in after_nodes:
+            if owner not in after_nodes and (
+                targets_live_caddy or (not is_auth_policy and edge.target_node in after_nodes)
+            ):
                 owner = edge.target_node
             if owner in after_nodes and owner not in owners:
                 owners.append(owner)
+            if targets_live_caddy and edge.target_node not in owners:
+                owners.append(edge.target_node)
         if not owners:
             ref_edge = a_edge or b_edge
             assert ref_edge is not None
@@ -1990,10 +2004,24 @@ def build_plan(
             after=_redact(a_edge.model_dump(mode="json")) if a_edge else None,
         )
         for owner_node_id in owners:
-            edge_changes_by_node[owner_node_id].append(change)
+            related_changes_by_node[owner_node_id].append(change)
             prior = edge_risk_floor.get(owner_node_id)
             if prior is None or _RISK_RANK[floor] > _RISK_RANK[prior]:
                 edge_risk_floor[owner_node_id] = floor
+
+    # Caddy renders against the Authelia lifecycle and dial address. Removed policy wires already invalidate it above.
+    for auth_id, proxy_ids in sorted(caddy_by_authelia.items()):
+        before = before_nodes.get(auth_id)
+        after = after_nodes[auth_id]
+        if before is None or not isinstance(before.config, AutheliaAuthConfig) or before == after:
+            continue
+        changes = [
+            change.model_copy(update={"field": f"authelia:{auth_id}.{change.field}"})
+            for change in _diff_nodes(before, after)
+            if change.field in {"lifecycle", "config.host_node_id", "config.port"}
+        ]
+        for proxy_id in sorted(proxy_ids):
+            related_changes_by_node[proxy_id].extend(changes)
 
     # Shared NC-SI host nodes also carry a high risk floor even when planned or off-spine
     shared_ncsi_hosts = {
@@ -2017,13 +2045,13 @@ def build_plan(
                 None,
                 after,
                 "create",
-                [FieldChange(field="node", before=None, after=after.id), *edge_changes_by_node.get(node_id, [])],
+                [FieldChange(field="node", before=None, after=after.id), *related_changes_by_node.get(node_id, [])],
                 cut_set,
                 risk_floor=edge_risk_floor.get(node_id),
             )
             steps_by_node[node_id] = step
             continue
-        changes = _diff_nodes(before, after) + edge_changes_by_node.get(node_id, [])
+        changes = _diff_nodes(before, after) + related_changes_by_node.get(node_id, [])
         if not changes:
             continue
         operation: StepOperation = "update"
@@ -2047,7 +2075,7 @@ def build_plan(
             before,
             None,
             "delete",
-            [FieldChange(field="node", before=before.id, after=None), *edge_changes_by_node.get(node_id, [])],
+            [FieldChange(field="node", before=before.id, after=None), *related_changes_by_node.get(node_id, [])],
             cut_set,
             risk_floor=edge_risk_floor.get(node_id),
         )
