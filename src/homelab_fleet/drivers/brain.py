@@ -18,13 +18,18 @@ import httpx
 import yaml
 from pydantic import JsonValue
 
-from homelab_fleet.domain.planner import PlanStep, auth_policy_sort_key, effective_auth_policy
+from homelab_fleet.domain.planner import (
+    PlanStep,
+    authelia_route_endpoint,
+    authelia_rules,
+    effective_auth_policy,
+    live_wired_authelia_ids,
+)
 from homelab_fleet.domain.rack import management_ip_of
 from homelab_fleet.domain.secrets import scrub_secrets_in_text
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
-    AuthPolicyEdgeData,
     CaddyProxyConfig,
     FleetNode,
     HttpUpstreamEdgeData,
@@ -139,25 +144,43 @@ def _caddy_route(route: CaddyRoute) -> JsonValue:
     }
 
 
+def _caddy_authelia_addr(graph: TopologyGraph, proxy_id: str, route: HttpUpstreamEdgeData) -> str | None:
+    if not route.auth_required:
+        return None
+    matched = effective_auth_policy(graph, proxy_id, route.hostname)
+    if matched is not None:
+        policy, owner = matched
+        if policy.policy == "bypass":
+            return None
+    else:
+        owners = live_wired_authelia_ids(graph, proxy_id)
+        if not owners:
+            raise DriverError(
+                f"Caddy route {route.hostname!r} requires authentication but no live Authelia node is wired "
+                f"to {proxy_id!r}."
+            )
+        if len(owners) > 1:
+            raise DriverError(
+                f"Caddy route {route.hostname!r} has no matching policy and its default Authelia destination "
+                f"is ambiguous among {', '.join(owners)}."
+            )
+        policy = None
+        owner = graph.node_map()[owners[0]]
+    try:
+        host_ip, port = authelia_route_endpoint(graph, owner, route.hostname, policy)
+    except ValueError as exc:
+        raise DriverError(str(exc)) from exc
+    return _join_host_port(host_ip, port)
+
+
 def collect_caddy_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRoute]:
     """Compile the proxy's `http_upstream` edges, in edge-id order, with the Authelia check each one needs.
 
     Raises:
-        DriverError: A route requires authentication but the graph has no live Authelia node to enforce it.
+        DriverError: A route requires authentication but has no unique live Authelia destination for its policy.
     """
     assert isinstance(node.config, CaddyProxyConfig)
     node_map = graph.node_map()
-    authelia_node = next(
-        (n for n in graph.nodes if isinstance(n.config, AutheliaAuthConfig) and n.lifecycle == "live"),
-        None,
-    )
-    authelia_addr = "authelia:9091"
-    if authelia_node is not None and isinstance(authelia_node.config, AutheliaAuthConfig):
-        authelia_host = node_map.get(authelia_node.config.host_node_id)
-        host_ip = management_ip_of(authelia_host) if authelia_host is not None else None
-        if host_ip:
-            authelia_addr = _join_host_port(host_ip, authelia_node.config.port)
-
     routes: list[CaddyRoute] = []
     for edge in sorted(graph.edges, key=lambda e: e.id):
         if edge.source_node != node.id or not isinstance(edge.data, HttpUpstreamEdgeData):
@@ -168,12 +191,6 @@ def collect_caddy_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRou
             host = node_map.get(target.config.host_node_id)
             upstream_ip = management_ip_of(host) if host else None
         dial = _join_host_port(upstream_ip or "127.0.0.1", edge.data.upstream_port)
-        matched_policy = effective_auth_policy(graph, node.id, edge.data.hostname)
-        bypass = (not edge.data.auth_required) or (matched_policy is not None and matched_policy.policy == "bypass")
-        if not bypass and authelia_node is None:
-            raise DriverError(
-                f"Caddy route {edge.data.hostname!r} requires authentication but no live Authelia node enforces it"
-            )
         routes.append(
             CaddyRoute(
                 edge_id=edge.id,
@@ -181,7 +198,7 @@ def collect_caddy_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRou
                 entrypoint=edge.data.entrypoint,
                 dial=dial,
                 tls_upstream=edge.data.tls_upstream,
-                authelia_addr=None if bypass else authelia_addr,
+                authelia_addr=_caddy_authelia_addr(graph, node.id, edge.data),
             )
         )
     return routes
@@ -198,7 +215,7 @@ def render_caddy_servers(node: FleetNode, graph: TopologyGraph) -> dict[str, Jso
     checked on the live instance.
 
     Raises:
-        DriverError: A route requires authentication but the graph has no live Authelia node to enforce it.
+        DriverError: A route requires authentication but has no unique live Authelia destination for its policy.
     """
     assert isinstance(node.config, CaddyProxyConfig)
     routes_by_entrypoint: dict[str, list[JsonValue]] = {name: [] for name in _CADDY_SERVER_NAMES}
@@ -622,16 +639,8 @@ async def _settle_admin_rollback(
 def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str:
     """Render deterministic Authelia `access_control` YAML rules ranked by specificity (exact > deeper wildcard)."""
     assert isinstance(node.config, AutheliaAuthConfig)
-    auth_edges = sorted(
-        (
-            (edge.id, edge.data)
-            for edge in graph.edges
-            if edge.source_node == node.id and isinstance(edge.data, AuthPolicyEdgeData)
-        ),
-        key=auth_policy_sort_key,
-    )
     rules: list[dict[str, Any]] = []
-    for _edge_id, data in auth_edges:
+    for data in authelia_rules(graph, node.id):
         rule: dict[str, Any] = {"domain": data.domain_pattern, "policy": data.policy}
         if data.justification:
             rule["comment"] = data.justification

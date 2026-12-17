@@ -17,8 +17,11 @@ from homelab_fleet.core.service import ActionError
 from homelab_fleet.domain.planner import PlanStep, VerificationSpec, build_plan
 from homelab_fleet.domain.seed import default_topology
 from homelab_fleet.domain.topology import (
+    AutheliaAuthConfig,
     AuthPolicyEdgeData,
+    CaddyProxyConfig,
     Draft,
+    FleetNode,
     HttpUpstreamEdgeData,
     TopologyEdge,
     TopologyGraph,
@@ -29,6 +32,7 @@ from homelab_fleet.drivers.brain import (
     merge_managed_caddy_servers,
     partition_caddy_config,
     render_caddy_config,
+    render_caddy_servers,
 )
 from homelab_fleet.drivers.protocol import ApplySnapshot, DriverContext, DriverError, LiveDriverRegistry
 from homelab_fleet.server import build_runtime
@@ -332,6 +336,188 @@ def _graph_with_auth_route(*, authelia_live: bool) -> TopologyGraph:
         data=HttpUpstreamEdgeData(hostname="dns.home.arpa", upstream_port=8080, auth_required=True),
     )
     return TopologyGraph(racks=graph.racks, nodes=nodes, edges=[*graph.edges, dns_edge])
+
+
+def _graph_with_two_auth_owners() -> TopologyGraph:
+    graph = _graph_with_auth_route(authelia_live=True)
+    second_owner = FleetNode(
+        id="authelia-2",
+        label="Second Authelia",
+        config=AutheliaAuthConfig(host_node_id="workstation-1", port=9191, default_policy="deny"),
+    )
+    policy = graph.edge_map()["auth-home-arpa"].model_copy(
+        update={
+            "id": "auth-dns",
+            "source_node": second_owner.id,
+            "data": AuthPolicyEdgeData(domain_pattern="dns.home.arpa", policy="one_factor"),
+        }
+    )
+    return TopologyGraph(racks=graph.racks, nodes=[*graph.nodes, second_owner], edges=[*graph.edges, policy])
+
+
+def test_caddy_routes_dial_the_owner_of_each_winning_policy() -> None:
+    graph = _graph_with_two_auth_owners()
+    second_route = graph.edge_map()["http-dns-ui"].model_copy(
+        update={
+            "id": "http-other-ui",
+            "data": HttpUpstreamEdgeData(hostname="other.home.arpa", upstream_port=8080, auth_required=True),
+        }
+    )
+    graph = TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=[*graph.edges, second_route])
+    servers: dict[str, Any] = render_caddy_servers(graph.node_map()["caddy-1"], graph)
+    dials = {
+        route["@id"]: route["handle"][1]["routes"][0]["handle"][0]["upstreams"]
+        for route in servers["homelab_fleet_https"]["routes"]
+        if route["@id"] in {"homelab-fleet:http-dns-ui", "homelab-fleet:http-other-ui"}
+    }
+    assert dials == {
+        "homelab-fleet:http-dns-ui": [{"dial": "192.168.2.10:9191"}],
+        "homelab-fleet:http-other-ui": [{"dial": "192.168.2.2:9091"}],
+    }
+
+
+def test_unmatched_route_with_two_wired_authelia_owners_is_blocked() -> None:
+    before = _graph_with_two_auth_owners()
+    unmatched = HttpUpstreamEdgeData(hostname="unmatched.example.test", upstream_port=8080, auth_required=True)
+    edges = [edge.model_copy(update={"data": unmatched}) if edge.id == "http-dns-ui" else edge for edge in before.edges]
+    graph = TopologyGraph(racks=before.racks, nodes=before.nodes, edges=edges)
+    plan = build_plan(
+        before, Draft(draft_id="unmatched", title="Unmatched route", base_revision=1, created_at=1.0, graph=graph)
+    )
+    assert plan.blocked
+    assert any(
+        diagnostic.code == "MISSING_AUTH_POLICY"
+        and diagnostic.severity == "error"
+        and diagnostic.edge_ids == ["http-dns-ui"]
+        and "ambiguous" in diagnostic.message
+        and "authelia-1, authelia-2" in diagnostic.message
+        for diagnostic in plan.diagnostics
+    )
+    with pytest.raises(DriverError, match=r"ambiguous.*authelia-1, authelia-2"):
+        render_caddy_servers(graph.node_map()["caddy-1"], graph)
+
+
+@pytest.mark.parametrize("remove_owner", [False, True], ids=["unwired", "removed"])
+def test_caddy_does_not_fall_back_to_an_unwired_authelia(remove_owner: bool) -> None:
+    before = _graph_with_two_auth_owners()
+    nodes = [node for node in before.nodes if not remove_owner or node.id != "authelia-2"]
+    edges = [
+        edge
+        for edge in before.edges
+        if not isinstance(edge.data, AuthPolicyEdgeData)
+        and (not remove_owner or "authelia-2" not in (edge.source_node, edge.target_node))
+    ]
+    graph = TopologyGraph(racks=before.racks, nodes=nodes, edges=edges)
+    with pytest.raises(DriverError, match=r"no live Authelia node.*wired"):
+        render_caddy_servers(graph.node_map()["caddy-1"], graph)
+
+
+def test_caddy_refuses_a_policy_owner_without_a_live_endpoint() -> None:
+    before = _graph_with_two_auth_owners()
+    nodes = [
+        node.model_copy(update={"lifecycle": "decommissioned"}) if node.id == "workstation-1" else node
+        for node in before.nodes
+    ]
+    graph = TopologyGraph(racks=before.racks, nodes=nodes, edges=before.edges)
+    plan = build_plan(
+        before, Draft(draft_id="retired-host", title="Retired auth host", base_revision=1, created_at=1.0, graph=graph)
+    )
+    assert any(
+        diagnostic.code == "INVALID_AUTH_DESTINATION" and diagnostic.edge_ids == ["http-dns-ui"]
+        for diagnostic in plan.diagnostics
+    )
+    with pytest.raises(DriverError, match=r"live management endpoint.*authelia-2"):
+        render_caddy_servers(graph.node_map()["caddy-1"], graph)
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0"])
+def test_caddy_refuses_an_unusable_auth_address(address: str) -> None:
+    before = _graph_with_two_auth_owners()
+    host = before.node_map()["workstation-1"]
+    changed_host = host.model_copy(update={"config": host.config.model_copy(update={"management_ip": address})})
+    nodes = [changed_host if node.id == host.id else node for node in before.nodes]
+    graph = TopologyGraph(racks=before.racks, nodes=nodes, edges=before.edges)
+    _assert_invalid_auth_destination(before, graph, r"authelia-2.*unusable management address")
+
+
+def test_caddy_refuses_same_host_loopback_without_a_shared_network_namespace() -> None:
+    before = _graph_with_two_auth_owners()
+    nodes = before.node_map()
+    host = nodes["brain-1"]
+    nodes[host.id] = host.model_copy(update={"config": host.config.model_copy(update={"management_ip": "127.0.0.1"})})
+    owner = nodes["authelia-2"]
+    nodes[owner.id] = owner.model_copy(
+        update={"config": AutheliaAuthConfig(host_node_id=host.id, deployment="systemd", port=9191)}
+    )
+    graph = TopologyGraph(racks=before.racks, nodes=list(nodes.values()), edges=before.edges)
+    _assert_invalid_auth_destination(before, graph, r"authelia-2.*unusable management address")
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [None, ("192.168.2.2", "::ffff:192.168.2.2"), ("fd00::2", "fd00::2%lan")],
+    ids=["same-host", "mapped-address", "scoped-address"],
+)
+def test_caddy_refuses_a_listener_shared_by_live_auth_owners(aliases: tuple[str, str] | None) -> None:
+    before = _graph_with_two_auth_owners()
+    nodes = before.node_map()
+    placement = "brain-1" if aliases is None else "workstation-1"
+    nodes["authelia-2"] = nodes["authelia-2"].model_copy(update={"config": AutheliaAuthConfig(host_node_id=placement)})
+    if aliases is not None:
+        for host_id, address in zip(("brain-1", "workstation-1"), aliases, strict=True):
+            host = nodes[host_id]
+            nodes[host_id] = host.model_copy(
+                update={"config": host.config.model_copy(update={"management_ip": address})}
+            )
+    graph = TopologyGraph(racks=before.racks, nodes=list(nodes.values()), edges=before.edges)
+    _assert_invalid_auth_destination(before, graph, r"authelia-2.*shared.*authelia-1")
+
+
+def test_planned_caddy_step_requires_a_live_auth_destination() -> None:
+    before = _graph_with_two_auth_owners()
+    nodes = [
+        node.model_copy(update={"lifecycle": "planned"}) if node.id in {"caddy-1", "authelia-2"} else node
+        for node in before.nodes
+    ]
+    graph = TopologyGraph(racks=before.racks, nodes=nodes, edges=before.edges)
+    _assert_invalid_auth_destination(before, graph, r"live management endpoint.*authelia-2")
+
+
+def _assert_invalid_auth_destination(before: TopologyGraph, graph: TopologyGraph, message: str) -> None:
+    plan = build_plan(
+        before,
+        Draft(draft_id="invalid-auth", title="Invalid auth destination", base_revision=1, created_at=1.0, graph=graph),
+    )
+    assert plan.blocked
+    assert any(
+        diagnostic.code == "INVALID_AUTH_DESTINATION" and diagnostic.edge_ids == ["http-dns-ui"]
+        for diagnostic in plan.diagnostics
+    )
+    with pytest.raises(DriverError, match=message):
+        render_caddy_servers(graph.node_map()["caddy-1"], graph)
+
+
+def test_selected_owner_must_enforce_the_policy_that_caddy_matched() -> None:
+    before = _graph_with_two_auth_owners()
+    other_proxy = FleetNode(id="caddy-2", label="Second Caddy", config=CaddyProxyConfig(host_node_id="workstation-1"))
+    other_policy = before.edge_map()["auth-dns"].model_copy(
+        update={
+            "id": "auth-0-other-proxy",
+            "target_node": other_proxy.id,
+            "data": AuthPolicyEdgeData(domain_pattern="dns.home.arpa", policy="two_factor"),
+        }
+    )
+    graph = TopologyGraph(racks=before.racks, nodes=[*before.nodes, other_proxy], edges=[*before.edges, other_policy])
+    plan = build_plan(
+        before, Draft(draft_id="policy", title="Conflicting policy", base_revision=1, created_at=1.0, graph=graph)
+    )
+    assert plan.blocked
+    assert any(
+        diagnostic.code == "INVALID_AUTH_DESTINATION" and diagnostic.edge_ids == ["http-dns-ui"]
+        for diagnostic in plan.diagnostics
+    )
+    with pytest.raises(DriverError, match=r"authelia-2.*two_factor.*one_factor"):
+        render_caddy_servers(graph.node_map()["caddy-1"], graph)
 
 
 def _lan_http_route_graph(scenario: str) -> TopologyGraph:
