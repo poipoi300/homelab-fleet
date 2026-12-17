@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -174,14 +175,22 @@ class _ManagedFiles:
                 owner = (status.st_uid, status.st_gid) if as_root else None
                 self._write_bytes(backup, path.read_bytes(), status.st_mode & 0o777, owner)
 
-    def restore(self) -> None:
-        """Restore backed-up files; files that did not exist before the apply are removed."""
+    def restore(self, *, restored: set[Path] | None = None) -> None:
+        """Restore backed-up files; files that did not exist before the apply are removed.
+
+        When `restored` is supplied, paths already in it are skipped and each completed path is added so a retry
+        after a mid-loop error never unlinks a file whose backup was already moved back into place.
+        """
         for path in self.all():
+            if restored is not None and path in restored:
+                continue
             backup = self._backup_of(path)
             if backup.is_file():
                 backup.replace(path)
             else:
                 path.unlink(missing_ok=True)
+            if restored is not None:
+                restored.add(path)
 
     def discard_backups(self) -> None:
         """Delete the rollback copies, including the credentials copy, once no rollback can need them."""
@@ -259,6 +268,18 @@ def _credentials_owner(cfg: PrometheusServerConfig) -> tuple[int, int] | None:
     return None
 
 
+@dataclass
+class _AppliedStep:
+    """In-process record of one applied Prometheus step, kept until its rollback succeeds or its run commits."""
+
+    node: FleetNode
+    graph: TopologyGraph
+    previous: PrometheusServerConfig | None
+    stopped: bool = False
+    files_restored: bool = False
+    restored_paths: set[Path] = field(default_factory=set)
+
+
 class PrometheusDriver:
     """Deploys rendered prometheus.yml + compose.yaml on the local host and observes `/-/ready` and targets."""
 
@@ -266,9 +287,8 @@ class PrometheusDriver:
     supports_apply: bool = True
 
     def __init__(self) -> None:
-        # step_id -> (node, graph, previous config) applied by this process, so rollback knows what it deployed
-        # and release knows which moved-away directory to delete.
-        self._applied: dict[str, tuple[FleetNode, TopologyGraph, PrometheusServerConfig | None]] = {}
+        # step_id -> applied deployment record, kept until rollback succeeds or release_rollback drops it on commit.
+        self._applied: dict[str, _AppliedStep] = {}
 
     async def observe(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> NodeObservation:
         if not isinstance(node.config, PrometheusServerConfig):
@@ -509,7 +529,7 @@ class PrometheusDriver:
             else None
         )
         changes = await self._deploy(node, after_graph, ctx, previous)
-        self._applied[step.step_id] = (node, after_graph, previous)
+        self._applied[step.step_id] = _AppliedStep(node, after_graph, previous)
         return StepOutcome(
             step_id=step.step_id,
             node_id=node.id,
@@ -527,7 +547,7 @@ class PrometheusDriver:
         ctx: DriverContext,
     ) -> StepOutcome:
         started = time.perf_counter()
-        applied = self._applied.pop(step.step_id, None)
+        applied = self._applied.get(step.step_id)
         before = before_graph.node_map().get(snapshot.node_id)
         changes: list[str]
         if step.operation == "delete":
@@ -537,17 +557,23 @@ class PrometheusDriver:
             changes = await self._start_and_reload(before.config, ctx)
         elif before is not None and isinstance(before.config, PrometheusServerConfig) and before.lifecycle == "live":
             self._check_local_execution(before, before_graph, ctx)
-            changes = [*await self._undo_moved_stack(before.config, applied, ctx), "files:restored"]
+            changes = await self._undo_moved_stack(before.config, applied, ctx)
             changes.extend(await self._start_and_reload(before.config, ctx))
         elif applied is not None:
-            node, graph, _previous = applied
-            assert isinstance(node.config, PrometheusServerConfig)
-            self._check_local_execution(node, graph, ctx)
-            await self._run(ctx, self._compose_argv(node.config, "down"), "docker compose down")
-            _managed_files(node.config).restore()
-            changes = [f"compose:down:{node.config.compose_project}", "files:restored"]
+            assert isinstance(applied.node.config, PrometheusServerConfig)
+            self._check_local_execution(applied.node, applied.graph, ctx)
+            changes = []
+            if not applied.stopped:
+                await self._run(ctx, self._compose_argv(applied.node.config, "down"), "docker compose down")
+                applied.stopped = True
+                changes.append(f"compose:down:{applied.node.config.compose_project}")
+            if not applied.files_restored:
+                _managed_files(applied.node.config).restore(restored=applied.restored_paths)
+                applied.files_restored = True
+                changes.append("files:restored")
         else:
             return self._skipped(step, "No Prometheus deployment recorded for this step")
+        self._applied.pop(step.step_id, None)
         return StepOutcome(
             step_id=step.step_id,
             node_id=snapshot.node_id,
@@ -560,23 +586,27 @@ class PrometheusDriver:
     async def _undo_moved_stack(
         self,
         previous: PrometheusServerConfig,
-        applied: tuple[FleetNode, TopologyGraph, PrometheusServerConfig | None] | None,
+        applied: _AppliedStep | None,
         ctx: DriverContext,
     ) -> list[str]:
         """Restore the directory the update backed up; stop the new project and drop a new directory it created."""
-        deployed = applied[0].config if applied is not None else None
-        if not isinstance(deployed, PrometheusServerConfig):
+        if applied is None or not isinstance(applied.node.config, PrometheusServerConfig):
             _managed_files(previous).restore()
-            return []
+            return ["files:restored"]
+        deployed = applied.node.config
         moved_dir = deployed.config_dir != previous.config_dir
         changes: list[str] = []
-        if moved_dir or deployed.compose_project != previous.compose_project:
+        if (moved_dir or deployed.compose_project != previous.compose_project) and not applied.stopped:
             await self._run(ctx, self._compose_argv(deployed, "down"), "docker compose down")
+            applied.stopped = True
             changes.append(f"compose:down:{deployed.compose_project}")
-        files = _managed_files(deployed)
-        files.restore()
-        if moved_dir:
-            files.remove_empty_dirs()
+        if not applied.files_restored:
+            files = _managed_files(deployed)
+            files.restore(restored=applied.restored_paths)
+            if moved_dir:
+                files.remove_empty_dirs()
+            applied.files_restored = True
+            changes.append("files:restored")
         return changes
 
     async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
@@ -585,9 +615,15 @@ class PrometheusDriver:
         A committed `config_dir` move also deletes the old directory's files, credentials included.
         """
         applied = self._applied.pop(step.step_id, None)
-        if applied is None or not isinstance(applied[0].config, PrometheusServerConfig):
+        if (
+            applied is None
+            or not isinstance(applied.node.config, PrometheusServerConfig)
+            or applied.stopped
+            or applied.files_restored
+            or applied.restored_paths
+        ):
             return
-        cfg, previous = applied[0].config, applied[2]
+        cfg, previous = applied.node.config, applied.previous
         _managed_files(cfg).discard_backups()
         if previous is not None and previous.config_dir != cfg.config_dir:
             _managed_files(previous).remove()
