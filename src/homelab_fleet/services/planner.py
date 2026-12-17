@@ -54,6 +54,8 @@ from homelab_fleet.drivers.protocol import (
     RollbackReleasingDriver,
     StepOutcome,
     host_identity_matches,
+    resolve_local_host_node_id,
+    resolve_observed_hostname,
 )
 from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.profiles import ProfilesService
@@ -367,18 +369,16 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self._apply_lock = asyncio.Lock()
 
     def _local_host_node_id(self) -> str | None:
-        if self._inventory is not None:
-            return self._inventory.config.local_host_node_id
-        return self._base_driver_ctx.local_host_node_id
+        return resolve_local_host_node_id(
+            self._inventory.config.local_host_node_id if self._inventory is not None else None,
+            self._base_driver_ctx,
+        )
 
     def _observed_local_hostname(self) -> str | None:
-        if self._base_driver_ctx.observed_hostname is not None:
-            return self._base_driver_ctx.observed_hostname
-        if self._inventory is not None and self._inventory.state.local_observation is not None:
-            raw = self._inventory.state.local_observation.metrics.get("hostname")
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        return None
+        return resolve_observed_hostname(
+            self._inventory.state.local_observation if self._inventory is not None else None,
+            self._base_driver_ctx,
+        )
 
     def _publish_state(self, *, last_plan: ExecutionPlan | None) -> None:
         self.set_state(

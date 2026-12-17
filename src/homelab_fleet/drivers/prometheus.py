@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import ipaddress
 import os
 import shutil
 import sys
@@ -37,33 +38,59 @@ from homelab_fleet.drivers.protocol import (
     DriverRecoveryError,
     StepOutcome,
     host_identity_matches,
+    is_verified_local_host,
 )
 from homelab_fleet.drivers.secret_resolver import SecretResolutionError
 
 _BACKUP_SUFFIX = ".fleet-rollback"
 _MAX_TARGETS = 256
-_LOOPBACK_BINDS = frozenset({"127.0.0.1", "::1"})
-_WILDCARD_BINDS = frozenset({"0.0.0.0", "::"})
 
 
 def _fmt_host(host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
-def prometheus_probe_url(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> str | None:
-    """Return the base URL the control plane can reach Prometheus at, or None for a remote loopback bind."""
+def _parse_bind_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(host.strip())
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _resolve_probe_target(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> tuple[str | None, str | None]:
+    """Resolve `(base_url, unprobeable_detail)` once so URL selection and `observe` detail cannot drift."""
     cfg = node.config
     assert isinstance(cfg, PrometheusServerConfig)
-    is_local = ctx.local_host_node_id is not None and cfg.host_node_id == ctx.local_host_node_id
-    if cfg.bind_host in _LOOPBACK_BINDS:
-        return f"http://{_fmt_host(cfg.bind_host)}:{cfg.port}" if is_local else None
-    if cfg.bind_host in _WILDCARD_BINDS:
+    is_local = is_verified_local_host(cfg.host_node_id, graph, ctx)
+    bind_ip = _parse_bind_ip(cfg.bind_host)
+    if bind_ip.is_loopback:
         if is_local:
-            return f"http://127.0.0.1:{cfg.port}"
+            return f"http://{_fmt_host(cfg.bind_host)}:{cfg.port}", None
+        if ctx.local_host_node_id is None or cfg.host_node_id != ctx.local_host_node_id:
+            return None, f"Prometheus binds loopback on remote host {cfg.host_node_id!r}; not probeable"
+        return (
+            None,
+            (
+                f"Prometheus binds loopback on {cfg.host_node_id!r}, "
+                f"but observed host {ctx.observed_hostname!r} does not match; not probeable"
+            ),
+        )
+    if bind_ip.is_unspecified:
+        if is_local:
+            return f"http://127.0.0.1:{cfg.port}", None
         host = graph.node_map().get(cfg.host_node_id)
         host_ip = management_ip_of(host) if host is not None else None
-        return f"http://{_fmt_host(host_ip)}:{cfg.port}" if host_ip else None
-    return f"http://{_fmt_host(cfg.bind_host)}:{cfg.port}"
+        if host_ip:
+            target_ip = _parse_bind_ip(host_ip)
+            if not target_ip.is_loopback and not target_ip.is_unspecified:
+                return f"http://{_fmt_host(host_ip)}:{cfg.port}", None
+        return None, f"Prometheus host {cfg.host_node_id!r} has no reachable management IP; not probeable"
+    return f"http://{_fmt_host(cfg.bind_host)}:{cfg.port}", None
+
+
+def prometheus_probe_url(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> str | None:
+    """Return the reachable Prometheus base URL, or None for an unverified loopback or unreachable wildcard bind."""
+    return _resolve_probe_target(node, graph, ctx)[0]
 
 
 def _clean_text(value: object, *, limit: int) -> str:
@@ -247,13 +274,13 @@ class PrometheusDriver:
         if not isinstance(node.config, PrometheusServerConfig):
             raise DriverError(f"PrometheusDriver cannot observe node kind {node.kind!r}")
         now = time.time()
-        base = prometheus_probe_url(node, graph, ctx)
+        base, unprobeable_detail = _resolve_probe_target(node, graph, ctx)
         if base is None:
             return NodeObservation(
                 node_id=node.id,
                 status="unknown",
                 observed_at=now,
-                detail=f"Prometheus binds loopback on remote host {node.config.host_node_id!r}; not probeable",
+                detail=unprobeable_detail or "Prometheus target is not probeable",
             )
         try:
             async with ctx.http_client() as client:

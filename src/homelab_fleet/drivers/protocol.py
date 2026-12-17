@@ -180,6 +180,48 @@ def host_identity_matches(host_node: FleetNode | None, observed_hostname: str | 
     return obs_short == host_node.id.lower()
 
 
+def resolve_local_host_node_id(
+    configured_local_host_id: str | None,
+    driver_ctx: DriverContext,
+) -> str | None:
+    """Resolve the control plane's local host node ID with one precedence across probes and apply.
+
+    Runtime inventory configuration wins over `DriverContext.local_host_node_id`, which serves as the
+    fallback when no inventory configuration is attached.
+    """
+    if configured_local_host_id is not None and configured_local_host_id.strip():
+        return configured_local_host_id.strip()
+    if driver_ctx.local_host_node_id is not None and driver_ctx.local_host_node_id.strip():
+        return driver_ctx.local_host_node_id.strip()
+    return None
+
+
+def resolve_observed_hostname(
+    local_observation: NodeObservation | None,
+    driver_ctx: DriverContext,
+) -> str | None:
+    """Resolve the running machine's observed hostname with one precedence across probes and apply.
+
+    An explicit `DriverContext.observed_hostname` overrides `local_observation` (and fails closed if blank);
+    otherwise the hostname metric from `local_observation` is used.
+    """
+    if driver_ctx.observed_hostname is not None:
+        cleaned = driver_ctx.observed_hostname.strip()
+        return cleaned or None
+    if local_observation is not None:
+        raw = local_observation.metrics.get("hostname")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def is_verified_local_host(host_node_id: str, graph: TopologyGraph, ctx: DriverContext) -> bool:
+    """Return True only when `host_node_id` matches the resolved local host ID and the observed hostname."""
+    if ctx.local_host_node_id is None or host_node_id != ctx.local_host_node_id:
+        return False
+    return host_identity_matches(graph.node_map().get(host_node_id), ctx.observed_hostname)
+
+
 @dataclass
 class DriverContext:
     """Runtime dependencies injected into live drivers (supports full mock/loopback testing)."""
