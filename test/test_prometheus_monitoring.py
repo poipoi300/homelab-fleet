@@ -695,6 +695,223 @@ async def test_driver_create_rollback_removes_files_and_delete_round_trips(manag
     assert (await driver.apply_step(_live_step("delete"), empty, empty, ctx)).status == "skipped"
 
 
+@POSIX_ONLY
+async def test_driver_failed_create_rollback_retries_undo_instead_of_skipping(managed_root: Path) -> None:
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    empty = _graph(with_prometheus=False)
+    driver = PrometheusDriver()
+
+    await driver.apply_step(_live_step("create"), empty, graph, _driver_ctx(_Runner()))
+    empty_snap = ApplySnapshot(node_id="prometheus-1", driver_kind="prometheus_server")
+
+    failing = _Runner(fail={"down": 1})
+    with pytest.raises(DriverError, match="docker compose down exited 1"):
+        await driver.rollback_step(_live_step("create"), empty_snap, empty, _driver_ctx(failing))
+    assert (config_dir / "prometheus.yml").is_file()
+
+    # A second rollback attempt must try `down` again rather than returning `skipped`.
+    with pytest.raises(DriverError, match="docker compose down exited 1"):
+        await driver.rollback_step(_live_step("create"), empty_snap, empty, _driver_ctx(failing))
+    assert _compose_calls(failing) == [
+        ("fleet-prometheus", "prom", "down"),
+        ("fleet-prometheus", "prom", "down"),
+    ]
+    assert (config_dir / "prometheus.yml").is_file()
+
+    # Once `down` succeeds, the files and record are removed, and any further call skips cleanly.
+    succeeding = _Runner()
+    rolled = await driver.rollback_step(_live_step("create"), empty_snap, empty, _driver_ctx(succeeding))
+    assert rolled.status == "rolled_back"
+    assert rolled.changes == ["compose:down:fleet-prometheus", "files:restored"]
+    assert _compose_calls(succeeding) == [("fleet-prometheus", "prom", "down")]
+    assert not (config_dir / "prometheus.yml").exists()
+    assert not (config_dir / "compose.yaml").exists()
+
+    noop = _Runner()
+    again = await driver.rollback_step(_live_step("create"), empty_snap, empty, _driver_ctx(noop))
+    assert again.status == "skipped" and noop.calls == []
+
+
+@POSIX_ONLY
+async def test_driver_create_rollback_retries_file_cleanup_without_rerunning_down(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = managed_root / "prom"
+    graph = _replace_node(_graph(), _owned_prometheus(config_dir))
+    empty = _graph(with_prometheus=False)
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), empty, graph, _driver_ctx(_Runner()))
+    empty_snap = ApplySnapshot(node_id="prometheus-1", driver_kind="prometheus_server")
+
+    real_unlink = Path.unlink
+    failed_once = False
+
+    def fail_first_unlink(self: Path, *, missing_ok: bool = False) -> None:
+        nonlocal failed_once
+        if not failed_once and self.name == "prometheus.yml":
+            failed_once = True
+            raise OSError(5, "Input/output error")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_first_unlink)
+    first_runner = _Runner()
+    with pytest.raises(OSError, match="Input/output error"):
+        await driver.rollback_step(_live_step("create"), empty_snap, empty, _driver_ctx(first_runner))
+    assert _compose_calls(first_runner) == [("fleet-prometheus", "prom", "down")]
+
+    retry_runner = _Runner()
+    rolled = await driver.rollback_step(_live_step("create"), empty_snap, empty, _driver_ctx(retry_runner))
+    assert rolled.status == "rolled_back" and rolled.changes == ["files:restored"]
+    assert retry_runner.calls == []
+    assert not (config_dir / "prometheus.yml").exists() and not (config_dir / "compose.yaml").exists()
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("change", ["in_place", "config_dir", "compose_project"])
+async def test_driver_failed_update_rollback_retries_without_losing_previous_files(
+    managed_root: Path, change: str
+) -> None:
+    old_dir, new_dir = managed_root / "a", managed_root / "b"
+    before = _replace_node(_graph(), _owned_prometheus(old_dir))
+    if change == "in_place":
+        updated = _owned_prometheus(old_dir, scrape_interval_s=15)
+    elif change == "config_dir":
+        updated = _owned_prometheus(new_dir)
+    else:
+        updated = _owned_prometheus(old_dir, compose_project="other-prometheus")
+    after = _replace_node(before, updated)
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    previous_files = _file_bytes(old_dir)
+    snap = await driver.snapshot(before.node_map()["prometheus-1"], before, _driver_ctx(_Runner()))
+    await driver.apply_step(_live_step(), before, after, _driver_ctx(_Runner()))
+
+    if change != "in_place":
+        # Failing `down` on the new stack must keep the record and both directories so retry stops the new stack.
+        new_project = "other-prometheus" if change == "compose_project" else "fleet-prometheus"
+        new_dir_name = "b" if change == "config_dir" else "a"
+        down_fail = _Runner(fail={"down": 1})
+        with pytest.raises(DriverError, match="docker compose down exited 1"):
+            await driver.rollback_step(_live_step(), snap, before, _driver_ctx(down_fail))
+        assert _compose_calls(down_fail) == [(new_project, new_dir_name, "down")]
+        assert (old_dir / "prometheus.yml").is_file()
+
+    # Failing reload after files are restored must not delete the restored files or re-down a removed directory.
+    reload_fail = _Runner(fail={"SIGHUP": 1})
+    with pytest.raises(DriverError, match="prometheus reload exited 1"):
+        await driver.rollback_step(_live_step(), snap, before, _driver_ctx(reload_fail))
+    if change != "in_place":
+        assert _compose_calls(reload_fail)[0] == (new_project, new_dir_name, "down")
+    assert _file_bytes(old_dir) == previous_files
+    if change == "config_dir":
+        assert not new_dir.exists()
+
+    retry_runner = _Runner()
+    rolled = await driver.rollback_step(_live_step(), snap, before, _driver_ctx(retry_runner))
+    assert rolled.status == "rolled_back"
+    assert _compose_calls(retry_runner) == [
+        ("fleet-prometheus", "a", "up -d"),
+        ("fleet-prometheus", "a", "kill -s SIGHUP prometheus"),
+    ]
+    assert _file_bytes(old_dir) == previous_files
+
+
+@POSIX_ONLY
+async def test_driver_update_rollback_retries_mid_restore_error_without_unlinking_restored_files(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = managed_root / "a"
+    before = _replace_node(_graph(), _owned_prometheus(config_dir))
+    after = _replace_node(before, _owned_prometheus(config_dir, scrape_interval_s=15, port=9091))
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    previous_files = _file_bytes(config_dir)
+    snap = await driver.snapshot(before.node_map()["prometheus-1"], before, _driver_ctx(_Runner()))
+    await driver.apply_step(_live_step(), before, after, _driver_ctx(_Runner()))
+
+    real_replace = Path.replace
+    failed_once = False
+
+    def fail_compose_replace(self: Path, target: str | Path) -> Path:
+        nonlocal failed_once
+        if not failed_once and Path(target).name == "compose.yaml":
+            failed_once = True
+            raise OSError(5, "Input/output error")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_compose_replace)
+    # Attempt 1 restores prometheus.yml (consuming its backup) then fails on compose.yaml.
+    with pytest.raises(OSError, match="Input/output error"):
+        await driver.rollback_step(_live_step(), snap, before, _driver_ctx(_Runner()))
+
+    # Retry must skip the already-restored prometheus.yml rather than unlinking it, and finish cleanly.
+    rolled = await driver.rollback_step(_live_step(), snap, before, _driver_ctx(_Runner()))
+    assert rolled.status == "rolled_back"
+    assert _file_bytes(config_dir) == previous_files
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("fail_at", ["restore", "reload"])
+async def test_release_rollback_after_partial_moved_dir_rollback_keeps_previous_dir(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch, fail_at: str
+) -> None:
+    old_dir, new_dir = managed_root / "a", managed_root / "b"
+    before = _replace_node(_graph(), _owned_prometheus(old_dir))
+    after = _replace_node(before, _owned_prometheus(new_dir))
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    previous_files = _file_bytes(old_dir)
+    snap = await driver.snapshot(before.node_map()["prometheus-1"], before, _driver_ctx(_Runner()))
+    await driver.apply_step(_live_step(), before, after, _driver_ctx(_Runner()))
+
+    if fail_at == "restore":
+        real_unlink = Path.unlink
+
+        def fail_new_unlink(self: Path, *, missing_ok: bool = False) -> None:
+            if self.parent == new_dir and self.name == "prometheus.yml":
+                raise OSError(5, "Input/output error")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", fail_new_unlink)
+        with pytest.raises(OSError, match="Input/output error"):
+            await driver.rollback_step(_live_step(), snap, before, _driver_ctx(_Runner()))
+    else:
+        with pytest.raises(DriverError, match="prometheus reload exited 1"):
+            await driver.rollback_step(_live_step(), snap, before, _driver_ctx(_Runner(fail={"SIGHUP": 1})))
+        assert not new_dir.exists()
+
+    await driver.release_rollback(_live_step(), _driver_ctx(_Runner()))
+    assert _file_bytes(old_dir) == previous_files
+
+
+@POSIX_ONLY
+async def test_release_rollback_after_mid_restore_in_place_failure_keeps_remaining_backups(
+    managed_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = managed_root / "a"
+    before = _replace_node(_graph(), _owned_prometheus(config_dir))
+    after = _replace_node(before, _owned_prometheus(config_dir, scrape_interval_s=15, port=9091))
+    driver = PrometheusDriver()
+    await driver.apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    snap = await driver.snapshot(before.node_map()["prometheus-1"], before, _driver_ctx(_Runner()))
+    await driver.apply_step(_live_step(), before, after, _driver_ctx(_Runner()))
+
+    real_replace = Path.replace
+
+    def fail_compose_replace(self: Path, target: str | Path) -> Path:
+        if Path(target).name == "compose.yaml":
+            raise OSError(5, "Input/output error")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_compose_replace)
+    with pytest.raises(OSError, match="Input/output error"):
+        await driver.rollback_step(_live_step(), snap, before, _driver_ctx(_Runner()))
+
+    await driver.release_rollback(_live_step(), _driver_ctx(_Runner()))
+    assert (config_dir / "compose.yaml.fleet-rollback").is_file()
+
+
 async def test_driver_refuses_remote_hosts_unreadable_credentials_and_missing_secrets(managed_root: Path) -> None:
     tmp_path = managed_root
     graph = _graph()
@@ -1728,6 +1945,52 @@ async def test_failing_spine_step_still_rolls_back_monitoring_that_already_ran(t
         assert monitoring.applied == ["prometheus-1"] and monitoring.rolled_back == ["prometheus-1"]
         assert planner.state.recent_runs[-1].status == "rolled_back"
         assert "prometheus-1" in topo.committed.node_map()
+    finally:
+        await rt.stop()
+
+
+@POSIX_ONLY
+async def test_dead_man_expiry_fails_when_failed_monitoring_create_rollback_keeps_failing(
+    managed_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    before = _replace_node(_graph(), _owned_prometheus(managed_root / "a"))
+    await PrometheusDriver().apply_step(_live_step("create"), before, before, _driver_ctx(_Runner()))
+    # `prometheus-1` fails promtool (clean DriverError, not DriverRecoveryError) after `create-prometheus-2` succeeds,
+    # and every `docker compose down` fails so `prometheus-2` stays deployed through both rollback attempts.
+    runner = _Runner(fail={f"{managed_root / 'a'}:/etc/prometheus:ro": 1, "down": 1})
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    rt, topo, planner = await _live_planner(tmp_path / "rt", spine, PrometheusDriver(), graph=before)
+    try:
+        inventory = rt.services["inventory"]
+        assert isinstance(inventory, InventoryService)
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
+        planner._base_driver_ctx = _driver_ctx(runner, local_host_node_id=None)
+
+        second = _owned_prometheus(managed_root / "p2", port=9091, compose_project="p2").model_copy(
+            update={"id": "prometheus-2"}
+        )
+        draft_graph = _e1_spine_draft(topo.committed)
+        draft_graph = draft_graph.model_copy(update={"nodes": [*draft_graph.nodes, second]})
+        await _stage(topo, "armed-prom-create", draft_graph)
+
+        armed = await _approved_apply(planner, "armed-prom-create")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+        assert _compose_calls(runner).count(("p2", "p2", "down")) == 1
+        assert (managed_root / "p2" / "prometheus.yml").is_file()
+
+        await planner._dead_man_watchdog(armed.run_id, 0)
+
+        run = planner.state.recent_runs[-1]
+        assert run.run_id == armed.run_id and run.status == "failed"
+        assert (run.rollback_reason or "").endswith("; rollback FAILED for prometheus-2")
+        assert _compose_calls(runner).count(("p2", "p2", "down")) == 2
+        prom2_statuses = [outcome.status for outcome in run.step_results if outcome.node_id == "prometheus-2"]
+        assert prom2_statuses == ["ok", "failed", "failed"]
+        assert set(spine.rolled_back) == set(spine.applied)
+        assert (managed_root / "p2" / "prometheus.yml").is_file()
+        audits = [entry for entry in await rt.db.list_audit() if entry.action == "planner.rollback-run"]
+        assert audits and audits[-1].outcome == "error:rollback_failed" and "prometheus-2" in audits[-1].summary
     finally:
         await rt.stop()
 
