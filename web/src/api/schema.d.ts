@@ -1635,6 +1635,7 @@ export interface components {
             cards: components["schemas"]["ServiceCard"][];
             /** Categories */
             categories: string[];
+            forge: components["schemas"]["ForgeInventory"];
             /**
              * Online Count
              * @default 0
@@ -2136,6 +2137,94 @@ export interface components {
             rev: number;
             state: components["schemas"]["FleetRackSnapshot"];
         };
+        /** ForgeCheckout */
+        ForgeCheckout: {
+            project: components["schemas"]["ForgeProject"];
+            /** Worker Id */
+            worker_id: string;
+        };
+        /** ForgeDeployment */
+        ForgeDeployment: {
+            health: components["schemas"]["_StatusLabel"];
+            id: components["schemas"]["_Identifier"];
+            /** Status Code */
+            status_code: number | null;
+        };
+        /** ForgeGates */
+        ForgeGates: {
+            /** Checks Passed */
+            checks_passed: number | null;
+            checks_result: components["schemas"]["_StatusLabel"] | null;
+            /** Checks Total */
+            checks_total: number | null;
+        };
+        /** ForgeGit */
+        ForgeGit: {
+            /** Branch */
+            branch: string | null;
+            /** Canonical Origin */
+            canonical_origin: string | null;
+            /** Head Sha */
+            head_sha: string | null;
+        };
+        /** ForgeInventory */
+        ForgeInventory: {
+            /** Projects */
+            projects: components["schemas"]["ForgeProjectGroup"][];
+            /** Workers */
+            workers: components["schemas"]["ForgeWorkerObservation"][];
+        };
+        /** ForgeProject */
+        ForgeProject: {
+            /** Deployments */
+            deployments: components["schemas"]["ForgeDeployment"][];
+            gates: components["schemas"]["ForgeGates"];
+            git: components["schemas"]["ForgeGit"] | null;
+            id: components["schemas"]["_Identifier"];
+            /** Services */
+            services: components["schemas"]["ForgeService"][];
+        };
+        /** ForgeProjectGroup */
+        ForgeProjectGroup: {
+            /** Canonical Origin */
+            canonical_origin: string | null;
+            /** Checkouts */
+            checkouts: components["schemas"]["ForgeCheckout"][];
+        };
+        /** ForgeService */
+        ForgeService: {
+            id: components["schemas"]["_Identifier"];
+            owner: components["schemas"]["_StatusLabel"] | null;
+            /** Port */
+            port: number | null;
+            state: components["schemas"]["_StatusLabel"];
+        };
+        /** @enum {string} */
+        ForgeSnapshotError: "credentials" | "timeout" | "http" | "invalid" | "incomplete" | "schema" | "older";
+        /** ForgeWorkerConfig */
+        ForgeWorkerConfig: {
+            /**
+             * Base Url
+             * Format: uri
+             * @description HTTPS origin of the isolated Forge snapshot listener or proxy.
+             */
+            base_url: string;
+            bearer_token: components["schemas"]["SecretRef"];
+        };
+        /** ForgeWorkerObservation */
+        ForgeWorkerObservation: {
+            error: components["schemas"]["ForgeSnapshotError"] | null;
+            /** Generated At */
+            generated_at: number | null;
+            /** Machine */
+            machine: string | null;
+            /** Observed At */
+            observed_at: number | null;
+            /** Stale At */
+            stale_at: number | null;
+            /** Worker Id */
+            worker_id: string;
+        };
         /** GatewayConfig */
         GatewayConfig: {
             /** Dhcp Range End */
@@ -2276,6 +2365,10 @@ export interface components {
             enable_remote_probes: boolean;
             /** Forge Scan Roots */
             forge_scan_roots?: string[];
+            /** Forge Workers */
+            forge_workers?: {
+                [key: string]: components["schemas"]["ForgeWorkerConfig"];
+            };
             /**
              * Local Host Node Id
              * @default workstation-1
@@ -2293,6 +2386,7 @@ export interface components {
             deployed_revisions: components["schemas"]["DeployedRevisionSummary"][];
             /** Discovered Services */
             discovered_services: components["schemas"]["DiscoveredService"][];
+            forge: components["schemas"]["ForgeInventory"];
             /** Last Scanned At */
             last_scanned_at: number | null;
             local_observation: components["schemas"]["NodeObservation"] | null;
@@ -3792,6 +3886,8 @@ export interface components {
              */
             tunnel_cidr: string;
         };
+        _Identifier: string;
+        _StatusLabel: string;
     };
     responses: never;
     parameters: never;

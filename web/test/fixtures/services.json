@@ -26496,6 +26496,356 @@
               "title": "DeployedRevisionSummary",
               "type": "object"
             },
+            "ForgeCheckout": {
+              "properties": {
+                "project": {
+                  "$ref": "#/$defs/ForgeProject"
+                },
+                "worker_id": {
+                  "title": "Worker Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "worker_id",
+                "project"
+              ],
+              "title": "ForgeCheckout",
+              "type": "object"
+            },
+            "ForgeDeployment": {
+              "properties": {
+                "health": {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "status_code": {
+                  "anyOf": [
+                    {
+                      "maximum": 599,
+                      "minimum": 100,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Status Code"
+                }
+              },
+              "required": [
+                "id",
+                "health"
+              ],
+              "title": "ForgeDeployment",
+              "type": "object"
+            },
+            "ForgeGates": {
+              "properties": {
+                "checks_passed": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checks Passed"
+                },
+                "checks_result": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/_StatusLabel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "checks_total": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checks Total"
+                }
+              },
+              "title": "ForgeGates",
+              "type": "object"
+            },
+            "ForgeGit": {
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "maxLength": 512,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch"
+                },
+                "canonical_origin": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Canonical Origin"
+                },
+                "head_sha": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Head Sha"
+                }
+              },
+              "title": "ForgeGit",
+              "type": "object"
+            },
+            "ForgeInventory": {
+              "properties": {
+                "projects": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeProjectGroup"
+                  },
+                  "title": "Projects",
+                  "type": "array"
+                },
+                "workers": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeWorkerObservation"
+                  },
+                  "title": "Workers",
+                  "type": "array"
+                }
+              },
+              "title": "ForgeInventory",
+              "type": "object"
+            },
+            "ForgeProject": {
+              "properties": {
+                "deployments": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeDeployment"
+                  },
+                  "title": "Deployments",
+                  "type": "array"
+                },
+                "gates": {
+                  "$ref": "#/$defs/ForgeGates"
+                },
+                "git": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ForgeGit"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "services": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeService"
+                  },
+                  "title": "Services",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id",
+                "gates",
+                "services",
+                "deployments"
+              ],
+              "title": "ForgeProject",
+              "type": "object"
+            },
+            "ForgeProjectGroup": {
+              "properties": {
+                "canonical_origin": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Canonical Origin"
+                },
+                "checkouts": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeCheckout"
+                  },
+                  "title": "Checkouts",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "canonical_origin",
+                "checkouts"
+              ],
+              "title": "ForgeProjectGroup",
+              "type": "object"
+            },
+            "ForgeService": {
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "owner": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/_StatusLabel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "port": {
+                  "anyOf": [
+                    {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Port"
+                },
+                "state": {
+                  "$ref": "#/$defs/_StatusLabel"
+                }
+              },
+              "required": [
+                "id",
+                "state"
+              ],
+              "title": "ForgeService",
+              "type": "object"
+            },
+            "ForgeSnapshotError": {
+              "enum": [
+                "credentials",
+                "timeout",
+                "http",
+                "invalid",
+                "incomplete",
+                "schema",
+                "older"
+              ],
+              "type": "string"
+            },
+            "ForgeWorkerObservation": {
+              "properties": {
+                "error": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ForgeSnapshotError"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "generated_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Generated At"
+                },
+                "machine": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Machine"
+                },
+                "observed_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Observed At"
+                },
+                "stale_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Stale At"
+                },
+                "worker_id": {
+                  "title": "Worker Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "worker_id"
+              ],
+              "title": "ForgeWorkerObservation",
+              "type": "object"
+            },
             "ServiceCard": {
               "additionalProperties": false,
               "description": "One clickable service card shown on the default Dashboard landing page.",
@@ -26673,6 +27023,18 @@
               ],
               "title": "ServiceCard",
               "type": "object"
+            },
+            "_Identifier": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+              "type": "string"
+            },
+            "_StatusLabel": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]*$",
+              "type": "string"
             }
           },
           "properties": {
@@ -26689,6 +27051,9 @@
               },
               "title": "Categories",
               "type": "array"
+            },
+            "forge": {
+              "$ref": "#/$defs/ForgeInventory"
             },
             "online_count": {
               "default": 0,
@@ -27278,6 +27643,356 @@
           "title": "DeployedRevisionSummary",
           "type": "object"
         },
+        "ForgeCheckout": {
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/ForgeProject"
+            },
+            "worker_id": {
+              "title": "Worker Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "worker_id",
+            "project"
+          ],
+          "title": "ForgeCheckout",
+          "type": "object"
+        },
+        "ForgeDeployment": {
+          "properties": {
+            "health": {
+              "$ref": "#/$defs/_StatusLabel"
+            },
+            "id": {
+              "$ref": "#/$defs/_Identifier"
+            },
+            "status_code": {
+              "anyOf": [
+                {
+                  "maximum": 599,
+                  "minimum": 100,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Status Code"
+            }
+          },
+          "required": [
+            "id",
+            "health"
+          ],
+          "title": "ForgeDeployment",
+          "type": "object"
+        },
+        "ForgeGates": {
+          "properties": {
+            "checks_passed": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checks Passed"
+            },
+            "checks_result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "checks_total": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checks Total"
+            }
+          },
+          "title": "ForgeGates",
+          "type": "object"
+        },
+        "ForgeGit": {
+          "properties": {
+            "branch": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Branch"
+            },
+            "canonical_origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Canonical Origin"
+            },
+            "head_sha": {
+              "anyOf": [
+                {
+                  "pattern": "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Head Sha"
+            }
+          },
+          "title": "ForgeGit",
+          "type": "object"
+        },
+        "ForgeInventory": {
+          "properties": {
+            "projects": {
+              "items": {
+                "$ref": "#/$defs/ForgeProjectGroup"
+              },
+              "title": "Projects",
+              "type": "array"
+            },
+            "workers": {
+              "items": {
+                "$ref": "#/$defs/ForgeWorkerObservation"
+              },
+              "title": "Workers",
+              "type": "array"
+            }
+          },
+          "title": "ForgeInventory",
+          "type": "object"
+        },
+        "ForgeProject": {
+          "properties": {
+            "deployments": {
+              "items": {
+                "$ref": "#/$defs/ForgeDeployment"
+              },
+              "title": "Deployments",
+              "type": "array"
+            },
+            "gates": {
+              "$ref": "#/$defs/ForgeGates"
+            },
+            "git": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeGit"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "id": {
+              "$ref": "#/$defs/_Identifier"
+            },
+            "services": {
+              "items": {
+                "$ref": "#/$defs/ForgeService"
+              },
+              "title": "Services",
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "gates",
+            "services",
+            "deployments"
+          ],
+          "title": "ForgeProject",
+          "type": "object"
+        },
+        "ForgeProjectGroup": {
+          "properties": {
+            "canonical_origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Canonical Origin"
+            },
+            "checkouts": {
+              "items": {
+                "$ref": "#/$defs/ForgeCheckout"
+              },
+              "title": "Checkouts",
+              "type": "array"
+            }
+          },
+          "required": [
+            "canonical_origin",
+            "checkouts"
+          ],
+          "title": "ForgeProjectGroup",
+          "type": "object"
+        },
+        "ForgeService": {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/_Identifier"
+            },
+            "owner": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "port": {
+              "anyOf": [
+                {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Port"
+            },
+            "state": {
+              "$ref": "#/$defs/_StatusLabel"
+            }
+          },
+          "required": [
+            "id",
+            "state"
+          ],
+          "title": "ForgeService",
+          "type": "object"
+        },
+        "ForgeSnapshotError": {
+          "enum": [
+            "credentials",
+            "timeout",
+            "http",
+            "invalid",
+            "incomplete",
+            "schema",
+            "older"
+          ],
+          "type": "string"
+        },
+        "ForgeWorkerObservation": {
+          "properties": {
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeSnapshotError"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "generated_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Generated At"
+            },
+            "machine": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Machine"
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At"
+            },
+            "stale_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Stale At"
+            },
+            "worker_id": {
+              "title": "Worker Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "worker_id"
+          ],
+          "title": "ForgeWorkerObservation",
+          "type": "object"
+        },
         "ServiceCard": {
           "additionalProperties": false,
           "description": "One clickable service card shown on the default Dashboard landing page.",
@@ -27455,6 +28170,18 @@
           ],
           "title": "ServiceCard",
           "type": "object"
+        },
+        "_Identifier": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "type": "string"
+        },
+        "_StatusLabel": {
+          "maxLength": 32,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]*$",
+          "type": "string"
         }
       },
       "properties": {
@@ -27471,6 +28198,9 @@
           },
           "title": "Categories",
           "type": "array"
+        },
+        "forge": {
+          "$ref": "#/$defs/ForgeInventory"
         },
         "online_count": {
           "default": 0,
@@ -39886,6 +40616,356 @@
               "title": "DiscoveredService",
               "type": "object"
             },
+            "ForgeCheckout": {
+              "properties": {
+                "project": {
+                  "$ref": "#/$defs/ForgeProject"
+                },
+                "worker_id": {
+                  "title": "Worker Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "worker_id",
+                "project"
+              ],
+              "title": "ForgeCheckout",
+              "type": "object"
+            },
+            "ForgeDeployment": {
+              "properties": {
+                "health": {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "status_code": {
+                  "anyOf": [
+                    {
+                      "maximum": 599,
+                      "minimum": 100,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Status Code"
+                }
+              },
+              "required": [
+                "id",
+                "health"
+              ],
+              "title": "ForgeDeployment",
+              "type": "object"
+            },
+            "ForgeGates": {
+              "properties": {
+                "checks_passed": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checks Passed"
+                },
+                "checks_result": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/_StatusLabel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "checks_total": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checks Total"
+                }
+              },
+              "title": "ForgeGates",
+              "type": "object"
+            },
+            "ForgeGit": {
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "maxLength": 512,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch"
+                },
+                "canonical_origin": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Canonical Origin"
+                },
+                "head_sha": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Head Sha"
+                }
+              },
+              "title": "ForgeGit",
+              "type": "object"
+            },
+            "ForgeInventory": {
+              "properties": {
+                "projects": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeProjectGroup"
+                  },
+                  "title": "Projects",
+                  "type": "array"
+                },
+                "workers": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeWorkerObservation"
+                  },
+                  "title": "Workers",
+                  "type": "array"
+                }
+              },
+              "title": "ForgeInventory",
+              "type": "object"
+            },
+            "ForgeProject": {
+              "properties": {
+                "deployments": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeDeployment"
+                  },
+                  "title": "Deployments",
+                  "type": "array"
+                },
+                "gates": {
+                  "$ref": "#/$defs/ForgeGates"
+                },
+                "git": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ForgeGit"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "services": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeService"
+                  },
+                  "title": "Services",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id",
+                "gates",
+                "services",
+                "deployments"
+              ],
+              "title": "ForgeProject",
+              "type": "object"
+            },
+            "ForgeProjectGroup": {
+              "properties": {
+                "canonical_origin": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Canonical Origin"
+                },
+                "checkouts": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeCheckout"
+                  },
+                  "title": "Checkouts",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "canonical_origin",
+                "checkouts"
+              ],
+              "title": "ForgeProjectGroup",
+              "type": "object"
+            },
+            "ForgeService": {
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "owner": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/_StatusLabel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "port": {
+                  "anyOf": [
+                    {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Port"
+                },
+                "state": {
+                  "$ref": "#/$defs/_StatusLabel"
+                }
+              },
+              "required": [
+                "id",
+                "state"
+              ],
+              "title": "ForgeService",
+              "type": "object"
+            },
+            "ForgeSnapshotError": {
+              "enum": [
+                "credentials",
+                "timeout",
+                "http",
+                "invalid",
+                "incomplete",
+                "schema",
+                "older"
+              ],
+              "type": "string"
+            },
+            "ForgeWorkerObservation": {
+              "properties": {
+                "error": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ForgeSnapshotError"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "generated_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Generated At"
+                },
+                "machine": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Machine"
+                },
+                "observed_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Observed At"
+                },
+                "stale_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Stale At"
+                },
+                "worker_id": {
+                  "title": "Worker Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "worker_id"
+              ],
+              "title": "ForgeWorkerObservation",
+              "type": "object"
+            },
             "JsonValue": {},
             "NodeObservation": {
               "additionalProperties": false,
@@ -39950,6 +41030,18 @@
               ],
               "title": "NodeObservation",
               "type": "object"
+            },
+            "_Identifier": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+              "type": "string"
+            },
+            "_StatusLabel": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]*$",
+              "type": "string"
             }
           },
           "properties": {
@@ -39966,6 +41058,9 @@
               },
               "title": "Discovered Services",
               "type": "array"
+            },
+            "forge": {
+              "$ref": "#/$defs/ForgeInventory"
             },
             "last_scanned_at": {
               "anyOf": [
@@ -40640,6 +41735,356 @@
               "title": "DiscoveredService",
               "type": "object"
             },
+            "ForgeCheckout": {
+              "properties": {
+                "project": {
+                  "$ref": "#/$defs/ForgeProject"
+                },
+                "worker_id": {
+                  "title": "Worker Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "worker_id",
+                "project"
+              ],
+              "title": "ForgeCheckout",
+              "type": "object"
+            },
+            "ForgeDeployment": {
+              "properties": {
+                "health": {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "status_code": {
+                  "anyOf": [
+                    {
+                      "maximum": 599,
+                      "minimum": 100,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Status Code"
+                }
+              },
+              "required": [
+                "id",
+                "health"
+              ],
+              "title": "ForgeDeployment",
+              "type": "object"
+            },
+            "ForgeGates": {
+              "properties": {
+                "checks_passed": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checks Passed"
+                },
+                "checks_result": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/_StatusLabel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "checks_total": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Checks Total"
+                }
+              },
+              "title": "ForgeGates",
+              "type": "object"
+            },
+            "ForgeGit": {
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "maxLength": 512,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch"
+                },
+                "canonical_origin": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Canonical Origin"
+                },
+                "head_sha": {
+                  "anyOf": [
+                    {
+                      "pattern": "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Head Sha"
+                }
+              },
+              "title": "ForgeGit",
+              "type": "object"
+            },
+            "ForgeInventory": {
+              "properties": {
+                "projects": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeProjectGroup"
+                  },
+                  "title": "Projects",
+                  "type": "array"
+                },
+                "workers": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeWorkerObservation"
+                  },
+                  "title": "Workers",
+                  "type": "array"
+                }
+              },
+              "title": "ForgeInventory",
+              "type": "object"
+            },
+            "ForgeProject": {
+              "properties": {
+                "deployments": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeDeployment"
+                  },
+                  "title": "Deployments",
+                  "type": "array"
+                },
+                "gates": {
+                  "$ref": "#/$defs/ForgeGates"
+                },
+                "git": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ForgeGit"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "services": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeService"
+                  },
+                  "title": "Services",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id",
+                "gates",
+                "services",
+                "deployments"
+              ],
+              "title": "ForgeProject",
+              "type": "object"
+            },
+            "ForgeProjectGroup": {
+              "properties": {
+                "canonical_origin": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Canonical Origin"
+                },
+                "checkouts": {
+                  "items": {
+                    "$ref": "#/$defs/ForgeCheckout"
+                  },
+                  "title": "Checkouts",
+                  "type": "array"
+                }
+              },
+              "required": [
+                "canonical_origin",
+                "checkouts"
+              ],
+              "title": "ForgeProjectGroup",
+              "type": "object"
+            },
+            "ForgeService": {
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/_Identifier"
+                },
+                "owner": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/_StatusLabel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "port": {
+                  "anyOf": [
+                    {
+                      "maximum": 65535,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Port"
+                },
+                "state": {
+                  "$ref": "#/$defs/_StatusLabel"
+                }
+              },
+              "required": [
+                "id",
+                "state"
+              ],
+              "title": "ForgeService",
+              "type": "object"
+            },
+            "ForgeSnapshotError": {
+              "enum": [
+                "credentials",
+                "timeout",
+                "http",
+                "invalid",
+                "incomplete",
+                "schema",
+                "older"
+              ],
+              "type": "string"
+            },
+            "ForgeWorkerObservation": {
+              "properties": {
+                "error": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ForgeSnapshotError"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
+                "generated_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Generated At"
+                },
+                "machine": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Machine"
+                },
+                "observed_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Observed At"
+                },
+                "stale_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Stale At"
+                },
+                "worker_id": {
+                  "title": "Worker Id",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "worker_id"
+              ],
+              "title": "ForgeWorkerObservation",
+              "type": "object"
+            },
             "JsonValue": {},
             "NodeObservation": {
               "additionalProperties": false,
@@ -40704,6 +42149,18 @@
               ],
               "title": "NodeObservation",
               "type": "object"
+            },
+            "_Identifier": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+              "type": "string"
+            },
+            "_StatusLabel": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]*$",
+              "type": "string"
             }
           },
           "properties": {
@@ -40720,6 +42177,9 @@
               },
               "title": "Discovered Services",
               "type": "array"
+            },
+            "forge": {
+              "$ref": "#/$defs/ForgeInventory"
             },
             "last_scanned_at": {
               "anyOf": [
@@ -40770,6 +42230,69 @@
       }
     ],
     "config_schema": {
+      "$defs": {
+        "ForgeWorkerConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "base_url": {
+              "description": "HTTPS origin of the isolated Forge snapshot listener or proxy.",
+              "format": "uri",
+              "minLength": 1,
+              "title": "Base Url",
+              "type": "string"
+            },
+            "bearer_token": {
+              "$ref": "#/$defs/SecretRef"
+            }
+          },
+          "required": [
+            "base_url",
+            "bearer_token"
+          ],
+          "title": "ForgeWorkerConfig",
+          "type": "object"
+        },
+        "SecretRef": {
+          "additionalProperties": false,
+          "description": "Opaque pointer to a secret stored outside the fleet graph.",
+          "properties": {
+            "provider": {
+              "enum": [
+                "bitwarden",
+                "onepassword",
+                "keyring",
+                "env"
+              ],
+              "title": "Provider",
+              "type": "string",
+              "x-ui": {
+                "enum_labels": {
+                  "bitwarden": "Bitwarden",
+                  "env": "Environment Variable",
+                  "keyring": "OS Keyring",
+                  "onepassword": "1Password"
+                },
+                "widget": "select"
+              }
+            },
+            "ref": {
+              "maxLength": 256,
+              "minLength": 1,
+              "title": "Ref",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            }
+          },
+          "required": [
+            "provider",
+            "ref"
+          ],
+          "title": "SecretRef",
+          "type": "object"
+        }
+      },
       "additionalProperties": false,
       "properties": {
         "deployed_revisions_path": {
@@ -40816,6 +42339,18 @@
           "x-ui": {
             "help": "Directories scanned read-only for forge.project.toml services.",
             "widget": "tags"
+          }
+        },
+        "forge_workers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ForgeWorkerConfig"
+          },
+          "maxProperties": 16,
+          "title": "Forge Workers",
+          "type": "object",
+          "x-ui": {
+            "help": "Optional Forge snapshot enrollments keyed by stable worker ID.",
+            "hidden": true
           }
         },
         "local_host_node_id": {
@@ -41080,6 +42615,356 @@
           "title": "DiscoveredService",
           "type": "object"
         },
+        "ForgeCheckout": {
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/ForgeProject"
+            },
+            "worker_id": {
+              "title": "Worker Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "worker_id",
+            "project"
+          ],
+          "title": "ForgeCheckout",
+          "type": "object"
+        },
+        "ForgeDeployment": {
+          "properties": {
+            "health": {
+              "$ref": "#/$defs/_StatusLabel"
+            },
+            "id": {
+              "$ref": "#/$defs/_Identifier"
+            },
+            "status_code": {
+              "anyOf": [
+                {
+                  "maximum": 599,
+                  "minimum": 100,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Status Code"
+            }
+          },
+          "required": [
+            "id",
+            "health"
+          ],
+          "title": "ForgeDeployment",
+          "type": "object"
+        },
+        "ForgeGates": {
+          "properties": {
+            "checks_passed": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checks Passed"
+            },
+            "checks_result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "checks_total": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Checks Total"
+            }
+          },
+          "title": "ForgeGates",
+          "type": "object"
+        },
+        "ForgeGit": {
+          "properties": {
+            "branch": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Branch"
+            },
+            "canonical_origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Canonical Origin"
+            },
+            "head_sha": {
+              "anyOf": [
+                {
+                  "pattern": "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Head Sha"
+            }
+          },
+          "title": "ForgeGit",
+          "type": "object"
+        },
+        "ForgeInventory": {
+          "properties": {
+            "projects": {
+              "items": {
+                "$ref": "#/$defs/ForgeProjectGroup"
+              },
+              "title": "Projects",
+              "type": "array"
+            },
+            "workers": {
+              "items": {
+                "$ref": "#/$defs/ForgeWorkerObservation"
+              },
+              "title": "Workers",
+              "type": "array"
+            }
+          },
+          "title": "ForgeInventory",
+          "type": "object"
+        },
+        "ForgeProject": {
+          "properties": {
+            "deployments": {
+              "items": {
+                "$ref": "#/$defs/ForgeDeployment"
+              },
+              "title": "Deployments",
+              "type": "array"
+            },
+            "gates": {
+              "$ref": "#/$defs/ForgeGates"
+            },
+            "git": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeGit"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "id": {
+              "$ref": "#/$defs/_Identifier"
+            },
+            "services": {
+              "items": {
+                "$ref": "#/$defs/ForgeService"
+              },
+              "title": "Services",
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "gates",
+            "services",
+            "deployments"
+          ],
+          "title": "ForgeProject",
+          "type": "object"
+        },
+        "ForgeProjectGroup": {
+          "properties": {
+            "canonical_origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Canonical Origin"
+            },
+            "checkouts": {
+              "items": {
+                "$ref": "#/$defs/ForgeCheckout"
+              },
+              "title": "Checkouts",
+              "type": "array"
+            }
+          },
+          "required": [
+            "canonical_origin",
+            "checkouts"
+          ],
+          "title": "ForgeProjectGroup",
+          "type": "object"
+        },
+        "ForgeService": {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/_Identifier"
+            },
+            "owner": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/_StatusLabel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "port": {
+              "anyOf": [
+                {
+                  "maximum": 65535,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Port"
+            },
+            "state": {
+              "$ref": "#/$defs/_StatusLabel"
+            }
+          },
+          "required": [
+            "id",
+            "state"
+          ],
+          "title": "ForgeService",
+          "type": "object"
+        },
+        "ForgeSnapshotError": {
+          "enum": [
+            "credentials",
+            "timeout",
+            "http",
+            "invalid",
+            "incomplete",
+            "schema",
+            "older"
+          ],
+          "type": "string"
+        },
+        "ForgeWorkerObservation": {
+          "properties": {
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeSnapshotError"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "generated_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Generated At"
+            },
+            "machine": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Machine"
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At"
+            },
+            "stale_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Stale At"
+            },
+            "worker_id": {
+              "title": "Worker Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "worker_id"
+          ],
+          "title": "ForgeWorkerObservation",
+          "type": "object"
+        },
         "JsonValue": {},
         "NodeObservation": {
           "additionalProperties": false,
@@ -41144,6 +43029,18 @@
           ],
           "title": "NodeObservation",
           "type": "object"
+        },
+        "_Identifier": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "type": "string"
+        },
+        "_StatusLabel": {
+          "maxLength": 32,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]*$",
+          "type": "string"
         }
       },
       "properties": {
@@ -41160,6 +43057,9 @@
           },
           "title": "Discovered Services",
           "type": "array"
+        },
+        "forge": {
+          "$ref": "#/$defs/ForgeInventory"
         },
         "last_scanned_at": {
           "anyOf": [

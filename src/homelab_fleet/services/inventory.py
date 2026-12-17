@@ -8,6 +8,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
@@ -48,6 +49,13 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import DiscoveredService, NodeObservation
 from homelab_fleet.drivers.catalog import discover_forge_projects, observe_local_host
+from homelab_fleet.drivers.forge_snapshot import (
+    ForgeProject,
+    ForgeSnapshot,
+    ForgeSnapshotError,
+    ForgeWorkerConfig,
+    read_forge_snapshot,
+)
 from homelab_fleet.drivers.protocol import (
     DriverContext,
     LiveDriverRegistry,
@@ -93,6 +101,11 @@ class InventoryConfig(BaseModel):
             widget="tags",
             help="Directories scanned read-only for forge.project.toml services.",
         ),
+    )
+    forge_workers: dict[str, ForgeWorkerConfig] = Field(
+        default_factory=dict,
+        max_length=16,
+        json_schema_extra=ui(hidden=True, help="Optional Forge snapshot enrollments keyed by stable worker ID."),
     )
     enable_remote_probes: bool = Field(
         default=False,
@@ -159,10 +172,49 @@ class InventoryConfig(BaseModel):
             cleaned.append(item)
         return cleaned
 
+    @field_validator("forge_workers")
+    @classmethod
+    def _check_forge_worker_ids(cls, workers: dict[str, ForgeWorkerConfig]) -> dict[str, ForgeWorkerConfig]:
+        for worker_id in workers:
+            validate_slug(worker_id, "Forge worker ID")
+        return workers
+
     @model_validator(mode="after")
     def _check_no_secrets(self) -> InventoryConfig:
         assert_no_inline_secrets(self.model_dump(mode="python"), "inventory.config")
         return self
+
+
+class ForgeWorkerObservation(BaseModel):
+    worker_id: str
+    machine: str | None = None
+    generated_at: float | None = None
+    observed_at: float | None = None
+    stale_at: float | None = None
+    error: ForgeSnapshotError | None = None
+
+
+class ForgeCheckout(BaseModel):
+    worker_id: str
+    project: ForgeProject
+
+
+class ForgeProjectGroup(BaseModel):
+    canonical_origin: str | None
+    checkouts: list[ForgeCheckout]
+
+
+class ForgeInventory(BaseModel):
+    workers: list[ForgeWorkerObservation] = Field(default_factory=list)
+    projects: list[ForgeProjectGroup] = Field(default_factory=list)
+
+
+@dataclasses.dataclass
+class _WorkerObservation:
+    config: ForgeWorkerConfig
+    snapshot: ForgeSnapshot | None = None
+    observed_at: float | None = None
+    error: ForgeSnapshotError | None = None
 
 
 class InventoryState(BaseModel):
@@ -170,6 +222,7 @@ class InventoryState(BaseModel):
     node_observations: dict[str, NodeObservation] = Field(default_factory=dict)
     deployed_revisions: list[DeployedRevisionSummary] = Field(default_factory=list)
     discovered_services: list[DiscoveredService] = Field(default_factory=list)
+    forge: ForgeInventory = Field(default_factory=ForgeInventory)
     scan_warnings: list[str] = Field(default_factory=list)
     last_scanned_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
 
@@ -212,6 +265,9 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         self._enable_background_sampler = enable_background_sampler
         self._listeners: list[ObservationListener] = []
         self._revision_listeners: list[RevisionListener] = []
+        self._forge_listeners: list[Callable[[ForgeInventory], None]] = []
+        self._forge_observations: dict[str, _WorkerObservation] = {}
+        self._forge_poll_lock = asyncio.Lock()
         self._sampler_task: asyncio.Task[None] | None = None
         self._last_node_poll: dict[str, float] = {}
         self._last_static_samples: dict[tuple[str, str], LatestSample] = {}
@@ -229,6 +285,89 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
 
     def listen_revisions(self, callback: RevisionListener) -> None:
         self._revision_listeners.append(callback)
+
+    def listen_forge(self, callback: Callable[[ForgeInventory], None]) -> None:
+        self._forge_listeners.append(callback)
+
+    def _reconcile_forge_workers(self) -> None:
+        self._forge_observations = {
+            worker_id: cached
+            if (cached := self._forge_observations.get(worker_id)) and cached.config == worker
+            else _WorkerObservation(config=worker)
+            for worker_id, worker in self.config.forge_workers.items()
+        }
+
+    def _publish_forge_observations(self) -> None:
+        workers: list[ForgeWorkerObservation] = []
+        by_origin: dict[str, list[ForgeCheckout]] = {}
+        originless: list[ForgeProjectGroup] = []
+        for worker_id, cached in sorted(self._forge_observations.items()):
+            snapshot = cached.snapshot
+            observed_at = cached.observed_at
+            workers.append(
+                ForgeWorkerObservation(
+                    worker_id=worker_id,
+                    machine=snapshot.machine if snapshot else None,
+                    generated_at=snapshot.generated_at if snapshot else None,
+                    observed_at=observed_at,
+                    stale_at=observed_at + 2 * self.config.poll_interval_s if observed_at is not None else None,
+                    error=cached.error,
+                )
+            )
+            if snapshot is None:
+                continue
+            for project in sorted(snapshot.projects, key=lambda project: project.id):
+                checkout = ForgeCheckout(worker_id=worker_id, project=project)
+                origin = project.git.canonical_origin if project.git else None
+                if origin is None:
+                    originless.append(ForgeProjectGroup(canonical_origin=None, checkouts=[checkout]))
+                else:
+                    by_origin.setdefault(origin, []).append(checkout)
+
+        projects = [
+            ForgeProjectGroup(canonical_origin=origin, checkouts=checkouts)
+            for origin, checkouts in sorted(by_origin.items())
+        ]
+        forge = ForgeInventory(workers=workers, projects=[*projects, *originless])
+        if forge != self.state.forge:
+            self.set_state(self.state.model_copy(update={"forge": forge}))
+            for callback in self._forge_listeners:
+                callback(forge)
+
+    def _forge_worker_is_current(self, worker_id: str, observation: _WorkerObservation) -> bool:
+        return (
+            self._forge_observations.get(worker_id) is observation
+            and self.config.forge_workers.get(worker_id) == observation.config
+        )
+
+    async def _poll_forge_workers(self) -> None:
+        if not self.config.forge_workers:
+            return
+        async with self._forge_poll_lock:
+            self._reconcile_forge_workers()
+            workers = list(self._forge_observations.items())
+            results = await asyncio.gather(
+                *(
+                    read_forge_snapshot(
+                        cached.config,
+                        self._driver_ctx,
+                        is_current=partial(self._forge_worker_is_current, worker_id, cached),
+                    )
+                    for worker_id, cached in workers
+                )
+            )
+            observed_at = time.time()
+            for (worker_id, cached), result in zip(workers, results, strict=True):
+                if result is None or not self._forge_worker_is_current(worker_id, cached):
+                    continue
+                if not isinstance(result, ForgeSnapshot):
+                    cached.error = result
+                elif cached.snapshot is not None and result.generated_at < cached.snapshot.generated_at:
+                    cached.error = "older"
+                else:
+                    cached.snapshot, cached.observed_at, cached.error = result, observed_at, None
+            self._reconcile_forge_workers()
+            self._publish_forge_observations()
 
     def _notify(self, obs: NodeObservation) -> None:
         for callback in self._listeners:
@@ -586,9 +725,10 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         """One background sampling tick calling internal observers directly (no audit spam)."""
         now = time.time()
         mono_now = time.monotonic()
-        obs, revisions_update = await asyncio.gather(
+        obs, revisions_update, _ = await asyncio.gather(
             asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
             self._load_revisions_doc(),
+            self._poll_forge_workers(),
         )
         remote_obs: dict[str, NodeObservation] = {}
         probed_fps: dict[str, str] = {}
@@ -729,6 +869,8 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         self._notify(obs)
         if matched_revisions:
             self._notify_revisions()
+        self._reconcile_forge_workers()
+        self._publish_forge_observations()
         self._start_sampler_if_enabled()
 
     @override
@@ -737,6 +879,13 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
 
     @override
     async def on_config_changed(self, previous: InventoryConfig) -> None:
+        if previous.forge_workers != self.config.forge_workers:
+            self._reconcile_forge_workers()
+        if (
+            previous.forge_workers != self.config.forge_workers
+            or previous.poll_interval_s != self.config.poll_interval_s
+        ):
+            self._publish_forge_observations()
         if previous.local_host_node_id != self.config.local_host_node_id:
             target_id = self.config.local_host_node_id
             obs = await asyncio.to_thread(observe_local_host, target_id)
@@ -811,7 +960,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         """Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots."""
         roots = [Path(raw).expanduser() for raw in self.config.forge_scan_roots]
         scan_warnings: list[str] = []
-        obs, found, revisions_update = await asyncio.gather(
+        obs, found, revisions_update, _ = await asyncio.gather(
             asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
             asyncio.to_thread(
                 discover_forge_projects,
@@ -820,6 +969,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 warnings=scan_warnings,
             ),
             self._load_revisions_doc(),
+            self._poll_forge_workers(),
         )
         probed_remote = False
         remote_obs: dict[str, NodeObservation] = {}

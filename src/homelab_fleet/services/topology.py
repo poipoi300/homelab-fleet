@@ -327,7 +327,9 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
         approval_token_hash: str | None = None,
         approval_plan_id: str | None = None,
         forbid_actor_norm: str | None = None,
+        on_committed: TopologyListener | None = None,
     ) -> TopologyGraph:
+        """Commit the draft, optionally marking the durable commit before notifying listeners."""
         await self.reload_from_db()
         draft = self.get_draft(draft_id)
         target_rev = expected_revision if expected_revision is not None else draft.base_revision
@@ -359,6 +361,8 @@ class TopologyService(Service[TopologyConfig, TopologyState]):
             raise ActionError(str(error), status=403) from error
         self._committed = next_graph
         self._drafts.pop(draft_id, None)
+        if on_committed is not None:
+            on_committed(next_graph)
         self.publish(TopologyChanged(revision=next_graph.revision, draft_id=draft_id))
         self._publish()
         return next_graph

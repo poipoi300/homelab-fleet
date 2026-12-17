@@ -96,9 +96,12 @@ class RuntimeSecretResolver:
             raise SecretResolutionError(f"{label} provider binary unavailable: {type(error).__name__}") from error
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self._timeout_s)
-        except TimeoutError as error:
-            proc.kill()
+        except (TimeoutError, asyncio.CancelledError) as error:
+            if proc.returncode is None:
+                proc.kill()
             await proc.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise SecretResolutionError(f"{label} secret lookup timed out after {self._timeout_s:.1f}s") from error
         if proc.returncode != 0:
             err_hint = scrub_secrets_in_text(stderr.decode("utf-8", "replace").strip())[:160]

@@ -32,7 +32,7 @@ from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.protocol import host_identity_matches
 from homelab_fleet.drivers.service_contract import systemd_user_bus_available
-from homelab_fleet.services.inventory import InventoryService
+from homelab_fleet.services.inventory import ForgeInventory, InventoryService
 from homelab_fleet.services.planner import PlannerService
 from homelab_fleet.services.profiles import ProfilesService
 from homelab_fleet.services.topology import TopologyService
@@ -131,6 +131,7 @@ class DashboardState(BaseModel):
     categories: list[str] = Field(default_factory=list)
     online_count: int = 0
     total_count: int = 0
+    forge: ForgeInventory = Field(default_factory=ForgeInventory)
 
 
 class ToggleServiceInput(BaseModel):
@@ -184,6 +185,10 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         if inventory is not None:
             inventory.listen(self._on_observation)
             inventory.listen_revisions(self._on_revisions_changed)
+            inventory.listen_forge(self._on_forge_changed)
+
+    def _on_forge_changed(self, forge: ForgeInventory) -> None:
+        self.set_state(self.state.model_copy(update={"forge": forge}))
 
     def _local_host_id(self) -> str | None:
         return self._inventory.config.local_host_node_id if self._inventory is not None else None
@@ -594,6 +599,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 categories=categories,
                 online_count=sum(1 for card in cards if card.status == "online"),
                 total_count=len(cards),
+                forge=self.state.forge,
             )
         )
 
