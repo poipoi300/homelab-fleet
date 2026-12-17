@@ -662,8 +662,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                     await asyncio.wait({task})
         return task.result()
 
-    async def _record_audit_best_effort(self, *, outcome: str, summary: str) -> None:
-        """Write a `planner.apply` audit row on a non-`Exception` exit; never mask cancellation on DB failure."""
+    async def _record_audit_best_effort(self, *, outcome: str, summary: str, action: str = "planner.apply") -> None:
+        """Write an audit row on a non-`Exception` exit; never mask cancellation on DB failure."""
         inv = current_invocation()
         actor = inv.actor.strip() if inv is not None and inv.actor.strip() else "local"
         channel = inv.channel if inv is not None else "api"
@@ -673,12 +673,12 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 actor=actor,
                 channel=channel,
                 tier=tier,
-                action="planner.apply",
+                action=action,
                 summary=scrub_secrets_in_text(summary),
                 outcome=outcome,
             )
         except Exception:
-            self.runtime.log.exception("failed to record planner.apply audit entry after cancellation")
+            self.runtime.log.exception("failed to record %s audit entry after cancellation", action)
 
     async def _abort_live_run_shielded(
         self,
@@ -751,7 +751,7 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             raise
 
     @staticmethod
-    def _format_commit_error(error: Exception | None) -> str:
+    def _format_commit_error(error: BaseException | None) -> str:
         if error is None:
             return "cancelled"
         raw = error.message if isinstance(error, ActionError) else (str(error) or type(error).__name__)
@@ -1398,6 +1398,15 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 actor="dead-man-daemon",
             )
 
+    @staticmethod
+    async def _disarm_timer(pending: _PendingDeadManRun) -> None:
+        timer_task = pending.timer_task
+        if timer_task is None or timer_task is asyncio.current_task():
+            return
+        timer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await timer_task
+
     async def _finalize_rollback_locked(
         self,
         pending: _PendingDeadManRun,
@@ -1405,12 +1414,10 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         reason: str,
         actor: str,
         label: str = "rollback",
+        audit_best_effort: bool = False,
     ) -> tuple[ExecutionRun, str | None]:
         """Roll back an armed run and record it; return the run and the note naming nodes left changed, if any."""
-        if pending.timer_task is not None and pending.timer_task is not asyncio.current_task():
-            pending.timer_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await pending.timer_task
+        await self._disarm_timer(pending)
         rollback_outcomes = await self._rollback_executed_steps(
             pending.executed_pairs,
             pending.before_graph,
@@ -1438,18 +1445,23 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
         self._publish_state(last_plan=self.state.last_plan)
         if not unrestored:
             self.publish(PlanRolledBack(run_id=finished.run_id, plan_id=finished.plan_id, reason=full_reason))
-        await self.runtime.record_audit(
-            actor=actor,
-            channel="system" if actor == "dead-man-daemon" else "api",
-            tier="full_operator",
-            action="planner.rollback-run",
-            summary=(
-                f"Run {finished.run_id} ({finished.plan_id}) was not fully rolled back: {full_reason}"
-                if unrestored
-                else f"Rolled back run {finished.run_id} ({finished.plan_id}): {full_reason}"
-            ),
-            outcome="error:rollback_failed" if unrestored else "rolled_back",
-        )
+        try:
+            await self.runtime.record_audit(
+                actor=actor,
+                channel="system" if actor == "dead-man-daemon" else "api",
+                tier="full_operator",
+                action="planner.rollback-run",
+                summary=(
+                    f"Run {finished.run_id} ({finished.plan_id}) was not fully rolled back: {full_reason}"
+                    if unrestored
+                    else f"Rolled back run {finished.run_id} ({finished.plan_id}): {full_reason}"
+                ),
+                outcome="error:rollback_failed" if unrestored else "rolled_back",
+            )
+        except Exception as error:
+            if not audit_best_effort:
+                raise
+            self.runtime.log.warning("failed to record planner.rollback-run audit entry: %s", type(error).__name__)
         return finished, unrestored
 
     @action(title="Run preflight plan", query=True, min_tier="read_only")
@@ -1922,63 +1934,90 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             pending = self._pending_dead_man
             if pending is None or pending.run.run_id != request.run_id:
                 raise ActionError(f"no armed dead-man run matching {request.run_id!r}", status=404)
-            if pending.timer_task is not None:
-                pending.timer_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await pending.timer_task
-            try:
-                committed = await self._topology.commit_draft(
-                    pending.draft.draft_id,
-                    expected_revision=pending.plan.committed_revision,
-                    expected_graph=pending.commit_graph,
-                    expected_topology_hash=pending.plan.topology_hash,
-                    expected_profile_version=pending.profile_version,
-                    approval_token_hash=pending.token_hash,
-                    approval_plan_id=pending.plan.plan_id,
-                    forbid_actor_norm=pending.forbid_actor_norm,
-                )
-            except ActionError as error:
-                _finished, unrestored = await self._finalize_rollback_locked(
-                    pending,
-                    reason=f"commit failed during confirmation: {scrub_secrets_in_text(error.message)}",
-                    actor="dead-man-daemon",
-                    label="compensating rollback",
-                )
-                if unrestored:
-                    raise ActionError(f"{error.message}; {unrestored}", status=error.status) from error
-                raise
-            confirmed_at = time.time()
-            done_status = pending.done_status
-            released = await self._release_rollbacks(pending.executed_pairs, pending.driver_ctx)
-            completed = pending.run.model_copy(
-                update={
-                    "step_results": [*pending.run.step_results, *released],
-                    "status": done_status,
-                    "finished_at": confirmed_at,
-                    "dead_man_confirmed_at": confirmed_at,
-                }
-            )
-            self._pending_dead_man = None
-            self._active_run = None
-            self._applied_count += 1
-            self._recent_runs.append(completed)
-            self._publish_state(last_plan=None)
-            self.publish(
-                PlanApplied(
+            await anyio.lowlevel.checkpoint_if_cancelled()
+
+            committed_revision: int | None = None
+
+            def mark_committed(graph: TopologyGraph) -> None:
+                nonlocal committed_revision
+                committed_revision = graph.revision
+
+            async def _commit_and_finalize() -> ApplyResult:
+                # Keep the watchdog armed until commit resolves. The caller holds the apply lock throughout.
+                released: list[StepOutcome] = []
+                try:
+                    committed = await self._topology.commit_draft(
+                        pending.draft.draft_id,
+                        expected_revision=pending.plan.committed_revision,
+                        expected_graph=pending.commit_graph,
+                        expected_topology_hash=pending.plan.topology_hash,
+                        expected_profile_version=pending.profile_version,
+                        approval_token_hash=pending.token_hash,
+                        approval_plan_id=pending.plan.plan_id,
+                        forbid_actor_norm=pending.forbid_actor_norm,
+                        on_committed=mark_committed,
+                    )
+                except BaseException as error:
+                    if committed_revision is None:
+                        _finished, unrestored = await self._finalize_rollback_locked(
+                            pending,
+                            reason=f"commit failed during confirmation: {self._format_commit_error(error)}",
+                            actor="dead-man-daemon",
+                            label="compensating rollback",
+                            audit_best_effort=True,
+                        )
+                        if unrestored and isinstance(error, ActionError):
+                            raise ActionError(f"{error.message}; {unrestored}", status=error.status) from error
+                    raise
+                finally:
+                    if committed_revision is not None:
+                        self._pending_dead_man = None
+                        try:
+                            await self._disarm_timer(pending)
+                            released = await self._release_rollbacks(pending.executed_pairs, pending.driver_ctx)
+                        finally:
+                            self._record_confirmation(pending, committed_revision, released)
+                return ApplyResult(
                     plan_id=pending.plan.plan_id,
-                    revision=committed.revision,
-                    steps=len(completed.step_results),
+                    new_revision=committed.revision,
+                    executed_steps=len(pending.run.step_results) + len(released),
+                    highest_risk=pending.plan.highest_risk,
+                    execution_mode="live_driver_apply",
+                    run_id=pending.run.run_id,
+                    status=pending.done_status,
                 )
-            )
-            return ApplyResult(
-                plan_id=pending.plan.plan_id,
-                new_revision=committed.revision,
-                executed_steps=len(completed.step_results),
-                highest_risk=pending.plan.highest_risk,
-                execution_mode="live_driver_apply",
-                run_id=completed.run_id,
-                status=done_status,
-            )
+
+            try:
+                return await run_shielded(_commit_and_finalize())
+            except asyncio.CancelledError:
+                if committed_revision is not None:
+                    await run_shielded(
+                        self._record_audit_best_effort(
+                            action="planner.confirm-run",
+                            outcome="ok",
+                            summary=(
+                                f"Confirmed plan {pending.plan.plan_id} "
+                                f"(committed at rev {committed_revision} before cancellation)"
+                            ),
+                        )
+                    )
+                raise
+
+    def _record_confirmation(self, pending: _PendingDeadManRun, revision: int, released: list[StepOutcome]) -> None:
+        confirmed_at = time.time()
+        completed = pending.run.model_copy(
+            update={
+                "step_results": [*pending.run.step_results, *released],
+                "status": pending.done_status,
+                "finished_at": confirmed_at,
+                "dead_man_confirmed_at": confirmed_at,
+            }
+        )
+        self._active_run = None
+        self._applied_count += 1
+        self._recent_runs.append(completed)
+        self._publish_state(last_plan=None)
+        self.publish(PlanApplied(plan_id=pending.plan.plan_id, revision=revision, steps=len(completed.step_results)))
 
     @action(
         title="Roll back armed dead-man run",
