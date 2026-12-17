@@ -1070,7 +1070,15 @@ class CaddyDriver:
                 replace_snippet(path, snippet)
                 touched[path] = priors[path]
             adapted = await adapt_caddyfile(client, base, cfg.caddyfile_path)
-            check_adapted(adapted, expected_route_ids, render_id, cfg.caddyfile_path, cfg.caddyfile_snippet_path)
+            check_adapted(
+                adapted,
+                expected_route_ids,
+                render_id,
+                cfg.caddyfile_path,
+                cfg.caddyfile_snippet_path,
+                http_port=cfg.http_port,
+                https_port=cfg.https_port,
+            )
             if not _same_config(_admin_settings(adapted), _admin_settings(running)):
                 # A moved or reconfigured Admin API could leave the dead-man rollback unable to reach Caddy.
                 raise DriverError(

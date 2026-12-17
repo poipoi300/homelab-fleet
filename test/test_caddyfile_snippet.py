@@ -59,6 +59,7 @@ from homelab_fleet.drivers.caddyfile import (
     replace_snippet,
     route_markers,
     shadowed_hosts,
+    split_bind_listeners,
 )
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
@@ -148,9 +149,20 @@ class _FakeCaddyHost:
         return lines
 
     def _adapt(self, caddyfile: Path) -> JsonValue:
-        sites: dict[int, dict[str, list[dict[str, JsonValue] | None]]] = {}
+        sites: dict[tuple[tuple[str, ...], int], dict[str, list[dict[str, JsonValue] | None]]] = {}
         keys: set[str] = set()
         lines = self._lines(caddyfile)
+        global_http_port: int | None = None
+        global_https_port: int | None = None
+        if lines and lines[0].strip() == "{":
+            for option in lines[1 : lines.index("}")]:
+                parts = option.strip().split()
+                if len(parts) == 2 and parts[0] == "http_port" and parts[1].isdigit():
+                    global_http_port = int(parts[1])
+                elif len(parts) == 2 and parts[0] == "https_port" and parts[1].isdigit():
+                    global_https_port = int(parts[1])
+        default_http = global_http_port or 80
+        default_https = global_https_port or 443
         for index, line in enumerate(lines):
             site = _SITE_RE.match(line)
             if site is None:
@@ -161,15 +173,21 @@ class _FakeCaddyHost:
             body = lines[index + 1 : lines.index("}", index)]
             marker = next((found.group(1) for text in body if (found := _MARKER_RE.search(text))), None)
             render = next((found.group(1) for text in body if (found := _RENDER_RE.search(text))), None)
+            binds: list[str] = []
+            for text in body:
+                stripped = text.strip()
+                if stripped.startswith("bind "):
+                    binds.extend(stripped.split()[1:])
+            bind_addrs = tuple(binds) if binds else ("",)
             marker_vars: dict[str, JsonValue] | None = None
             if marker is not None:
                 marker_vars = {"handler": "vars", "homelab_fleet_route": marker}
                 if render is not None:
                     marker_vars["homelab_fleet_render"] = render
-            port = int(site.group(3) or (80 if site.group(1) == "http://" else 443))
-            sites.setdefault(port, {}).setdefault(site.group(2), []).append(marker_vars)
+            port = int(site.group(3) or (default_http if site.group(1) == "http://" else default_https))
+            sites.setdefault((bind_addrs, port), {}).setdefault(site.group(2), []).append(marker_vars)
         servers: dict[str, JsonValue] = {}
-        for port, hosts in sorted(sites.items()):
+        for (bind_addrs, port), hosts in sorted(sites.items()):
             routes: list[JsonValue] = []
             for host, markers in hosts.items():
                 handle: list[JsonValue] = [
@@ -180,8 +198,15 @@ class _FakeCaddyHost:
                     for m in markers
                 ]
                 routes.append({"match": [{"host": [host]}], "handle": handle, "terminal": True})
-            servers[f"srv{port}"] = {"listen": [f":{port}"], "routes": routes}
-        return {"apps": {"http": {"servers": servers}}}
+            server_name = f"srv{port}" if bind_addrs == ("",) else f"srv{port}_{'_'.join(bind_addrs)}"
+            listen: list[JsonValue] = [f"{addr}:{port}" for addr in bind_addrs]
+            servers[server_name] = {"listen": listen, "routes": routes}
+        http_app: dict[str, JsonValue] = {"servers": servers}
+        if global_http_port is not None:
+            http_app["http_port"] = global_http_port
+        if global_https_port is not None:
+            http_app["https_port"] = global_https_port
+        return {"apps": {"http": http_app}}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/adapt":
@@ -679,6 +704,18 @@ def _refuse_load(caddy: _FakeCaddyHost, _caddyfile: Path) -> None:
     caddy.write_status = 500
 
 
+def _bind_split_site(_caddy: _FakeCaddyHost, caddyfile: Path) -> None:
+    caddyfile.write_text(caddyfile.read_text() + "\nhttp://other.box:80 {\n\tbind 127.0.0.2\n\trespond 200\n}\n")
+
+
+def _http_port_mismatch(_caddy: _FakeCaddyHost, caddyfile: Path) -> None:
+    caddyfile.write_text(caddyfile.read_text().replace("{\n", "{\n\thttp_port 8080\n", 1))
+
+
+def _https_port_mismatch(_caddy: _FakeCaddyHost, caddyfile: Path) -> None:
+    caddyfile.write_text(caddyfile.read_text().replace("{\n", "{\n\thttps_port 8443\n", 1))
+
+
 @POSIX_ONLY
 @pytest.mark.parametrize(
     ("mutate", "error"),
@@ -686,6 +723,9 @@ def _refuse_load(caddy: _FakeCaddyHost, _caddyfile: Path) -> None:
         (_fail_adapt, "could not adapt"),
         (_duplicate_site, "ambiguous site definition"),
         (_shadowing_site, "also serves vault.box"),
+        (_bind_split_site, "splits listeners on a snippet port"),
+        (_http_port_mismatch, "http_port is 8080"),
+        (_https_port_mismatch, "https_port is 8443"),
         (_drop_import, "does not import"),
         (_refuse_load, "HTTP 500"),
     ],
@@ -699,13 +739,42 @@ async def test_refused_changes_restore_the_previous_snippet_and_running_config(
     caddy = _FakeCaddyHost()
     running = copy.deepcopy(caddy.config)
     mutate(caddy, caddyfile)
+    driver = CaddyDriver()
+    step = _step()
 
     with pytest.raises(DriverError, match=error) as failed:
-        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+        await driver.apply_step(step, graph, graph, caddy.context())
 
     assert not isinstance(failed.value, DriverRecoveryError)
     assert snippet.read_text() == _OLD_SNIPPET and (snippet.stat().st_mode & 0o777) == 0o640
-    assert caddy.config == running
+    assert caddy.config == running and caddy.loads == []
+    assert not driver.holds_rollback(step)
+
+
+@POSIX_ONLY
+async def test_custom_node_ports_refuse_default_caddyfile_and_apply_matching_caddyfile(tmp_path: Path) -> None:
+    """`CaddyDriver` passes the node's `http_port`/`https_port` to `check_adapted` on non-default ports."""
+    snippet, caddyfile, graph = _host(tmp_path)
+    snippet.write_text(_OLD_SNIPPET)
+    snippet.chmod(0o640)
+    caddy_node = graph.node_map()["caddy-1"]
+    assert isinstance(caddy_node.config, CaddyProxyConfig)
+    custom_cfg = caddy_node.config.model_copy(update={"http_port": 8080, "https_port": 8443})
+    custom_graph = _with_node(graph, caddy_node.model_copy(update={"config": custom_cfg}))
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+    step = _step()
+
+    with pytest.raises(DriverError, match=r"http_port is 80 \(node has 8080\); https_port is 443 \(node has 8443\)"):
+        await driver.apply_step(step, graph, custom_graph, caddy.context())
+
+    assert snippet.read_text() == _OLD_SNIPPET and (snippet.stat().st_mode & 0o777) == 0o640
+    assert caddy.config == running and caddy.loads == [] and not driver.holds_rollback(step)
+
+    caddyfile.write_text(caddyfile.read_text().replace("{\n", "{\n\thttp_port 8080\n\thttps_port 8443\n", 1))
+    outcome = await driver.apply_step(step, graph, custom_graph, caddy.context())
+    assert outcome.status == "ok" and caddy.loads == [{"http-fleet-box", "http-sillytavern", "http-vault"}]
 
 
 @POSIX_ONLY
@@ -1622,6 +1691,7 @@ _RECORDED_ROUTES = (
 _NOT_WRITTEN = "not the ones just written"
 _APP_SERVED_TWICE = (["app.homelab.example"], "also serves app.homelab.example")
 _BOX_SERVED_TWICE = (["vault.box"], "also serves vault.box")
+_SPLIT_LISTENERS: tuple[list[str], str] = ([], "splits listeners on a snippet port")
 # case -> (hand-written site added to the Caddyfile, what it imports, snippet hosts served twice, check_adapted error).
 # Imports: "snippet" (fleet.d/ holding the snippet just rendered), "none", "plus_other" (fleet.d/ also holding another
 # homelab-fleet render), "stale_copy" (another directory holding an older render of the same routes).
@@ -1633,6 +1703,10 @@ _ADAPT_CASES: dict[str, tuple[str, str, list[str], str | None]] = {
     "bare_http_host": ("http://vault.box {\n\trespond 200\n}\n", "snippet", *_BOX_SERVED_TWICE),
     "bare_https_host": ("app.homelab.example {\n\trespond 200\n}\n", "snippet", *_APP_SERVED_TWICE),
     "bind_pinned": ("http://vault.box:80 {\n\tbind 127.0.0.2\n\trespond 200\n}\n", "snippet", *_BOX_SERVED_TWICE),
+    "bind_split": ("http://other.box:80 {\n\tbind 127.0.0.2\n\trespond 200\n}\n", "snippet", *_SPLIT_LISTENERS),
+    "bind_split_wildcard": ("http://other.box:80 {\n\tbind 0.0.0.0\n\trespond 200\n}\n", "snippet", *_SPLIT_LISTENERS),
+    "http_port_mismatch": ("http://vault.box {\n\trespond 200\n}\n", "snippet", [], "http_port is 8080"),
+    "https_port_mismatch": ("app.homelab.example {\n\trespond 200\n}\n", "snippet", [], "https_port is 8443"),
     "uppercase": ("http://VAULT.box {\n\trespond 200\n}\n", "snippet", *_BOX_SERVED_TWICE),
     "wildcard": ("*.homelab.example {\n\trespond 200\n}\n", "snippet", [], None),
     "wildcard_naming_the_host": (
@@ -1651,6 +1725,10 @@ _ADAPT_CASES: dict[str, tuple[str, str, list[str], str | None]] = {
         "snippet",
         *_BOX_SERVED_TWICE,
     ),
+}
+_ADAPT_GLOBAL_OPTIONS: dict[str, str] = {
+    "http_port_mismatch": "\thttp_port 8080\n",
+    "https_port_mismatch": "\thttps_port 8443\n",
 }
 
 
@@ -1675,7 +1753,9 @@ def _adapt_case_caddyfile(root: Path, case: str) -> Path:
         (imported / "homelab-fleet.caddy").write_text(stale_text)
     caddyfile = root / "Caddyfile"
     import_line = "" if imports == "none" else f"import {imported}/*.caddy\n"
-    caddyfile.write_text(_HAND_WRITTEN.replace("IMPORT_LINE\n", import_line) + edit)
+    global_extra = _ADAPT_GLOBAL_OPTIONS.get(case, "")
+    hand_written = _HAND_WRITTEN.replace("{\n", "{\n" + global_extra, 1) if global_extra else _HAND_WRITTEN
+    caddyfile.write_text(hand_written.replace("IMPORT_LINE\n", import_line) + edit)
     return caddyfile
 
 
@@ -1693,10 +1773,183 @@ def test_import_and_shadow_checks_on_real_caddy_adapter_output(case: str) -> Non
 
     assert shadowed_hosts(adapted) == shadowed
     if error is None:
-        check_adapted(adapted, route_ids, _recorded_render().render_id, *paths)
+        check_adapted(adapted, route_ids, _recorded_render().render_id, *paths, http_port=80, https_port=443)
     else:
         with pytest.raises(DriverError, match=error):
-            check_adapted(adapted, route_ids, _recorded_render().render_id, *paths)
+            check_adapted(adapted, route_ids, _recorded_render().render_id, *paths, http_port=80, https_port=443)
+
+
+@pytest.mark.parametrize(
+    ("case", "http_port", "https_port"),
+    [("http_port_mismatch", 8080, 443), ("https_port_mismatch", 80, 8443)],
+)
+def test_recorded_port_mismatch_fixtures_pass_when_node_ports_match(case: str, http_port: int, https_port: int) -> None:
+    adapted: JsonValue = json.loads(_ADAPT_RECORDING.read_text())["adapted"][case]
+    route_ids = {route.edge_id for route in _RECORDED_ROUTES}
+    check_adapted(
+        adapted,
+        route_ids,
+        _recorded_render().render_id,
+        "/etc/caddy/Caddyfile",
+        "/srv/fleet.d/homelab-fleet.caddy",
+        http_port=http_port,
+        https_port=https_port,
+    )
+
+
+def test_split_bind_listeners_and_port_check_edge_cases() -> None:
+    ours: JsonValue = {
+        "handler": "subroute",
+        "routes": [{"handle": [{"handler": "vars", "homelab_fleet_route": "r1", "homelab_fleet_render": "rid"}]}],
+    }
+    theirs: JsonValue = {"handler": "subroute", "routes": [{"handle": [{"handler": "static_response"}]}]}
+
+    def doc(
+        servers: dict[str, JsonValue], *, http_port: JsonValue = None, https_port: JsonValue = None
+    ) -> dict[str, JsonValue]:
+        http: dict[str, JsonValue] = {"servers": servers}
+        if http_port is not None:
+            http["http_port"] = http_port
+        if https_port is not None:
+            http["https_port"] = https_port
+        return {"apps": {"http": http}}
+
+    # Wildcard forms vs specific addresses (both directions), wildcard vs wildcard, overlapping specific binds, ranges.
+    conflict_pairs: list[tuple[list[JsonValue], list[JsonValue]]] = [
+        ([":80"], ["127.0.0.2:80"]),
+        (["127.0.0.1:80"], ["0.0.0.0:80"]),
+        ([":80"], ["[::1]:80"]),
+        (["[::]:80"], ["[::%eth0]:80"]),
+        (["tcp6/[::%lo]:80"], ["tcp6/[::1]:80"]),
+        (["*:80"], ["localhost:80"]),
+        (["tcp4/0.0.0.0:80"], ["127.0.0.2:80"]),
+        (["tcp6/[::]:80"], ["[::1]:80"]),
+        (["[::ffff:0.0.0.0]:80"], ["127.0.0.2:80"]),
+        ([":80"], ["0.0.0.0:80"]),
+        (["192.168.2.2:80", "10.0.0.1:80"], ["192.168.2.2:80"]),
+        (["tcp4/127.0.0.1:80"], ["[::ffff:127.0.0.1]:80"]),
+        (["LOCALHOST:80"], ["localhost:80"]),
+        ([":80-81"], ["127.0.0.2:81"]),
+    ]
+    for s_listen, o_listen in conflict_pairs:
+        assert split_bind_listeners(
+            doc({"s": {"listen": s_listen, "routes": [_route("a.box", ours)]}, "o": {"listen": o_listen}})
+        ), (s_listen, o_listen)
+
+    # Disjoint specific binds, different ports, non-port sockets, and malformed listen entries do not conflict.
+    safe_pairs: list[tuple[list[JsonValue], list[JsonValue]]] = [
+        (["127.0.0.1:80"], ["127.0.0.2:80"]),
+        (["[fe80::1%eth0]:80"], ["[fe80::1%eth1]:80"]),
+        (["tcp4/0.0.0.0:80"], ["tcp6/[::1]:80"]),
+        (["tcp6/[::]:80"], ["127.0.0.2:80"]),
+        ([":80"], ["127.0.0.2:8081"]),
+        ([":80-81"], ["127.0.0.2:82"]),
+        ([":80"], ["unix//tmp/a:80.sock", "unix+0600//run/svc:80", "fd/3:80", "/bad:80"]),
+        ([":80"], ["[unclosed", "bad:0", "bad:70000", "bad:81-80", "bad:+80", "fe80::1:80", "noport"]),
+    ]
+    for s_listen, o_listen in safe_pairs:
+        assert (
+            split_bind_listeners(
+                doc(
+                    {
+                        "s": {"listen": s_listen, "routes": [_route("a.box", ours)]},
+                        "o": {"listen": o_listen, "routes": [_route("b.box", theirs)]},
+                        "bad_server": "ignored",
+                    }
+                )
+            )
+            == []
+        ), (s_listen, o_listen)
+
+    # Caddy drops the HTTP app and its port settings when there are no HTTP sites to serve.
+    paths = ("/etc/caddy/Caddyfile", "/srv/fleet.d/homelab-fleet.caddy")
+    check_adapted({}, set(), "rid", *paths, http_port=8080, https_port=8443)
+    check_adapted({"apps": {}}, set(), "rid", *paths, http_port=8080, https_port=8443)
+    valid = doc({"s": {"listen": [":80"], "routes": [_route("a.box", ours)]}}, http_port=0, https_port=443)
+    check_adapted(valid, {"r1"}, "rid", *paths, http_port=80, https_port=443)
+
+    bad_cases: list[tuple[JsonValue, set[str], str]] = [
+        ([], set(), "non-object config"),
+        ({"apps": []}, set(), "non-object apps"),
+        ({"apps": {"http": []}}, set(), "non-object apps.http"),
+        ({"handler": "vars", "homelab_fleet_route": "r1", "homelab_fleet_render": "rid"}, {"r1"}, "no apps.http"),
+        (
+            {"apps": {"other": {"handler": "vars", "homelab_fleet_route": "r1", "homelab_fleet_render": "rid"}}},
+            {"r1"},
+            "no apps.http",
+        ),
+        (
+            doc({"s": {"listen": [":80"], "routes": [_route("a.box", ours)]}}, http_port=True),
+            {"r1"},
+            "invalid apps.http.http_port",
+        ),
+        (
+            doc({"s": {"listen": [":80"], "routes": [_route("a.box", ours)]}}, https_port="443"),
+            {"r1"},
+            "invalid apps.http.https_port",
+        ),
+    ]
+    for bad_doc, route_ids, match in bad_cases:
+        with pytest.raises(DriverError, match=match):
+            check_adapted(bad_doc, route_ids, "rid", *paths, http_port=80, https_port=443)
+
+
+@REAL_CADDY
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        ("bind-split", "splits listeners on a snippet port"),
+        ("caddyfile-http-port", "http_port is"),
+        ("node-https-port", "https_port is"),
+    ],
+)
+async def test_real_caddy_refuses_bind_split_and_port_mismatch_and_restores_snippet(
+    real_caddy: _RealCaddy, tmp_path: Path, kind: str, error: str
+) -> None:
+    """Real Caddy v2.11.9 `POST /adapt` output for bind-split and port mismatches is refused before any load."""
+    snippet, caddyfile, graph = _host(tmp_path / "host", real=real_caddy)
+    old = _old_real_snippet(real_caddy)
+    snippet.write_text(old)
+    snippet.chmod(0o640)
+    real_caddy.start(caddyfile)
+    booted = real_caddy.config
+
+    if kind == "bind-split":
+        # `_RealCaddy` sets `default_bind 127.0.0.1`; `bind 0.0.0.0` splits port `http_port` onto a wildcard server.
+        caddyfile.write_text(
+            caddyfile.read_text() + f"\nhttp://other.box:{real_caddy.http_port} {{\n\tbind 0.0.0.0\n\trespond 200\n}}\n"
+        )
+    elif kind == "caddyfile-http-port":
+        other_port = _free_port()
+        caddyfile.write_text(
+            caddyfile.read_text().replace(f"http_port {real_caddy.http_port}", f"http_port {other_port}", 1)
+        )
+    else:
+        caddy_node = graph.node_map()["caddy-1"]
+        assert isinstance(caddy_node.config, CaddyProxyConfig)
+        mismatched = caddy_node.config.model_copy(update={"https_port": _free_port()})
+        graph = _with_node(graph, caddy_node.model_copy(update={"config": mismatched}))
+
+    async def forbid_config_load(request: httpx.Request) -> None:
+        if request.method == "POST" and request.url.path == "/config/":
+            raise AssertionError("refused apply must never POST /config/ to Caddy")
+
+    guarded_ctx = DriverContext(
+        http_client_factory=lambda timeout_s, verify: httpx.AsyncClient(
+            timeout=timeout_s, verify=verify, event_hooks={"request": [forbid_config_load]}
+        ),
+        local_host_node_id="brain-1",
+        observed_hostname="brain-1",
+    )
+    driver = CaddyDriver()
+    step = _step()
+
+    with pytest.raises(DriverError, match=error) as failed:
+        await driver.apply_step(step, graph, graph, guarded_ctx)
+
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert snippet.read_text() == old and (snippet.stat().st_mode & 0o777) == 0o640
+    assert real_caddy.config == booted and not driver.holds_rollback(step)
 
 
 @REAL_CADDY
