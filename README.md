@@ -46,6 +46,23 @@ uv run homelab-fleet mcp --tier plan_only                    # Start MCP stdio s
 uv run homelab-fleet openapi --output web/openapi.json
 ```
 
+### Forge worker snapshots
+
+The Inventory config accepts an optional `forge_workers` map keyed by stable worker ID. Each entry has a `base_url` for the HTTPS origin serving Forge Dashboard's isolated snapshot endpoint and a `bearer_token` SecretRef. For example, the following is the `forge_workers` field of a config submitted to `PUT /api/services/inventory/config`.
+
+```json
+{
+  "forge_workers": {
+    "worker-synth": {
+      "base_url": "https://forge-worker.example.test",
+      "bearer_token": { "provider": "env", "ref": "FORGE_WORKER_TOKEN" }
+    }
+  }
+}
+```
+
+Inventory scans and the background sampler fetch complete v1 snapshots. The running server keeps the last successful observation in memory and shows it as stale after a failed poll or two sampling intervals. The worker ID and Forge project ID identify a checkout. The snapshot contract omits checkout paths. Observed projects appear in Inventory state and on Dashboard without changing topology or draft contents.
+
 ## Verify
 
 | Task | Command |
