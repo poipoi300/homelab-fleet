@@ -1,4 +1,5 @@
-"""Cancelling a task mid-statement propagates and leaves SQLite clean and current, so `Runtime.stop()` finishes."""
+"""An interrupted statement, cancelled or failed, leaves SQLite clean and current, and `Runtime.stop()` finishes
+even when a background loop swallows or converts its cancellation."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import pytest
 from homelab_fleet.core.db import Database
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.server import build_runtime
+from homelab_fleet.services.inventory import InventoryService
 from homelab_fleet.services.topology import CreateDraftInput, TopologyService
 
 
@@ -255,5 +257,85 @@ async def test_runtime_stop_during_watcher_snapshot_commit_finishes(
         stopping.result()
     finally:
         await other.stop()
+        if stopping is None:
+            await rt.stop()
+
+
+async def test_runtime_stop_finishes_when_a_reload_turns_cancellation_into_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = DataPaths(tmp_path / "shared")
+    rt = build_runtime(paths)
+    other = build_runtime(paths)
+    await rt.start()
+    await other.start()
+    stopping: asyncio.Task[None] | None = None
+    try:
+        topology = rt.services["topology"]
+        other_topology = other.services["topology"]
+        assert isinstance(topology, TopologyService)
+        assert isinstance(other_topology, TopologyService)
+        reloading = asyncio.Event()
+        converted = False
+
+        async def _reload_that_fails_when_cancelled() -> None:
+            # Convert only the first cancellation, so a regression fails the assertion below instead of also
+            # hanging the event loop teardown that cancels the watcher again.
+            nonlocal converted
+            if converted:
+                return
+            reloading.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                converted = True
+                raise RuntimeError("cleanup failed while cancelling") from None
+
+        monkeypatch.setattr(topology, "reload_from_db", _reload_that_fails_when_cancelled)
+        await other_topology.create_draft(CreateDraftInput(draft_id="external", title="External"))
+        await asyncio.wait_for(reloading.wait(), timeout=10)
+
+        stopping = asyncio.create_task(rt.stop())
+        done, _pending = await asyncio.wait({stopping}, timeout=10)
+        assert stopping in done, "Runtime.stop() must finish even when a reload converts its cancellation"
+        stopping.result()
+    finally:
+        await other.stop()
+        if stopping is None:
+            await rt.stop()
+
+
+async def test_runtime_stop_finishes_when_a_sample_turns_cancellation_into_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = build_runtime(DataPaths(tmp_path / "sampler"), enable_background_sampler=True)
+    inventory = rt.services["inventory"]
+    assert isinstance(inventory, InventoryService)
+    sampling = asyncio.Event()
+    converted = False
+
+    async def _sample_that_fails_when_cancelled() -> None:
+        nonlocal converted
+        if converted:
+            return
+        sampling.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            converted = True
+            raise RuntimeError("cleanup failed while cancelling") from None
+
+    monkeypatch.setattr(inventory, "_sample_once", _sample_that_fails_when_cancelled)
+    # Skip the 10 s minimum poll interval; the sampler rereads it every tick.
+    inventory.config = inventory.config.model_copy(update={"poll_interval_s": 0})
+    await rt.start()
+    stopping: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(sampling.wait(), timeout=10)
+        stopping = asyncio.create_task(rt.stop())
+        done, _pending = await asyncio.wait({stopping}, timeout=10)
+        assert stopping in done, "Runtime.stop() must finish even when a sample converts its cancellation"
+        stopping.result()
+    finally:
         if stopping is None:
             await rt.stop()

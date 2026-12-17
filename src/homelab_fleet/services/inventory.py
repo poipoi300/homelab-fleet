@@ -506,6 +506,8 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 self.runtime.log.exception("failed to prune metrics.sqlite")
 
     async def _sampler_loop(self) -> None:
+        task = asyncio.current_task()
+        assert task is not None
         try:
             while True:
                 await asyncio.sleep(float(self.config.poll_interval_s))
@@ -515,6 +517,9 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                     raise
                 except Exception:
                     self.runtime.log.exception("background telemetry sampling tick failed")
+                # A tick can swallow `stop()`'s cancellation or turn it into an error: return so `stop()` finishes.
+                if task.cancelling():
+                    return
         except asyncio.CancelledError:
             return
 
