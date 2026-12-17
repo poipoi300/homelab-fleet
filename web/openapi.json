@@ -5708,9 +5708,28 @@
             "title": "Host Label",
             "type": "string"
           },
+          "launch_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+            "title": "Launch Note"
+          },
           "launch_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Launch Url",
-            "type": "string",
             "x-ui": {
               "format": "url"
             }
@@ -5815,6 +5834,7 @@
           "category",
           "host_label",
           "launch_url",
+          "launch_note",
           "public_url",
           "port",
           "status",

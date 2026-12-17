@@ -3159,8 +3159,13 @@ export interface components {
             has_capabilities: boolean;
             /** Host Label */
             host_label: string;
+            /**
+             * Launch Note
+             * @description Why the card has no launch link, shown in its place when `launch_url` is null.
+             */
+            launch_note: string | null;
             /** Launch Url */
-            launch_url: string;
+            launch_url: string | null;
             /**
              * Lifecycle Policy
              * @default desired_state

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import TYPE_CHECKING, ClassVar, Literal, override
 
@@ -42,6 +43,20 @@ CardStatus = Literal["online", "offline", "degraded", "stopped", "starting", "st
 StatusSource = Literal["observed", "modeled"]
 
 
+def _is_loopback(host: str) -> bool:
+    """Whether `host` names the machine resolving it: `localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback."""
+    cleaned = host.strip().rstrip(".").lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _url_port(url: str, *, default: int | None = None) -> int:
     try:
         scheme, _host, port, _path, _query, _fragment = parse_http_url(url, "url")
@@ -63,7 +78,10 @@ class ServiceCard(BaseModel):
     title: str
     category: str
     host_label: str
-    launch_url: str = Field(json_schema_extra=ui(format="url"))
+    launch_url: str | None = Field(json_schema_extra=ui(format="url"))
+    launch_note: str | None = Field(
+        default=None, description="Why the card has no launch link, shown in its place when `launch_url` is null."
+    )
     public_url: str | None = Field(default=None, json_schema_extra=ui(format="url"))
     port: int | None = None
     status: CardStatus = Field(
@@ -160,6 +178,15 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     def _local_host_id(self) -> str | None:
         return self._inventory.config.local_host_node_id if self._inventory is not None else None
+
+    def _runs_on_control_plane_host(self, host_node_id: str, host: FleetNode | None) -> bool:
+        """Whether `host_node_id` is this control plane's own machine; live apply also needs the hostname to match."""
+        local_host_id = self._local_host_id()
+        if local_host_id is None or host_node_id != local_host_id:
+            return False
+        if self._planner is not None and self._planner.config.execution_mode == "live_driver_apply":
+            return host_identity_matches(host, self._observed_hostname())
+        return True
 
     def _observed_hostname(self) -> str | None:
         if self._inventory is not None and self._inventory.state.local_observation is not None:
@@ -312,9 +339,12 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         candidates.sort()
         return f"https://{candidates[0][2]}"
 
-    @staticmethod
-    def _prometheus_launch_url(node: FleetNode, graph: TopologyGraph) -> str:
-        """Prefer the Caddy hostname routed to Prometheus; otherwise its direct listen address."""
+    def _prometheus_launch(self, node: FleetNode, graph: TopologyGraph) -> tuple[str | None, str | None]:
+        """Return `(launch_url, launch_note)`: the Caddy route, else a listen address the viewer can reach.
+
+        A loopback listen address only works from Prometheus's own machine, so it is linked only when that machine
+        runs this control plane; otherwise the card carries no link and a note saying how to publish one.
+        """
         cfg = node.config
         assert isinstance(cfg, PrometheusServerConfig)
         routed = sorted(
@@ -323,13 +353,28 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             if edge.target_node == node.id and isinstance(edge.data, HttpUpstreamEdgeData)
         )
         if routed:
-            return f"https://{routed[0]}"
+            return f"https://{routed[0]}", None
+        host = graph.node_map().get(cfg.host_node_id)
+        host_name = host.label if host is not None else cfg.host_node_id
+        on_control_plane = self._runs_on_control_plane_host(cfg.host_node_id, host)
+        publish_hint = "Add an http_upstream route from Caddy to open it from here."
         host_ip = cfg.bind_host
         if host_ip in {"0.0.0.0", "::"}:
-            host = graph.node_map().get(cfg.host_node_id)
-            host_ip = (management_ip_of(host) if host is not None else None) or "127.0.0.1"
+            modeled_ip = management_ip_of(host) if host is not None else None
+            if modeled_ip is None and not on_control_plane:
+                return (
+                    None,
+                    f"Listens on all addresses on {host_name}, which has no modeled management IP. {publish_hint}",
+                )
+            host_ip = modeled_ip or "127.0.0.1"
+        if _is_loopback(host_ip) and not on_control_plane:
+            if cfg.host_node_id == self._local_host_id():
+                reason = "the observed hostname does not confirm this control plane runs there"
+            else:
+                reason = "which is not this control plane's host"
+            return None, f"Listens on loopback {host_ip} on {host_name}, {reason}. {publish_hint}"
         host_fmt = f"[{host_ip}]" if ":" in host_ip else host_ip
-        return f"http://{host_fmt}:{cfg.port}/"
+        return f"http://{host_fmt}:{cfg.port}/", None
 
     def _rebuild(self, graph: TopologyGraph) -> None:
         nodes = graph.node_map()
@@ -343,16 +388,14 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
             cfg = node.config
             if isinstance(cfg, AppServiceConfig):
                 host = nodes.get(cfg.host_node_id)
-                local_host_id = self._local_host_id()
-                is_local_host = local_host_id is not None and cfg.host_node_id == local_host_id
+                is_local_host = self._runs_on_control_plane_host(cfg.host_node_id, host)
                 if (
                     is_local_host
                     and self._planner is not None
                     and self._planner.config.execution_mode == "live_driver_apply"
+                    and (cfg.runtime == "systemd" or cfg.service_contract_id is not None)
                 ):
-                    is_local_host = host_identity_matches(host, self._observed_hostname())
-                    if is_local_host and (cfg.runtime == "systemd" or cfg.service_contract_id is not None):
-                        is_local_host = self._user_bus_ok()
+                    is_local_host = self._user_bus_ok()
                 status, source, drift = self._app_status(
                     node.id,
                     cfg.host_node_id,
@@ -506,13 +549,15 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                 status, source, _drift = self._app_status(
                     node.id, cfg.host_node_id, cfg.port, node.lifecycle, True, runtime="docker"
                 )
+                launch_url, launch_note = self._prometheus_launch(node, graph)
                 cards.append(
                     ServiceCard(
                         node_id=node.id,
                         title=node.label,
                         category="Monitoring",
                         host_label=host.label if host else cfg.host_node_id,
-                        launch_url=self._prometheus_launch_url(node, graph),
+                        launch_url=launch_url,
+                        launch_note=launch_note,
                         public_url=self._resolve_public_url(node, graph),
                         port=cfg.port,
                         status=status,
