@@ -230,12 +230,45 @@ class LiveNodeDriver(Protocol):
         snapshot: ApplySnapshot,
         before_graph: TopologyGraph,
         ctx: DriverContext,
-    ) -> StepOutcome: ...
+    ) -> StepOutcome:
+        """Undo a step using `snapshot` and any driver-held rollback record.
+
+        The planner also calls `rollback_step` for an in-flight step whose `apply_step` raised, returned
+        `StepOutcome(status="failed")`, or was cancelled when the driver implements `InFlightRollbackDriver` and
+        `holds_rollback(step)` returns `True`, passing the pre-apply snapshot (whose `payload` may be empty, e.g., on
+        creates or non-live `before_node`s). Because `rollback_step` receives `before_graph` (not `after_graph`),
+        drivers opting into in-flight rollback for creates, promotions, or target-path changes should capture any
+        target coordinates needed for undo in their rollback record.
+        """
+        ...
+
+
+@runtime_checkable
+class InFlightRollbackDriver(Protocol):
+    """Optional live-driver hook: report whether the current `apply_step` holds a rollback record.
+
+    Contract:
+    - `apply_step` MUST clear any prior record for `step.step_id` before its first `await` or validation failure,
+      because `step_id` is deterministic and repeats across runs.
+    - `apply_step` MUST store its rollback record before any live mutation `await` that may change the target, and
+      drop it only when the target definitively refused the write unchanged, on rollback success, or on
+      `release_rollback` (drivers that keep records until commit must also implement `RollbackReleasingDriver`,
+      which the planner invokes for committed `status="ok"` steps).
+    - `holds_rollback(step)` MUST be a fast, non-blocking, non-raising in-memory check returning `True` iff the
+      driver holds a rollback record from the *current* `apply_step` invocation indicating the node may have changed
+      and `rollback_step` can safely undo it (even when the pre-apply `ApplySnapshot.payload` is empty). Returning
+      `False` asserts that the current `apply_step` either made no live change or already restored the target in-step
+      (unless it raised `DriverRecoveryError`).
+    - If a driver returns `holds_rollback(step) == True` after raising `DriverRecoveryError`, its `rollback_step`
+      must not return `status="skipped"` unless the target is genuinely restored.
+    """
+
+    def holds_rollback(self, step: PlanStep) -> bool: ...
 
 
 @runtime_checkable
 class RollbackReleasingDriver(Protocol):
-    """Optional live-driver hook: drop on-disk rollback copies once the step's run has committed."""
+    """Optional live-driver hook: drop driver-held rollback records or on-disk copies once the run has committed."""
 
     async def release_rollback(self, step: PlanStep, ctx: DriverContext) -> None: ...
 

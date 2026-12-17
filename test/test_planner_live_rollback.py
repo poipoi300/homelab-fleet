@@ -4,24 +4,39 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.runtime import Runtime
 from homelab_fleet.core.service import ActionError
-from homelab_fleet.domain.planner import PlanStep
-from homelab_fleet.domain.topology import AppServiceConfig, FleetNode, NodeKind, PiholeDnsConfig, TopologyGraph
+from homelab_fleet.domain.planner import PlanStep, VerificationSpec
+from homelab_fleet.domain.topology import (
+    AppServiceConfig,
+    EthernetEdgeData,
+    FleetNode,
+    GatewayConfig,
+    HostsWorkloadEdgeData,
+    LinuxHostConfig,
+    NodeKind,
+    PiholeDnsConfig,
+    PrometheusServerConfig,
+    TopologyEdge,
+    TopologyGraph,
+    UniFiSwitchConfig,
+)
 from homelab_fleet.drivers.protocol import (
     ApplySnapshot,
     DriverContext,
     DriverError,
     DriverRecoveryError,
     LiveDriverRegistry,
+    LiveNodeDriver,
     StepOutcome,
 )
 from homelab_fleet.server import build_runtime
@@ -33,6 +48,8 @@ from homelab_fleet.services.planner import (
     PlannerService,
     RunRef,
     SimulateInput,
+    _classify_in_flight,
+    _InFlightDecision,
 )
 from homelab_fleet.services.topology import CreateDraftInput, TopologyService, UpsertNodeInput
 
@@ -334,3 +351,1314 @@ async def test_commit_conflict_names_the_node_its_compensating_undo_left_changed
         "commit conflict: simulated revision conflict; compensating rollback FAILED for forge-dashboard-app"
     )
     assert live.drain_rolled_back_events() == 0
+
+
+# ---------------------------------------------------------------------------
+# Issue #25: in-flight step rollback, cancellation shielding, and audit safety
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _BarrierDriver:
+    """Opt-in `InFlightRollbackDriver` + `RollbackReleasingDriver` with deterministic `asyncio.Event` gates."""
+
+    node_kinds: tuple[NodeKind, ...]
+    rollback_log: list[str] = field(default_factory=list)
+    rollback_attempts: list[str] = field(default_factory=list)
+    release_log: list[str] = field(default_factory=list)
+    rollback_snapshots: dict[str, ApplySnapshot] = field(default_factory=dict)
+    applied: list[str] = field(default_factory=list)
+    held_steps: set[str] = field(default_factory=set)
+    record_on_apply: set[str] = field(default_factory=set)
+    fail_apply: dict[str, type[DriverError]] = field(default_factory=dict)
+    return_failed: set[str] = field(default_factory=set)
+    fail_rollback: set[str] = field(default_factory=set)
+    skip_rollback: set[str] = field(default_factory=set)
+    snapshot_entered: dict[str, asyncio.Event] = field(default_factory=dict)
+    snapshot_gate: dict[str, asyncio.Event] = field(default_factory=dict)
+    apply_entered: dict[str, asyncio.Event] = field(default_factory=dict)
+    apply_gate: dict[str, asyncio.Event] = field(default_factory=dict)
+    rollback_entered: dict[str, asyncio.Event] = field(default_factory=dict)
+    rollback_gate: dict[str, asyncio.Event] = field(default_factory=dict)
+    release_entered: dict[str, asyncio.Event] = field(default_factory=dict)
+    release_gate: dict[str, asyncio.Event] = field(default_factory=dict)
+    timeline: list[str] | None = None
+    supports_apply: bool = True
+
+    def holds_rollback(self, step: PlanStep) -> bool:
+        return step.step_id in self.held_steps
+
+    async def observe(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> Any:
+        raise DriverError("not observed in these tests")
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        if node.id in self.snapshot_entered:
+            self.snapshot_entered[node.id].set()
+        if node.id in self.snapshot_gate:
+            await self.snapshot_gate[node.id].wait()
+        return ApplySnapshot(node_id=node.id, driver_kind=node.kind, payload={"marker": f"snap-{node.id}"})
+
+    async def apply_step(
+        self, step: PlanStep, _before: TopologyGraph, _after: TopologyGraph, _ctx: DriverContext
+    ) -> StepOutcome:
+        # Honor the `InFlightRollbackDriver` contract: clear any stale record before the first await.
+        self.held_steps.discard(step.step_id)
+        if step.node_id in self.record_on_apply:
+            self.held_steps.add(step.step_id)
+        if step.node_id in self.apply_entered:
+            self.apply_entered[step.node_id].set()
+        if step.node_id in self.apply_gate:
+            await self.apply_gate[step.node_id].wait()
+        if step.node_id in self.return_failed:
+            return StepOutcome(
+                step_id=step.step_id, node_id=step.node_id, status="failed", detail=f"returned fail on {step.node_id}"
+            )
+        error = self.fail_apply.get(step.node_id)
+        if error is not None:
+            raise error(f"injected failure on {step.node_id}")
+        self.applied.append(step.node_id)
+        return StepOutcome(step_id=step.step_id, node_id=step.node_id, status="ok", detail="applied")
+
+    async def rollback_step(
+        self, step: PlanStep, snapshot: ApplySnapshot, _before: TopologyGraph, _ctx: DriverContext
+    ) -> StepOutcome:
+        if snapshot.node_id in self.rollback_entered:
+            self.rollback_entered[snapshot.node_id].set()
+        if snapshot.node_id in self.rollback_gate:
+            await self.rollback_gate[snapshot.node_id].wait()
+        self.rollback_attempts.append(snapshot.node_id)
+        self.rollback_snapshots[snapshot.node_id] = snapshot
+        if snapshot.node_id in self.fail_rollback:
+            raise DriverError(f"cannot restore {snapshot.node_id}")
+        self.held_steps.discard(step.step_id)
+        if snapshot.node_id in self.skip_rollback:
+            return StepOutcome(step_id=step.step_id, node_id=snapshot.node_id, status="skipped", detail="unchanged")
+        self.rollback_log.append(snapshot.node_id)
+        if self.timeline is not None:
+            self.timeline.append(f"rb:{snapshot.node_id}")
+        return StepOutcome(step_id=step.step_id, node_id=snapshot.node_id, status="rolled_back", detail="restored")
+
+    async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
+        if step.node_id in self.release_entered:
+            self.release_entered[step.node_id].set()
+        if step.node_id in self.release_gate:
+            await self.release_gate[step.node_id].wait()
+        self.held_steps.discard(step.step_id)
+        self.release_log.append(step.node_id)
+
+
+async def _prepare_apply_input(planner: PlannerService, draft_id: str) -> ApplyPlanInput:
+    plan = await planner.simulate(SimulateInput(draft_id=draft_id))
+    assert not plan.blocked, plan.diagnostics
+    token: str | None = None
+    if plan.highest_risk in {"high", "control_plane_critical"}:
+        receipt = await planner.mint_approval(
+            MintApprovalInput(draft_id=draft_id, expected_topology_hash=plan.topology_hash)
+        )
+        token = receipt.approval_token
+    return ApplyPlanInput(draft_id=draft_id, expected_topology_hash=plan.topology_hash, approval_token=token)
+
+
+async def _apply_audits(rt: Runtime) -> list[tuple[str, str, str, str]]:
+    return [
+        (entry.actor, entry.channel, entry.outcome, entry.summary)
+        for entry in await rt.db.list_audit()
+        if entry.action == "planner.apply"
+    ]
+
+
+def _drain_events(queue: asyncio.Queue[EventEnvelope], event_type: str) -> int:
+    count = 0
+    while not queue.empty():
+        if queue.get_nowait().type == event_type:
+            count += 1
+    return count
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "holds", "error", "expected"),
+    [
+        (False, False, DriverError("x"), _InFlightDecision()),
+        (False, False, DriverRecoveryError("x"), _InFlightDecision(unrecovered_node="n1")),
+        (False, False, asyncio.CancelledError(), _InFlightDecision(unknown_cancelled_node="n1")),
+        (False, False, KeyboardInterrupt(), _InFlightDecision(unknown_cancelled_node="n1")),
+        (True, True, DriverError("x"), _InFlightDecision(rollback_in_flight=True)),
+        (True, True, DriverRecoveryError("x"), _InFlightDecision(rollback_in_flight=True)),
+        (True, True, asyncio.CancelledError(), _InFlightDecision(rollback_in_flight=True)),
+        (True, False, DriverError("x"), _InFlightDecision()),
+        (True, False, DriverRecoveryError("x"), _InFlightDecision(unrecovered_node="n1")),
+        (True, False, asyncio.CancelledError(), _InFlightDecision()),
+    ],
+)
+def test_classify_in_flight_truth_table(
+    opt_in: bool, holds: bool, error: BaseException, expected: _InFlightDecision
+) -> None:
+    step = PlanStep(
+        step_id="update-n1",
+        node_id="n1",
+        node_kind="pihole_dns",
+        driver="pihole_dns",
+        operation="update",
+        risk="medium",
+        summary="update n1",
+        verification=VerificationSpec(check_kind="dns_resolve", target="n1"),
+    )
+    snap = ApplySnapshot(node_id="n1", driver_kind="pihole_dns")
+    assert _classify_in_flight(None, error) == _InFlightDecision()
+    driver: LiveNodeDriver
+    if opt_in:
+        barrier = _BarrierDriver(("pihole_dns",))
+        if holds:
+            barrier.held_steps.add(step.step_id)
+        driver = barrier
+    else:
+        driver = _StubDriver("pihole_dns")
+    assert _classify_in_flight((step, snap, driver), error) == expected
+
+
+async def test_cancelled_apply_rolls_back_in_flight_step_first_then_prior_steps(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        record_on_apply={DNS},
+        apply_entered={DNS: asyncio.Event()},
+        apply_gate={DNS: asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "cancel-in-flight")
+        req = await _prepare_apply_input(planner, "cancel-in-flight")
+
+        async with rt.bus.subscribe() as events:
+            task = asyncio.create_task(
+                rt.invoke(
+                    "planner",
+                    "apply",
+                    req.model_dump(mode="json"),
+                    actor="alice",
+                    channel="api",
+                    tier="full_operator",
+                )
+            )
+            await dns.apply_entered[DNS].wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert rb_log == [DNS, APP]
+            assert dns.rollback_snapshots[DNS].payload == {"marker": f"snap-{DNS}"}
+            assert planner.state.active_run is None
+            run = planner.state.recent_runs[-1]
+            assert run.status == "rolled_back"
+            assert run.rollback_reason == "apply cancelled during step update-pihole-1"
+            assert _drain_events(events, "planner.rolled_back") == 1
+            audits = await _apply_audits(rt)
+            assert len(audits) == 1
+            assert audits[0][:3] == ("alice", "api", "rolled_back")
+    finally:
+        await rt.stop()
+
+
+async def test_repeated_cancellations_during_rollback_wait_until_cleanup_and_audit_finish(tmp_path: Path) -> None:
+    timeline: list[str] = []
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log, timeline=timeline)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        timeline=timeline,
+        record_on_apply={DNS},
+        apply_entered={DNS: asyncio.Event()},
+        apply_gate={DNS: asyncio.Event()},
+        rollback_entered={DNS: asyncio.Event()},
+        rollback_gate={DNS: asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        real_record_audit = rt.record_audit
+
+        async def tracked_audit(*args: Any, **kwargs: Any) -> Any:
+            result = await real_record_audit(*args, **kwargs)
+            timeline.append("audit")
+            return result
+
+        rt.record_audit = tracked_audit  # type: ignore[method-assign]
+        await _stage(topo, "multi-cancel")
+        req = await _prepare_apply_input(planner, "multi-cancel")
+
+        outer = asyncio.create_task(planner.apply(req))
+        outer.add_done_callback(lambda _t: timeline.append("outer_done"))
+
+        await dns.apply_entered[DNS].wait()
+        outer.cancel()
+        await dns.rollback_entered[DNS].wait()
+        for _ in range(2):
+            outer.cancel()
+            await asyncio.sleep(0)
+            assert not outer.done()
+
+        dns.rollback_gate[DNS].set()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+
+        assert timeline == [f"rb:{DNS}", f"rb:{APP}", "audit", "outer_done"]
+        assert len(planner.state.recent_runs) == 1
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        assert planner.state.active_run is None
+    finally:
+        await rt.stop()
+
+
+async def test_anyio_cancel_scope_cancellation_completes_without_busy_spin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wait_calls = 0
+    real_wait = asyncio.wait
+
+    async def counting_wait(*args: Any, **kwargs: Any) -> Any:
+        nonlocal wait_calls
+        wait_calls += 1
+        return await real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", counting_wait)
+
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        record_on_apply={DNS},
+        apply_entered={DNS: asyncio.Event()},
+        apply_gate={DNS: asyncio.Event()},
+        rollback_entered={DNS: asyncio.Event()},
+        rollback_gate={DNS: asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "anyio-cancel")
+        req = await _prepare_apply_input(planner, "anyio-cancel")
+
+        async def releaser() -> None:
+            await dns.rollback_entered[DNS].wait()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            dns.rollback_gate[DNS].set()
+
+        rel = asyncio.create_task(releaser())
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                lambda: rt.invoke(
+                    "planner",
+                    "apply",
+                    req.model_dump(mode="json"),
+                    actor="bob",
+                    channel="api",
+                    tier="full_operator",
+                )
+            )
+            await dns.apply_entered[DNS].wait()
+            tg.cancel_scope.cancel()
+        await rel
+
+        assert rb_log == [DNS, APP]
+        assert wait_calls == 1
+        assert planner.state.active_run is None
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][:3] == ("bob", "api", "rolled_back")
+    finally:
+        await rt.stop()
+
+
+async def test_failed_step_with_held_record_rolls_back_in_flight_before_prior_steps(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(("pihole_dns",), rollback_log=rb_log, record_on_apply={DNS}, fail_apply={DNS: DriverError})
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "in-flight-fail")
+        req = await _prepare_apply_input(planner, "in-flight-fail")
+
+        with pytest.raises(ActionError) as raised:
+            await rt.invoke("planner", "apply", req.model_dump(mode="json"), actor="op", channel="api")
+
+        assert raised.value.status == 502
+        assert "rolled back the in-flight step and 1 prior step(s)" in raised.value.message
+        assert rb_log == [DNS, APP]
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        # Non-cancelled failure must be audited exactly once (by Runtime.invoke).
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][2] == "error:502"
+    finally:
+        await rt.stop()
+
+
+async def test_first_step_failure_with_held_record_names_only_in_flight_step(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log, record_on_apply={APP}, fail_apply={APP: DriverError})
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "first-in-flight", dns=False)
+
+        with pytest.raises(ActionError) as raised:
+            await _apply(planner, "first-in-flight")
+
+        assert raised.value.status == 502
+        assert "rolled back the in-flight step:" in raised.value.message
+        assert "prior step" not in raised.value.message
+        assert rb_log == [APP]
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("trigger", ["error", "cancel"])
+async def test_in_flight_rollback_failure_still_rolls_back_prior_steps_and_fails_run(
+    tmp_path: Path, trigger: str
+) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        record_on_apply={DNS},
+        fail_rollback={DNS},
+        fail_apply={DNS: DriverError} if trigger == "error" else {},
+        apply_entered={DNS: asyncio.Event()} if trigger == "cancel" else {},
+        apply_gate={DNS: asyncio.Event()} if trigger == "cancel" else {},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "in-flight-rb-fail")
+        req = await _prepare_apply_input(planner, "in-flight-rb-fail")
+
+        async with rt.bus.subscribe() as events:
+            if trigger == "error":
+                with pytest.raises(ActionError, match=r"; rollback FAILED for pihole-1$"):
+                    await planner.apply(req)
+            else:
+                task = asyncio.create_task(planner.apply(req))
+                await dns.apply_entered[DNS].wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                audits = await _apply_audits(rt)
+                assert len(audits) == 1 and audits[0][2] == "error:rollback_failed"
+
+            assert rb_log == [APP]
+            run = planner.state.recent_runs[-1]
+            assert run.status == "failed"
+            assert (run.rollback_reason or "").endswith("; rollback FAILED for pihole-1")
+            assert _drain_events(events, "planner.rolled_back") == 0
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("trigger", ["error", "cancel"])
+async def test_opted_in_driver_without_held_record_skips_in_flight_rollback(tmp_path: Path, trigger: str) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        fail_apply={DNS: DriverError} if trigger == "error" else {},
+        apply_entered={DNS: asyncio.Event()} if trigger == "cancel" else {},
+        apply_gate={DNS: asyncio.Event()} if trigger == "cancel" else {},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "no-record")
+        req = await _prepare_apply_input(planner, "no-record")
+
+        if trigger == "error":
+            with pytest.raises(ActionError, match="rolled back 1 prior step"):
+                await planner.apply(req)
+        else:
+            task = asyncio.create_task(planner.apply(req))
+            await dns.apply_entered[DNS].wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert rb_log == [APP]
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize(
+    ("record", "skip_rb", "expected_status"),
+    [(True, False, "rolled_back"), (True, True, "rolled_back"), (False, False, "failed")],
+    ids=["rescued", "rescued-skipped", "unrecovered"],
+)
+async def test_opted_in_driver_recovery_error_and_skipped_in_flight_rollback(
+    tmp_path: Path, record: bool, skip_rb: bool, expected_status: str
+) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        record_on_apply={DNS} if record else set(),
+        skip_rollback={DNS} if skip_rb else set(),
+        fail_apply={DNS: DriverRecoveryError},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "recovery-err")
+
+        with pytest.raises(ActionError) as raised:
+            await _apply(planner, "recovery-err")
+
+        run = planner.state.recent_runs[-1]
+        assert run.status == expected_status
+        if not record:
+            assert raised.value.message.endswith("; failed step could not undo itself: pihole-1")
+            assert rb_log == [APP]
+        elif skip_rb:
+            assert rb_log == [APP]
+        else:
+            assert rb_log == [DNS, APP]
+    finally:
+        await rt.stop()
+
+
+async def test_cancelled_during_snapshot_does_not_roll_back_in_flight_even_with_stale_record(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        held_steps={"update-pihole-1"},
+        snapshot_entered={DNS: asyncio.Event()},
+        snapshot_gate={DNS: asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "cancel-snap")
+        req = await _prepare_apply_input(planner, "cancel-snap")
+
+        task = asyncio.create_task(planner.apply(req))
+        await dns.snapshot_entered[DNS].wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rb_log == [APP]
+        run = planner.state.recent_runs[-1]
+        assert run.status == "rolled_back"
+        assert any(o.step_id == "update-pihole-1" and o.detail == "cancelled during snapshot" for o in run.step_results)
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("fail_prior_rb", [False, True], ids=["clean-prior", "failed-prior"])
+async def test_cancelled_non_opted_in_driver_reports_state_unknown(tmp_path: Path, fail_prior_rb: bool) -> None:
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _BlockingNonOptIn(_StubDriver):
+        async def apply_step(
+            self, step: PlanStep, before: TopologyGraph, after: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            if step.node_id == DNS:
+                entered.set()
+                await gate.wait()
+            return await super().apply_step(step, before, after, ctx)
+
+    app = _StubDriver("app_service")
+    if fail_prior_rb:
+        app.fail_rollback.add(APP)
+    dns = _BlockingNonOptIn("pihole_dns")
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "non-opt-cancel")
+        req = await _prepare_apply_input(planner, "non-opt-cancel")
+
+        async with rt.bus.subscribe() as events:
+            task = asyncio.create_task(planner.apply(req))
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert dns.rolled_back == []
+            run = planner.state.recent_runs[-1]
+            assert run.status == "failed"
+            expected_suffix = (
+                "; rollback FAILED for forge-dashboard-app; state unknown after cancellation: pihole-1"
+                if fail_prior_rb
+                else "; state unknown after cancellation: pihole-1"
+            )
+            assert (run.rollback_reason or "").endswith(expected_suffix)
+            assert _drain_events(events, "planner.rolled_back") == 0
+            audits = await _apply_audits(rt)
+            assert len(audits) == 1 and audits[0][2] == "error:rollback_failed"
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("fail_rb", [False, True], ids=["clean-rb", "failed-rb"])
+async def test_cancellation_during_step_failure_rollback_runs_rollback_once(tmp_path: Path, fail_rb: bool) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(
+        ("app_service",),
+        rollback_log=rb_log,
+        fail_rollback={APP} if fail_rb else set(),
+        rollback_entered={APP: asyncio.Event()},
+        rollback_gate={APP: asyncio.Event()},
+    )
+    dns = _BarrierDriver(("pihole_dns",), rollback_log=rb_log, record_on_apply={DNS}, fail_apply={DNS: DriverError})
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "cancel-in-rb")
+        req = await _prepare_apply_input(planner, "cancel-in-rb")
+
+        task = asyncio.create_task(planner.apply(req))
+        await app.rollback_entered[APP].wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        app.rollback_gate[APP].set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rb_log == ([DNS] if fail_rb else [DNS, APP])
+        assert len(planner.state.recent_runs) == 1
+        assert planner.state.recent_runs[-1].status == ("failed" if fail_rb else "rolled_back")
+        assert planner.state.active_run is None
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][2] == ("error:rollback_failed" if fail_rb else "rolled_back")
+    finally:
+        await rt.stop()
+
+
+async def test_apply_step_returning_failed_status_triggers_in_flight_rollback(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BarrierDriver(("pihole_dns",), rollback_log=rb_log, record_on_apply={DNS}, return_failed={DNS})
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "return-failed")
+
+        with pytest.raises(ActionError) as raised:
+            await _apply(planner, "return-failed")
+
+        assert raised.value.status == 502 and "returned fail on pihole-1" in raised.value.message
+        assert rb_log == [DNS, APP]
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+async def test_audit_failure_during_shutdown_cancellation_still_clears_state_and_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(
+        ("app_service",),
+        rollback_log=rb_log,
+        record_on_apply={APP},
+        apply_entered={APP: asyncio.Event()},
+        apply_gate={APP: asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "audit-boom", dns=False)
+        req = await _prepare_apply_input(planner, "audit-boom")
+
+        async def broken_audit(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("database closed")
+
+        monkeypatch.setattr(rt.db, "record_audit", broken_audit)
+
+        task = asyncio.create_task(planner.apply(req))
+        await app.apply_entered[APP].wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rb_log == [APP]
+        assert planner.state.active_run is None
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+def _monitoring_topology(*, second_prom: bool = False, host_role: str = "hub") -> TopologyGraph:
+    gateway = FleetNode(
+        id="gateway-1",
+        label="Gateway",
+        control_plane_role="hub",
+        config=GatewayConfig(management_ip="192.0.2.1", lan_cidr="192.0.2.0/24"),
+    )
+    switch = FleetNode(
+        id="switch-1",
+        label="Switch",
+        config=UniFiSwitchConfig(management_ip="192.0.2.2", controller_url="https://192.0.2.2:8443"),
+    )
+    host = FleetNode(
+        id="host-a",
+        label="Host A",
+        lifecycle="live",
+        control_plane_role="hub" if host_role == "hub" else "workload",
+        config=LinuxHostConfig(hostname="host-a", management_ip="192.0.2.10", node_exporter=False),
+    )
+    prom1 = FleetNode(
+        id="prom-1",
+        label="Prom 1",
+        lifecycle="live",
+        control_plane_role="workload",
+        config=PrometheusServerConfig(
+            host_node_id="host-a",
+            port=9090,
+            compose_project="prom-1",
+            config_dir="/srv/homelab-fleet/prom-1",
+        ),
+    )
+    nodes = [gateway, switch, host, prom1]
+    edges = [
+        TopologyEdge(
+            id="eth-gw",
+            source_node="switch-1",
+            source_socket="ports",
+            target_node="gateway-1",
+            target_socket="lan-uplink",
+            data=EthernetEdgeData(switch_port=1),
+        ),
+        TopologyEdge(
+            id="eth-a",
+            source_node="switch-1",
+            source_socket="ports",
+            target_node="host-a",
+            target_socket="nic",
+            data=EthernetEdgeData(switch_port=2),
+        ),
+        TopologyEdge(
+            id="edge-host-prom-1",
+            source_node="host-a",
+            source_socket="workloads",
+            target_node="prom-1",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="docker"),
+        ),
+    ]
+    if second_prom:
+        prom2 = FleetNode(
+            id="prom-2",
+            label="Prom 2",
+            lifecycle="live",
+            control_plane_role="workload",
+            config=PrometheusServerConfig(
+                host_node_id="host-a",
+                port=9091,
+                compose_project="prom-2",
+                config_dir="/srv/homelab-fleet/prom-2",
+            ),
+        )
+        nodes.append(prom2)
+        edges.append(
+            TopologyEdge(
+                id="edge-host-prom-2",
+                source_node="host-a",
+                source_socket="workloads",
+                target_node="prom-2",
+                target_socket="hosted-on",
+                data=HostsWorkloadEdgeData(isolation="docker"),
+            )
+        )
+    return TopologyGraph(revision=1, nodes=nodes, edges=edges)
+
+
+async def _stage_monitoring_edit(topo: TopologyService, draft_id: str, *, include_prom2: bool = False) -> None:
+    await topo.create_draft(CreateDraftInput(draft_id=draft_id, title=draft_id))
+    nodes = topo.committed.node_map()
+    host = nodes["host-a"]
+    assert isinstance(host.config, LinuxHostConfig)
+    await topo.upsert_node(
+        UpsertNodeInput(
+            draft_id=draft_id,
+            node=host.model_copy(update={"config": host.config.model_copy(update={"node_exporter": True})}),
+        )
+    )
+    prom1 = nodes["prom-1"]
+    assert isinstance(prom1.config, PrometheusServerConfig)
+    await topo.upsert_node(
+        UpsertNodeInput(
+            draft_id=draft_id,
+            node=prom1.model_copy(update={"config": prom1.config.model_copy(update={"retention_days": 30})}),
+        )
+    )
+    if include_prom2:
+        prom2 = nodes["prom-2"]
+        assert isinstance(prom2.config, PrometheusServerConfig)
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id=draft_id,
+                node=prom2.model_copy(update={"config": prom2.config.model_copy(update={"retention_days": 45})}),
+            )
+        )
+
+
+async def test_cancellation_during_monitoring_step_rolls_back_entire_run_including_spine(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    host_drv = _BarrierDriver(("linux_host",), rollback_log=rb_log)
+    prom_drv = _BarrierDriver(
+        ("prometheus_server",),
+        rollback_log=rb_log,
+        record_on_apply={"prom-1"},
+        apply_entered={"prom-1": asyncio.Event()},
+        apply_gate={"prom-1": asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((host_drv, prom_drv)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision, next_graph=_monitoring_topology(), label="seed-mon"
+        )
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage_monitoring_edit(topo, "cancel-mon")
+        req = await _prepare_apply_input(planner, "cancel-mon")
+
+        task = asyncio.create_task(planner.apply(req))
+        await prom_drv.apply_entered["prom-1"].wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rb_log == ["prom-1", "host-a"]
+        assert planner.state.active_run is None
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("fail_mon_rb", [False, True], ids=["clean-mon-rb", "failed-mon-rb"])
+async def test_cancellation_during_monitoring_rollback_rolls_back_spine_without_repeating_monitoring(
+    tmp_path: Path, fail_mon_rb: bool
+) -> None:
+    rb_log: list[str] = []
+    rb_attempts: list[str] = []
+    host_drv = _BarrierDriver(("linux_host",), rollback_log=rb_log)
+
+    class _CountingProm(_BarrierDriver):
+        async def rollback_step(
+            self, step: PlanStep, snapshot: ApplySnapshot, before: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            rb_attempts.append(snapshot.node_id)
+            return await super().rollback_step(step, snapshot, before, ctx)
+
+    prom_drv = _CountingProm(
+        ("prometheus_server",),
+        rollback_log=rb_log,
+        fail_apply={"prom-2": DriverError},
+        fail_rollback={"prom-1"} if fail_mon_rb else set(),
+        rollback_entered={"prom-1": asyncio.Event()},
+        rollback_gate={"prom-1": asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((host_drv, prom_drv)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision,
+            next_graph=_monitoring_topology(second_prom=True),
+            label="seed-mon2",
+        )
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage_monitoring_edit(topo, "cancel-mon-rb", include_prom2=True)
+        req = await _prepare_apply_input(planner, "cancel-mon-rb")
+
+        task = asyncio.create_task(planner.apply(req))
+        await prom_drv.rollback_entered["prom-1"].wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        prom_drv.rollback_gate["prom-1"].set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rb_attempts == ["prom-1"]
+        assert host_drv.rollback_log == ["host-a"] if fail_mon_rb else rb_log == ["prom-1", "host-a"]
+        assert len(planner.state.recent_runs) == 1
+        run = planner.state.recent_runs[-1]
+        assert planner.state.active_run is None
+        if fail_mon_rb:
+            assert run.status == "failed"
+            assert "rollback FAILED for prom-1" in (run.rollback_reason or "")
+        else:
+            assert run.status == "rolled_back"
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][2] == ("error:rollback_failed" if fail_mon_rb else "rolled_back")
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize(
+    ("error_cls", "fail_in_flight_rb", "expected_status"),
+    [
+        (DriverError, False, "monitoring_rolled_back"),
+        (DriverRecoveryError, False, "monitoring_rolled_back"),
+        (DriverError, True, "failed"),
+    ],
+    ids=["clean", "rescued-recovery-error", "failed-in-flight-rb"],
+)
+async def test_opted_in_in_flight_monitoring_step_rollback_and_replan_semantics(
+    tmp_path: Path, error_cls: type[DriverError], fail_in_flight_rb: bool, expected_status: str
+) -> None:
+    rb_log: list[str] = []
+    host_drv = _BarrierDriver(("linux_host",), rollback_log=rb_log)
+    prom_drv = _BarrierDriver(
+        ("prometheus_server",),
+        rollback_log=rb_log,
+        record_on_apply={"prom-1"},
+        fail_apply={"prom-1": error_cls},
+        fail_rollback={"prom-1"} if fail_in_flight_rb else set(),
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((host_drv, prom_drv)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision, next_graph=_monitoring_topology(), label="seed-mon-if"
+        )
+        before_prom = topo.committed.node_map()["prom-1"]
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage_monitoring_edit(topo, "mon-in-flight")
+
+        armed = await _apply(planner, "mon-in-flight")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+        done = await planner.confirm_run(RunRef(run_id=armed.run_id))
+
+        assert done.status == expected_status
+        run = planner.state.recent_runs[-1]
+        assert run.status == expected_status
+        # A failed in-flight monitoring step is never committed at draft state so future plans retry it.
+        assert topo.committed.node_map()["prom-1"] == before_prom
+        assert prom_drv.rollback_attempts == ["prom-1"]
+        assert rb_log == ([] if fail_in_flight_rb else ["prom-1"])
+        if fail_in_flight_rb:
+            assert "in-flight rollback FAILED for update-prom-1 (left out of the commit)" in (run.rollback_reason or "")
+    finally:
+        await rt.stop()
+
+
+async def test_dead_man_rollback_after_failed_in_flight_monitoring_rollback_reports_rollback_failed(
+    tmp_path: Path,
+) -> None:
+    rb_log: list[str] = []
+    host_drv = _BarrierDriver(("linux_host",), rollback_log=rb_log)
+    prom_drv = _BarrierDriver(
+        ("prometheus_server",),
+        rollback_log=rb_log,
+        record_on_apply={"prom-1"},
+        fail_apply={"prom-1": DriverError},
+        fail_rollback={"prom-1"},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((host_drv, prom_drv)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision, next_graph=_monitoring_topology(), label="seed-dm-mon"
+        )
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage_monitoring_edit(topo, "dm-mon-if")
+
+        armed = await _apply(planner, "dm-mon-if")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+
+        with pytest.raises(ActionError) as raised:
+            await planner.rollback_run(RunRef(run_id=armed.run_id))
+
+        assert raised.value.status == 502
+        assert "rollback FAILED for prom-1" in raised.value.message
+        assert rb_log == ["host-a"]
+        assert planner.state.recent_runs[-1].status == "failed"
+    finally:
+        await rt.stop()
+
+
+async def test_monitoring_rollback_self_cancellation_does_not_mark_run_rolled_back(tmp_path: Path) -> None:
+    rb_log: list[str] = []
+    host_drv = _BarrierDriver(("linux_host",), rollback_log=rb_log)
+
+    class _SelfCancellingProm(_BarrierDriver):
+        async def rollback_step(
+            self, step: PlanStep, snapshot: ApplySnapshot, before: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            if snapshot.node_id == "prom-1":
+                raise asyncio.CancelledError
+            return await super().rollback_step(step, snapshot, before, ctx)
+
+    prom_drv = _SelfCancellingProm(("prometheus_server",), rollback_log=rb_log, fail_apply={"prom-2": DriverError})
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((host_drv, prom_drv)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision,
+            next_graph=_monitoring_topology(second_prom=True),
+            label="seed-mon-self-cancel",
+        )
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage_monitoring_edit(topo, "mon-self-cancel", include_prom2=True)
+        req = await _prepare_apply_input(planner, "mon-self-cancel")
+
+        async with rt.bus.subscribe() as events:
+            with pytest.raises(asyncio.CancelledError):
+                await planner.apply(req)
+
+            assert rb_log == ["host-a"]
+            run = planner.state.recent_runs[-1]
+            assert run.status == "failed"
+            assert "rollback FAILED for prom-1" in (run.rollback_reason or "")
+            assert _drain_events(events, "planner.rolled_back") == 0
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("trigger", ["error", "cancel"])
+async def test_holds_rollback_raising_fails_closed_and_still_rolls_back_prior_steps(
+    tmp_path: Path, trigger: str
+) -> None:
+    rb_log: list[str] = []
+
+    class _BrokenHoldsDriver(_BarrierDriver):
+        def holds_rollback(self, step: PlanStep) -> bool:
+            raise RuntimeError("corrupt record table")
+
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    dns = _BrokenHoldsDriver(
+        ("pihole_dns",),
+        rollback_log=rb_log,
+        fail_apply={DNS: DriverError} if trigger == "error" else {},
+        apply_entered={DNS: asyncio.Event()} if trigger == "cancel" else {},
+        apply_gate={DNS: asyncio.Event()} if trigger == "cancel" else {},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "broken-holds")
+        req = await _prepare_apply_input(planner, "broken-holds")
+
+        if trigger == "error":
+            with pytest.raises(ActionError, match=r"; failed step could not undo itself: pihole-1$"):
+                await planner.apply(req)
+        else:
+            task = asyncio.create_task(planner.apply(req))
+            await dns.apply_entered[DNS].wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert (planner.state.recent_runs[-1].rollback_reason or "").endswith(
+                "; state unknown after cancellation: pihole-1"
+            )
+
+        assert rb_log == [APP]
+        assert planner.state.active_run is None
+        assert planner.state.recent_runs[-1].status == "failed"
+    finally:
+        await rt.stop()
+
+
+async def test_cancellation_during_commit_completes_commit_without_rolling_back_live_drivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rb_log: list[str] = []
+    release_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log, release_log=release_log)
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "cancel-commit", dns=False)
+        req = await _prepare_apply_input(planner, "cancel-commit")
+        before_rev = topo.committed.revision
+
+        commit_entered = asyncio.Event()
+        commit_gate = asyncio.Event()
+        real_commit = topo.commit_draft
+
+        async def gated_commit(*args: Any, **kwargs: Any) -> TopologyGraph:
+            commit_entered.set()
+            await commit_gate.wait()
+            return await real_commit(*args, **kwargs)
+
+        monkeypatch.setattr(topo, "commit_draft", gated_commit)
+
+        async with rt.bus.subscribe() as events:
+            task = asyncio.create_task(
+                rt.invoke("planner", "apply", req.model_dump(mode="json"), actor="alice", channel="api")
+            )
+            await commit_entered.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            commit_gate.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert topo.committed.revision == before_rev + 1
+            assert rb_log == []
+            assert release_log == [APP]
+            assert planner.state.applied_count == 1
+            assert planner.state.last_plan is None
+            assert planner.state.active_run is None
+            assert planner.state.recent_runs[-1].status == "completed"
+            assert _drain_events(events, "planner.applied") == 1
+            audits = await _apply_audits(rt)
+            assert len(audits) == 1 and audits[0][:3] == ("alice", "api", "ok")
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("fail_rb", [False, True], ids=["clean-rb", "failed-rb"])
+async def test_cancellation_during_commit_conflict_runs_compensating_rollback_and_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_rb: bool
+) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(
+        ("app_service",),
+        rollback_log=rb_log,
+        fail_rollback={APP} if fail_rb else set(),
+        rollback_entered={APP: asyncio.Event()},
+        rollback_gate={APP: asyncio.Event()},
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "cancel-409", dns=False)
+        req = await _prepare_apply_input(planner, "cancel-409")
+        monkeypatch.setattr(topo, "commit_draft", _conflict)
+
+        async with rt.bus.subscribe() as events:
+            task = asyncio.create_task(planner.apply(req))
+            await app.rollback_entered[APP].wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            app.rollback_gate[APP].set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert rb_log == ([] if fail_rb else [APP])
+            assert planner.state.active_run is None
+            run = planner.state.recent_runs[-1]
+            assert run.status == ("failed" if fail_rb else "rolled_back")
+            assert _drain_events(events, "planner.rolled_back") == (0 if fail_rb else 1)
+            audits = await _apply_audits(rt)
+            assert len(audits) == 1 and audits[0][2] == ("error:rollback_failed" if fail_rb else "rolled_back")
+    finally:
+        await rt.stop()
+
+
+async def test_cancellation_during_release_rollbacks_finishes_all_releases_and_records_committed_run(
+    tmp_path: Path,
+) -> None:
+    release_log: list[str] = []
+    host_drv = _BarrierDriver(
+        ("linux_host",),
+        release_log=release_log,
+        release_entered={"host-a": asyncio.Event()},
+        release_gate={"host-a": asyncio.Event()},
+    )
+    prom_drv = _BarrierDriver(("prometheus_server",), release_log=release_log)
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((host_drv, prom_drv)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        non_hub = _monitoring_topology(host_role="workload")
+        await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=non_hub, label="seed-rel")
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage_monitoring_edit(topo, "cancel-release")
+        req = await _prepare_apply_input(planner, "cancel-release")
+
+        async with rt.bus.subscribe() as events:
+            task = asyncio.create_task(
+                rt.invoke("planner", "apply", req.model_dump(mode="json"), actor="op", channel="api")
+            )
+            await host_drv.release_entered["host-a"].wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            host_drv.release_gate["host-a"].set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert release_log == ["host-a", "prom-1"]
+            assert planner.state.applied_count == 1
+            assert planner.state.last_plan is None
+            assert planner.state.active_run is None
+            assert planner.state.recent_runs[-1].status == "completed"
+            assert _drain_events(events, "planner.applied") == 1
+            audits = await _apply_audits(rt)
+            assert len(audits) == 1 and audits[0][:3] == ("op", "api", "ok")
+    finally:
+        await rt.stop()
+
+
+async def test_normal_live_apply_through_runtime_invoke_writes_single_ok_audit(tmp_path: Path) -> None:
+    app = _BarrierDriver(("app_service",))
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "normal-apply", dns=False)
+        req = await _prepare_apply_input(planner, "normal-apply")
+
+        result = await rt.invoke("planner", "apply", req.model_dump(mode="json"), actor="op", channel="api")
+        assert isinstance(result, ApplyResult) and result.status == "completed"
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][:3] == ("op", "api", "ok")
+    finally:
+        await rt.stop()
+
+
+async def test_cancellation_while_commit_draft_fails_with_conflict_runs_compensating_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rb_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_log=rb_log)
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "cancel-during-409", dns=False)
+        req = await _prepare_apply_input(planner, "cancel-during-409")
+
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def gated_conflict(*_args: Any, **_kwargs: Any) -> TopologyGraph:
+            entered.set()
+            await gate.wait()
+            raise ActionError("simulated revision conflict", status=409)
+
+        monkeypatch.setattr(topo, "commit_draft", gated_conflict)
+
+        task = asyncio.create_task(planner.apply(req))
+        await entered.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert rb_log == [APP]
+        assert planner.state.active_run is None
+        run = planner.state.recent_runs[-1]
+        assert run.status == "rolled_back"
+        assert run.rollback_reason == "commit conflict: simulated revision conflict"
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][2] == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+async def test_non_exception_base_exception_in_apply_step_is_not_converted_to_action_error(tmp_path: Path) -> None:
+    class _FatalSignal(BaseException):
+        pass
+
+    rb_log: list[str] = []
+
+    class _FatalDriver(_BarrierDriver):
+        async def apply_step(
+            self, step: PlanStep, before: TopologyGraph, after: TopologyGraph, ctx: DriverContext
+        ) -> StepOutcome:
+            self.held_steps.add(step.step_id)
+            raise _FatalSignal("fatal interrupt")
+
+    app = _FatalDriver(("app_service",), rollback_log=rb_log)
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app,)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, "fatal-sig", dns=False)
+
+        with pytest.raises(_FatalSignal, match="fatal interrupt"):
+            await _apply(planner, "fatal-sig")
+
+        assert rb_log == [APP]
+        assert planner.state.active_run is None
+        assert planner.state.recent_runs[-1].status == "rolled_back"
+        audits = await _apply_audits(rt)
+        assert len(audits) == 1 and audits[0][2] == "rolled_back"
+    finally:
+        await rt.stop()
