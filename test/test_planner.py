@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+import pytest
+
 from homelab_fleet.domain.planner import build_plan, find_cut_vertices
 from homelab_fleet.domain.profiles import NodeProfile, resolve_profile
 from homelab_fleet.domain.provisioning import (
@@ -14,6 +16,8 @@ from homelab_fleet.domain.provisioning import (
 from homelab_fleet.domain.seed import default_mixins, default_profiles, default_topology
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
+    AuthPolicyEdgeData,
+    CaddyProxyConfig,
     DependsOnEdgeData,
     DnsRecordEdgeData,
     Draft,
@@ -929,6 +933,136 @@ def test_planner_blocks_vm_duplicate_ip_missing_auth_and_cross_edge_cycles() -> 
     )
     assert cross_cycle_plan.blocked is True
     assert any(d.code == "DEPENDENCY_CYCLE" for d in cross_cycle_plan.diagnostics)
+
+
+@pytest.mark.parametrize("edit", ["add", "update", "remove", "retarget"])
+def test_auth_policy_edge_edits_schedule_their_caddy_targets(edit: str) -> None:
+    base = default_topology()
+    policy = base.edge_map()["auth-vault-bypass"]
+    other_edges = [edge for edge in base.edges if edge.id != policy.id]
+    nodes = base.nodes
+    expected_proxies = {"caddy-1"}
+    if edit == "add":
+        before = base.model_copy(update={"edges": other_edges})
+        after = base
+    elif edit == "retarget":
+        nodes = [
+            *nodes,
+            FleetNode(
+                id="caddy-2",
+                label="Second test proxy",
+                config=CaddyProxyConfig(host_node_id="workstation-1", http_port=8080, https_port=8443),
+            ),
+        ]
+        other_edges.append(
+            TopologyEdge(
+                id="host-workstation-caddy2",
+                source_node="workstation-1",
+                source_socket="workloads",
+                target_node="caddy-2",
+                target_socket="hosted-on",
+                data=HostsWorkloadEdgeData(isolation="docker"),
+            )
+        )
+        before = TopologyGraph(racks=base.racks, nodes=nodes, edges=[*other_edges, policy])
+        moved = policy.model_copy(update={"target_node": "caddy-2"})
+        after = TopologyGraph(racks=base.racks, nodes=nodes, edges=[*other_edges, moved])
+        expected_proxies.add("caddy-2")
+    else:
+        before = base
+        if edit == "update":
+            tightened = policy.model_copy(
+                update={"data": AuthPolicyEdgeData(domain_pattern="vault.home.arpa", policy="two_factor")}
+            )
+            other_edges.append(tightened)
+        after = base.model_copy(update={"edges": other_edges})
+
+    plan = build_plan(
+        before, Draft(draft_id="auth-edge", title="Edit policy", base_revision=1, created_at=1, graph=after)
+    )
+
+    assert not plan.blocked, [diag.code for diag in plan.diagnostics if diag.severity == "error"]
+    steps = plan.all_steps()
+    proxies = [step for step in steps if step.node_kind == "caddy_proxy"]
+    assert len(proxies) == len(expected_proxies)
+    assert {step.node_id for step in proxies} == expected_proxies
+    assert [(step.operation, [change.field for change in step.changes]) for step in proxies] == [
+        ("update", [f"edge:{policy.id}"])
+    ] * len(expected_proxies)
+    assert any(step.node_id == "authelia-1" for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reactivate"),
+    [
+        ("lifecycle", "decommissioned", False),
+        ("lifecycle", "live", True),
+        ("host_node_id", "pihole-host", False),
+        ("port", 9092, False),
+    ],
+)
+def test_authelia_route_input_changes_schedule_one_caddy_update(field: str, value: str | int, reactivate: bool) -> None:
+    base = default_topology()
+    auth = base.node_map()["authelia-1"]
+    if field == "lifecycle":
+        updated = auth.model_copy(update={"lifecycle": value})
+    else:
+        updated = auth.model_copy(update={"config": auth.config.model_copy(update={field: value})})
+    prior = auth.model_copy(update={"lifecycle": "decommissioned"}) if reactivate else auth
+    before = base.model_copy(update={"nodes": [prior if node.id == auth.id else node for node in base.nodes]})
+    after_edges = base.edges
+    if field == "host_node_id":
+        after_edges = [
+            edge.model_copy(update={"source_node": value}) if edge.id == "host-brain-authelia" else edge
+            for edge in base.edges
+        ]
+    after = TopologyGraph(
+        racks=base.racks, nodes=[updated if node.id == auth.id else node for node in base.nodes], edges=after_edges
+    )
+
+    plan = build_plan(
+        before, Draft(draft_id="auth-node", title="Change Authelia", base_revision=1, created_at=1, graph=after)
+    )
+
+    (proxy,) = [step for step in plan.all_steps() if step.node_kind == "caddy_proxy"]
+    assert proxy.node_id == "caddy-1" and proxy.operation == "update"
+    assert proxy.rollback is not None and proxy.rollback.strategy == "deadman_revert"
+    assert "update-authelia-1" in proxy.depends_on
+    assert len(proxy.changes) == 1
+    assert proxy.changes[0].after == value
+
+
+@pytest.mark.parametrize("lifecycle", ["planned", "decommissioned"])
+@pytest.mark.parametrize("delete_source", [False, True])
+def test_policy_removal_does_not_schedule_a_non_live_caddy(
+    lifecycle: Literal["planned", "decommissioned"], delete_source: bool
+) -> None:
+    base = default_topology()
+    policy = base.edge_map()["auth-vault-bypass"]
+    inactive = FleetNode(
+        id="caddy-inactive",
+        label="Inactive test proxy",
+        config=CaddyProxyConfig(host_node_id="brain-1", http_port=9080, https_port=9443),
+        lifecycle=lifecycle,
+    )
+    before_nodes = [*base.nodes, inactive]
+    auth = base.node_map()["authelia-1"]
+    if delete_source:
+        auth = auth.model_copy(update={"id": "authelia-inactive", "lifecycle": "planned"})
+        before_nodes.append(auth)
+    stale_policy = policy.model_copy(update={"id": "auth-inactive", "source_node": auth.id, "target_node": inactive.id})
+    before = TopologyGraph(racks=base.racks, nodes=before_nodes, edges=[*base.edges, stale_policy])
+    after = TopologyGraph(racks=base.racks, nodes=[*base.nodes, inactive], edges=base.edges)
+
+    plan = build_plan(
+        before,
+        Draft(draft_id="auth-inactive", title="Remove inactive policy", base_revision=1, created_at=1, graph=after),
+    )
+
+    assert not plan.blocked
+    assert [(step.node_id, step.operation) for step in plan.all_steps()] == [
+        (auth.id, "delete" if delete_source else "update")
+    ]
 
 
 def test_planner_delete_steps_cut_vertices_and_empty_profile_tombstones() -> None:
