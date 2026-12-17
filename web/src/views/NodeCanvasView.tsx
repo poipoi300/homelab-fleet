@@ -1363,7 +1363,11 @@ export function NodeCanvasView({
                 schema={activeEdgeSchema}
                 value={edgeData}
                 onChange={(next) => setEdgeData((prev) => clearStaleDnsTarget(prev, next))}
-                omit={["kind"]}
+                omit={
+                  edgeKind === "dns_record" && edgeData.record_type === "CNAME"
+                    ? ["kind", "target_ip"]
+                    : ["kind"]
+                }
               />
               <button
                 type="submit"
