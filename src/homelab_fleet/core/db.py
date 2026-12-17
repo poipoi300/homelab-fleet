@@ -7,6 +7,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
@@ -15,11 +16,14 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from homelab_fleet.domain.secrets import scrub_identifier, scrub_secrets_in_text
+from homelab_fleet.domain.topology import Draft, TopologyGraph, drop_cname_target_ips
 
 SqlParams = Sequence[Any] | dict[str, Any]
+
+_log = logging.getLogger("homelab_fleet")
 
 
 class TopologyConflictError(Exception):
@@ -57,45 +61,79 @@ class AuditEntry(BaseModel):
 
 AuditListener = Callable[[AuditEntry], None]
 
-MIGRATIONS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS kv (
-        namespace TEXT NOT NULL,
-        key TEXT NOT NULL,
-        value TEXT NOT NULL,
-        updated_at REAL NOT NULL,
-        PRIMARY KEY (namespace, key)
-    );
-    CREATE TABLE IF NOT EXISTS audit_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts REAL NOT NULL,
-        actor TEXT NOT NULL,
-        channel TEXT NOT NULL,
-        tier TEXT NOT NULL,
-        action TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        outcome TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts);
-    CREATE TABLE IF NOT EXISTS enrollment_tokens (
-        token_id TEXT PRIMARY KEY,
-        node_id TEXT NOT NULL,
-        token_hash TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        expires_at REAL NOT NULL,
-        consumed_at REAL,
-        revoked_at REAL
-    );
-    CREATE TABLE IF NOT EXISTS approval_tokens (
-        token_hash TEXT PRIMARY KEY,
-        plan_id TEXT NOT NULL,
-        topology_hash TEXT NOT NULL,
-        issued_by TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        expires_at REAL NOT NULL,
-        consumed_at REAL
-    );
-    """,
+SqlMigration = tuple[str, ...]
+"""Single SQL statements run in order inside the migration transaction (`execute` runs one at a time)."""
+
+KvMigration = Callable[[str, JsonValue], JsonValue | None]
+"""Rewrite one stored `kv` value given its namespace; return None to leave the row unchanged."""
+
+
+def _canonical(model: type[TopologyGraph] | type[Draft], value: JsonValue) -> JsonValue:
+    """Store a rewritten row as the model writes it, so stored-row hashes match the loaded model's hash."""
+    try:
+        return model.model_validate(value).model_dump(mode="json")
+    except ValidationError:
+        return value
+
+
+def _drop_stored_cname_target_ips(namespace: str, value: JsonValue) -> JsonValue | None:
+    if namespace == "topology":
+        graph, changed = drop_cname_target_ips(value)
+        return _canonical(TopologyGraph, graph) if changed else None
+    if namespace == "drafts" and isinstance(value, dict):
+        graph, changed = drop_cname_target_ips(value.get("graph"))
+        return _canonical(Draft, {**value, "graph": graph}) if changed else None
+    return None
+
+
+MIGRATIONS: tuple[SqlMigration | KvMigration, ...] = (
+    (
+        """
+        CREATE TABLE IF NOT EXISTS kv (
+            namespace TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (namespace, key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            actor TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            action TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            outcome TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS audit_log_ts ON audit_log (ts)",
+        """
+        CREATE TABLE IF NOT EXISTS enrollment_tokens (
+            token_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            consumed_at REAL,
+            revoked_at REAL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS approval_tokens (
+            token_hash TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL,
+            topology_hash TEXT NOT NULL,
+            issued_by TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            consumed_at REAL
+        )
+        """,
+    ),
+    _drop_stored_cname_target_ips,
 )
 
 
@@ -179,20 +217,67 @@ class Database:
             raise
         return database
 
-    async def _migrate(self) -> None:
-        async with self._connection.execute("PRAGMA user_version") as cursor:
+    async def _user_version(self) -> int:
+        async with self._connection.cursor() as cursor:  # See `fetch_all`.
+            await cursor.execute("PRAGMA user_version")
             row = await cursor.fetchone()
         version = int(row[0]) if row is not None else 0
         if version < 0 or version > len(MIGRATIONS):
             raise RuntimeError(
                 f"database schema user_version {version} is outside supported range 0..{len(MIGRATIONS)}"
             )
-        for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
+        return version
+
+    async def _migrate(self) -> None:
+        """Apply pending migrations in one write transaction that re-reads `user_version` under the lock.
+
+        Re-reading inside `BEGIN IMMEDIATE` keeps concurrent opens from re-running steps or moving
+        `user_version` backwards. Cleanup uses `_rollback` rather than checking `in_transaction`, so a
+        `BEGIN IMMEDIATE` or `COMMIT` still queued on aiosqlite's worker after cancellation rolls back
+        cleanly without masking the original exception.
+        """
+        rewritten: list[str] = []
+        async with self._writing:
+            if await self._user_version() == len(MIGRATIONS):
+                return
             try:
-                await self._connection.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {index};\nCOMMIT;")
+                await self._connection.execute("BEGIN IMMEDIATE")
+                version = await self._user_version()
+                if version == len(MIGRATIONS):
+                    # Another process migrated while this one waited for the lock: write nothing.
+                    await self._connection.rollback()
+                    return
+                for step in MIGRATIONS[version:]:
+                    if isinstance(step, tuple):
+                        for statement in step:
+                            await self._connection.execute(statement)
+                    else:
+                        rewritten.extend(await self._rewrite_kv(step))
+                await self._connection.execute(f"PRAGMA user_version = {len(MIGRATIONS)}")
+                await self._connection.execute("COMMIT")
             except BaseException as error:
                 await _rollback(self._connection, error)
                 raise
+        for label in rewritten:
+            _log.warning("schema migration rewrote stored %s", label)
+
+    async def _rewrite_kv(self, migration: KvMigration) -> list[str]:
+        """Apply `migration` to every stored `kv` value inside the open transaction; return the rewritten rows."""
+        async with self._connection.cursor() as cursor:  # See `fetch_all`.
+            await cursor.execute("SELECT namespace, key, value FROM kv ORDER BY namespace, key")
+            rows = await cursor.fetchall()
+        now = time.time()
+        rewritten: list[str] = []
+        for stored in rows:
+            migrated = migration(str(stored["namespace"]), json.loads(stored["value"]))
+            if migrated is None:
+                continue
+            await self._connection.execute(
+                "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = ? AND key = ?",
+                (json.dumps(migrated), now, stored["namespace"], stored["key"]),
+            )
+            rewritten.append(f"{stored['namespace']}/{scrub_identifier(str(stored['key']))}")
+        return rewritten
 
     async def close(self) -> None:
         try:

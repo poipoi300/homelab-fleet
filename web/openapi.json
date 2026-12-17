@@ -1708,6 +1708,25 @@
             "title": "Record Type",
             "type": "string"
           },
+          "target_host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Host",
+            "x-ui": {
+              "help": "CNAME only: RFC 1123 hostname the alias points at; empty uses the target node's hostname.",
+              "placeholder": "brain-1.home.arpa",
+              "visible_if": {
+                "equals": "CNAME",
+                "field": "record_type"
+              }
+            }
+          },
           "target_ip": {
             "anyOf": [
               {
@@ -1717,7 +1736,10 @@
                 "type": "null"
               }
             ],
-            "title": "Target Ip"
+            "title": "Target Ip",
+            "x-ui": {
+              "help": "A/AAAA only: IP literal; empty uses the target node's management IP."
+            }
           }
         },
         "required": [

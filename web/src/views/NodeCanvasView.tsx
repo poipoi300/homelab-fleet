@@ -47,7 +47,13 @@ const DEFAULT_EDGE_DATA: Record<EdgeKind, Record<string, unknown>> = {
     speed_mbps: 1000,
   },
   manages_bmc: { kind: "manages_bmc", channel: "lanplus" },
-  dns_record: { kind: "dns_record", fqdn: "app.home.arpa", record_type: "A", target_ip: null },
+  dns_record: {
+    kind: "dns_record",
+    fqdn: "app.home.arpa",
+    record_type: "A",
+    target_ip: null,
+    target_host: null,
+  },
   http_upstream: {
     kind: "http_upstream",
     hostname: "app.home.arpa",
@@ -108,7 +114,22 @@ const FALLBACK_EDGE_SCHEMAS: Record<EdgeKind, JsonSchema> = {
       kind: { const: "dns_record", type: "string" },
       fqdn: { type: "string" },
       record_type: { type: "string", enum: ["A", "AAAA", "CNAME"], default: "A" },
-      target_ip: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
+      target_ip: {
+        anyOf: [{ type: "string" }, { type: "null" }],
+        default: null,
+        "x-ui": {
+          help: "A/AAAA only: IP literal; empty uses the target node's management IP.",
+        },
+      },
+      target_host: {
+        anyOf: [{ type: "string" }, { type: "null" }],
+        default: null,
+        "x-ui": {
+          visible_if: { field: "record_type", equals: "CNAME" },
+          placeholder: "brain-1.home.arpa",
+          help: "CNAME only: RFC 1123 hostname the alias points at; empty uses the target node's hostname.",
+        },
+      },
     },
   },
   http_upstream: {
@@ -189,6 +210,22 @@ const TRUENAS_OVERRIDE_SYNC_FIELDS = new Set([
   "bmc_node_id",
   "zfs_pools",
 ]);
+
+/**
+ * Clear the `dns_record` target field that the new record type rejects, so a value typed before
+ * switching between CNAME and A/AAAA is not submitted from a field the form no longer applies.
+ */
+export function clearStaleDnsTarget(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown>,
+): Record<string, unknown> {
+  if (next.kind !== "dns_record" || prev.record_type === next.record_type) {
+    return next;
+  }
+  return next.record_type === "CNAME"
+    ? { ...next, target_ip: null }
+    : { ...next, target_host: null };
+}
 
 export function syncProfileBackedNode(
   selected: FleetNode,
@@ -1325,8 +1362,12 @@ export function NodeCanvasView({
                 key={`edge-schema:${edgeKind}`}
                 schema={activeEdgeSchema}
                 value={edgeData}
-                onChange={setEdgeData}
-                omit={["kind"]}
+                onChange={(next) => setEdgeData((prev) => clearStaleDnsTarget(prev, next))}
+                omit={
+                  edgeKind === "dns_record" && edgeData.record_type === "CNAME"
+                    ? ["kind", "target_ip"]
+                    : ["kind"]
+                }
               />
               <button
                 type="submit"
