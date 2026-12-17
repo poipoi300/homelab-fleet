@@ -418,15 +418,17 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
 
     @override
     async def stop(self) -> None:
-        pending = self._pending_dead_man
-        if pending is not None and pending.timer_task is not None:
-            pending.timer_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await pending.timer_task
-        self._pending_dead_man = None
-        if self._active_run is not None:
-            self._active_run = None
-            self._publish_state(last_plan=self.state.last_plan)
+        async def _rollback_on_stop() -> None:
+            async with self._apply_lock:
+                pending = self._pending_dead_man
+                if pending is not None:
+                    await self._finalize_rollback_locked(
+                        pending,
+                        reason="planner service stopped before dead-man confirmation",
+                        actor="dead-man-daemon",
+                    )
+
+        await run_shielded(_rollback_on_stop())
 
     async def _build_plan_fresh(self, draft_id: str) -> tuple[TopologyGraph, Draft, ExecutionPlan, int | None]:
         committed_raw, drafts_raw, profiles_raw, mixins_raw, snap_ver = await self.runtime.db.read_planning_snapshot()
@@ -1627,6 +1629,14 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                 )
 
             # Phase 2 live driver execution mode with pre-change snapshots and dead-man rollback
+            needs_dead_man = any(
+                step.rollback is not None and step.rollback.strategy == "deadman_revert" for step in all_steps
+            )
+            if needs_dead_man and ctx is not None and ctx.channel == "cli":
+                raise ActionError(
+                    "this live plan requires dead-man confirmation. Apply it from the running WebUI.",
+                    status=409,
+                )
             if self._drivers is None:
                 raise ActionError("live driver registry is not configured", status=503)
             if token_hash is not None:
@@ -1861,9 +1871,6 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
                             status=502,
                         ) from abort_error
 
-                needs_dead_man = any(
-                    step.rollback is not None and step.rollback.strategy == "deadman_revert" for step in all_steps
-                )
                 if needs_dead_man:
                     grace_s = float(self.config.dead_man_grace_s)
                     deadline = time.time() + grace_s

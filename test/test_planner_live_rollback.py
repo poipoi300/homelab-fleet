@@ -13,6 +13,7 @@ from typing import Any
 import anyio
 import pytest
 
+from homelab_fleet.core.db import AuditEntry
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.runtime import Runtime
@@ -1676,10 +1677,8 @@ class _ConfirmFatalSignal(BaseException):
 
 
 @contextlib.asynccontextmanager
-async def _confirm_task[T](
-    confirmation: Coroutine[Any, Any, T], *gates: asyncio.Event
-) -> AsyncIterator[asyncio.Task[T]]:
-    task = asyncio.create_task(confirmation)
+async def _gated_task[T](operation: Coroutine[Any, Any, T], *gates: asyncio.Event) -> AsyncIterator[asyncio.Task[T]]:
+    task = asyncio.create_task(operation)
     try:
         yield task
     finally:
@@ -1937,7 +1936,7 @@ async def test_confirm_run_cancellation_during_rollback_completes_undo_and_recor
                 await planner.confirm_run(RunRef(run_id=run_id))
 
         async with rt.bus.subscribe() as events:
-            async with _confirm_task(_confirm(), dns_gate) as task:
+            async with _gated_task(_confirm(), dns_gate) as task:
                 task.add_done_callback(lambda _t: timeline.append("outer_done"))
                 await asyncio.wait_for(dns_entered.wait(), timeout=5)
                 if mode == "raw":
@@ -2024,7 +2023,7 @@ async def test_confirm_run_cancellation_during_commit_and_release_preserves_cons
 
         async with rt.bus.subscribe() as events:
             confirmation = rt.invoke("planner", "confirm-run", {"run_id": run_id}, actor="alice", channel="api")
-            async with _confirm_task(confirmation, commit_gate, release_gate) as task:
+            async with _gated_task(confirmation, commit_gate, release_gate) as task:
                 gate_entered = release_entered if phase == "release-rollbacks" else commit_entered
                 gate_open = release_gate if phase == "release-rollbacks" else commit_gate
                 await asyncio.wait_for(gate_entered.wait(), timeout=5)
@@ -2154,3 +2153,160 @@ async def test_confirm_run_listener_error_keeps_committed_live_changes(tmp_path:
         assert timer_task.done()
         run = planner.state.recent_runs[-1]
         assert run.run_id == run_id and run.status == "completed" and run.dead_man_confirmed_at is not None
+
+
+@pytest.mark.parametrize("fail_dns", [False, True], ids=["rolled-back", "failed-rollback"])
+async def test_runtime_stop_rolls_back_armed_run_and_persists_audit(live: _Live, fail_dns: bool) -> None:
+    if fail_dns:
+        live.dns.fail_rollback.add(DNS)
+    draft_id = "shutdown-armed"
+    run_id = await _arm(live, draft_id)
+    before, drafts, *_ = await live.rt.db.read_planning_snapshot()
+    pending = live.planner._pending_dead_man
+    assert pending is not None and pending.timer_task is not None
+
+    await live.rt.stop()
+
+    assert live.app.rolled_back == [APP]
+    assert live.dns.rolled_back == ([] if fail_dns else [DNS])
+    assert pending.timer_task.done()
+    assert live.planner._pending_dead_man is None
+    assert live.planner.state.active_run is None
+    (run,) = live.planner.state.recent_runs
+    assert run.run_id == run_id
+    assert run.finished_at is not None
+    assert run.status == ("failed" if fail_dns else "rolled_back")
+    assert [(step.node_id, step.status) for step in run.step_results[-2:]] == [
+        (DNS, "failed" if fail_dns else "rolled_back"),
+        (APP, "rolled_back"),
+    ]
+    reason = "planner service stopped before dead-man confirmation"
+    if fail_dns:
+        reason += f"; rollback FAILED for {DNS}"
+    assert run.rollback_reason == reason
+    assert live.drain_rolled_back_events() == (0 if fail_dns else 1)
+
+    reopened = Runtime(live.rt.paths)
+    await reopened.open()
+    try:
+        ((actor, channel, outcome, summary),) = await _action_audits(reopened, "planner.rollback-run")
+        assert (actor, channel, outcome) == (
+            "dead-man-daemon",
+            "system",
+            "error:rollback_failed" if fail_dns else "rolled_back",
+        )
+        assert run_id in summary and reason in summary
+        committed, remaining_drafts, *_ = await reopened.db.read_planning_snapshot()
+        assert committed == before
+        assert remaining_drafts[draft_id] == drafts[draft_id]
+    finally:
+        await reopened.stop()
+
+
+@pytest.mark.parametrize("stop_runtime", [False, True], ids=["planner", "runtime"])
+async def test_cancelled_stop_waits_for_apply_then_records_rollback(
+    tmp_path: Path, stop_runtime: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apply_entered, apply_gate = asyncio.Event(), asyncio.Event()
+    rollback_entered, rollback_gate = asyncio.Event(), asyncio.Event()
+    audit_entered, audit_gate = asyncio.Event(), asyncio.Event()
+    audit_finished = asyncio.Event()
+    rollback_attempts: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_attempts=rollback_attempts)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        apply_entered={DNS: apply_entered},
+        apply_gate={DNS: apply_gate},
+        rollback_entered={DNS: rollback_entered},
+        rollback_gate={DNS: rollback_gate},
+        rollback_attempts=rollback_attempts,
+    )
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        draft_id = "stop-during-apply"
+        await _stage(topo, draft_id)
+        record_audit = rt.record_audit
+
+        async def gated_audit(**kwargs: str) -> AuditEntry | None:
+            if kwargs["action"] != "planner.rollback-run":
+                return await record_audit(**kwargs)
+            audit_entered.set()
+            await audit_gate.wait()
+            entry = await record_audit(**kwargs)
+            audit_finished.set()
+            return entry
+
+        async def stop_and_check_audit() -> None:
+            stop = rt.stop if stop_runtime else planner.stop
+            try:
+                await stop()
+            finally:
+                assert audit_finished.is_set()
+
+        monkeypatch.setattr(rt, "record_audit", gated_audit)
+        async with _gated_task(_apply(planner, draft_id), apply_gate) as applying:
+            await asyncio.wait_for(apply_entered.wait(), timeout=5)
+            assert planner._pending_dead_man is None
+            async with _gated_task(stop_and_check_audit(), apply_gate, rollback_gate, audit_gate) as stopping:
+                await asyncio.sleep(0)
+                stopping.cancel()
+                await asyncio.sleep(0)
+                assert not stopping.done()
+                apply_gate.set()
+                armed = await asyncio.wait_for(applying, timeout=5)
+                assert armed.status == "awaiting_dead_man_confirm"
+                await asyncio.wait_for(rollback_entered.wait(), timeout=5)
+
+                stopping.cancel()
+                await asyncio.sleep(0)
+                assert not stopping.done()
+                rollback_gate.set()
+                await asyncio.wait_for(audit_entered.wait(), timeout=5)
+                assert not stopping.done()
+                audit_gate.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(stopping, timeout=5)
+
+        assert rollback_attempts == [DNS, APP]
+        assert planner._pending_dead_man is None
+        assert planner.state.active_run is None
+        (run,) = planner.state.recent_runs
+        assert run.run_id == armed.run_id and run.status == "rolled_back"
+    finally:
+        await rt.stop()
+
+    reopened = Runtime(rt.paths)
+    await reopened.open()
+    try:
+        ((_, channel, outcome, summary),) = await _action_audits(reopened, "planner.rollback-run")
+        assert channel == "system" and outcome == "rolled_back"
+        assert run.run_id in summary
+    finally:
+        await reopened.stop()
+
+
+async def test_one_shot_cli_refuses_live_dead_man_apply_before_mutation(
+    live: _Live, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from homelab_fleet.cli import _run_apply
+
+    draft_id = "cli-dead-man"
+    await _stage(live.topo, draft_id)
+    request = await _prepare_apply_input(live.planner, draft_id)
+    registry = LiveDriverRegistry((live.app, live.dns))
+    monkeypatch.setattr("homelab_fleet.cli.build_runtime", lambda paths: build_runtime(paths, driver_registry=registry))
+
+    exit_code = await _run_apply(draft_id, request.approval_token, request.expected_topology_hash, live.rt.paths.root)
+
+    output = capsys.readouterr()
+    assert exit_code == 1 and not output.out
+    assert "requires dead-man confirmation" in output.err and "WebUI" in output.err
+    assert live.app.applied == live.dns.applied == []
+    armed = await live.rt.invoke(
+        "planner", "apply", request.model_dump(mode="json"), actor="operator", channel="api", tier="full_operator"
+    )
+    assert isinstance(armed, ApplyResult) and armed.status == "awaiting_dead_man_confirm"
