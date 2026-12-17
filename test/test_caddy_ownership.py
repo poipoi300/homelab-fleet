@@ -215,7 +215,7 @@ async def test_apply_writes_only_managed_servers_and_keeps_other_settings() -> N
     assert "remote_ip" not in servers["homelab_fleet_https"]["routes"][0]["match"][0]
     lan_hosts = [route["match"][0]["host"] for route in servers["homelab_fleet_lan_http"]["routes"]]
     tls_hosts = [route["match"][0]["host"] for route in servers["homelab_fleet_https"]["routes"]]
-    assert lan_hosts == [["vault.box"]] and tls_hosts == [["vault.home.arpa"]]
+    assert lan_hosts == [["vault.box"], ["sillytavern.box"]] and tls_hosts == [["vault.home.arpa"]]
     assert servers["homelab_fleet_lan_http"]["routes"][0]["@id"] == "homelab-fleet:http-fleet-box"
     for server in servers.values():
         for route in server["routes"]:

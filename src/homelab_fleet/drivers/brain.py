@@ -32,6 +32,7 @@ from homelab_fleet.domain.topology import (
     TopologyGraph,
     WireGuardPeerEdgeData,
     WireGuardVpnConfig,
+    effective_compose_service,
 )
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.caddyfile import (
@@ -1069,7 +1070,15 @@ class CaddyDriver:
                 replace_snippet(path, snippet)
                 touched[path] = priors[path]
             adapted = await adapt_caddyfile(client, base, cfg.caddyfile_path)
-            check_adapted(adapted, expected_route_ids, render_id, cfg.caddyfile_path, cfg.caddyfile_snippet_path)
+            check_adapted(
+                adapted,
+                expected_route_ids,
+                render_id,
+                cfg.caddyfile_path,
+                cfg.caddyfile_snippet_path,
+                http_port=cfg.http_port,
+                https_port=cfg.https_port,
+            )
             if not _same_config(_admin_settings(adapted), _admin_settings(running)):
                 # A moved or reconfigured Admin API could leave the dead-man rollback unable to reach Caddy.
                 raise DriverError(
@@ -1598,14 +1607,13 @@ class AppServiceDriver:
 
         override_unit = node.overrides.get("systemd_unit")
         compose_file = node.overrides.get("compose_file")
-        compose_service = node.overrides.get("compose_service")
+        compose_service = effective_compose_service(node)
         will_exec_systemd = node.config.runtime == "systemd" and isinstance(override_unit, str) and bool(override_unit)
         will_exec_compose = (
             node.config.runtime == "docker"
             and isinstance(compose_file, str)
             and bool(compose_file)
-            and isinstance(compose_service, str)
-            and bool(compose_service)
+            and compose_service is not None
         )
         if require_local or will_exec_systemd or will_exec_compose:
             self._check_local_execution(node, graph, ctx)

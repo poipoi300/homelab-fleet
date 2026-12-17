@@ -121,8 +121,11 @@ async def test_cname15_pihole_projects_and_reconciles_hostname_cname() -> None:
         DnsRecordEdgeData(fqdn="sillytavern.box", record_type="CNAME", target_host="brain-1.home.arpa"),
     )
     other_nodes = [pihole_node if n.id == "pihole-1" else n for n in graph.nodes]
-    before = TopologyGraph(racks=graph.racks, nodes=other_nodes, edges=list(graph.edges))
-    after = TopologyGraph(racks=graph.racks, nodes=other_nodes, edges=[*graph.edges, explicit])
+    base_edges = [
+        e for e in graph.edges if not (isinstance(e.data, DnsRecordEdgeData) and e.data.record_type == "CNAME")
+    ]
+    before = TopologyGraph(racks=graph.racks, nodes=other_nodes, edges=base_edges)
+    after = TopologyGraph(racks=graph.racks, nodes=other_nodes, edges=[*base_edges, explicit])
 
     _hosts, cnames = desired_dns_records(pihole_node, after)
     assert "sillytavern.box,brain-1.home.arpa" in cnames

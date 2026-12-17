@@ -33,7 +33,14 @@ from homelab_fleet.domain.service_contract import (
     validate_sha256_hex,
     validate_systemd_unit,
 )
-from homelab_fleet.domain.topology import AppServiceConfig, Draft, HttpUpstreamEdgeData
+from homelab_fleet.domain.topology import (
+    AppServiceConfig,
+    Draft,
+    HostsWorkloadEdgeData,
+    HttpUpstreamEdgeData,
+    TopologyEdge,
+    TopologyGraph,
+)
 from homelab_fleet.drivers import service_contract
 from homelab_fleet.drivers.base import NodeObservation
 from homelab_fleet.drivers.protocol import DriverContext, DriverError
@@ -77,6 +84,41 @@ class _StubRunner:
         del env, stdin_bytes, timeout_s
         self.calls.append(list(argv))
         return (self.fail_rc, "", "err" if self.fail_rc else "")
+
+
+def _with_workstation_sillytavern_contract(graph: TopologyGraph) -> TopologyGraph:
+    """Return a graph with `sillytavern-app` modeled as a local workstation systemd on-demand contract."""
+    nodes = [
+        n.model_copy(
+            update={
+                "config": n.config.model_copy(
+                    update={
+                        "host_node_id": "workstation-1",
+                        "runtime": "systemd",
+                        "bind_host": "127.0.0.1",
+                        "launch_url": "http://127.0.0.1:8000",
+                        "lifecycle_policy": "on_demand",
+                        "service_contract_id": "sillytavern",
+                        "compose_service": None,
+                    }
+                )
+            }
+        )
+        if n.id == "sillytavern-app" and isinstance(n.config, AppServiceConfig)
+        else n
+        for n in graph.nodes
+    ]
+    edges = [e for e in graph.edges if e.id not in {"host-brain-sillytavern", "http-sillytavern"}] + [
+        TopologyEdge(
+            id="host-pc-sillytavern",
+            source_node="workstation-1",
+            source_socket="workloads",
+            target_node="sillytavern-app",
+            target_socket="hosted-on",
+            data=HostsWorkloadEdgeData(isolation="native"),
+        )
+    ]
+    return TopologyGraph(racks=graph.racks, nodes=nodes, edges=edges)
 
 
 def _sillytavern_contract_dict() -> dict[str, object]:
@@ -174,7 +216,7 @@ def test_service_contract_schema_validation_and_exposure_transforms() -> None:
     # R2: auth_required=True is mandatory in contract so toggle is omitted from form schema and refused server-side
     assert "auth_required" not in form_schema["properties"]  # type: ignore[operator]
 
-    graph = default_topology()
+    graph = _with_workstation_sillytavern_contract(default_topology())
     assert infer_exposure_mode(graph.node_map()["sillytavern-app"], graph) == "loopback"
 
     # R2: Refuses disabling auth_required when contract requires it
@@ -434,6 +476,11 @@ async def test_capabilities_service_pin_ondemand_toggle_exposure_and_actions(tmp
         assert isinstance(planner, PlannerService)
         assert isinstance(dash, DashboardService)
 
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision,
+            next_graph=_with_workstation_sillytavern_contract(topo.committed),
+            label="setup-ws-contract",
+        )
         await inv.update_config(InventoryConfig(local_host_node_id="workstation-1", forge_scan_roots=[str(repos)]))
         await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
 
@@ -625,7 +672,7 @@ def test_seed_corrections_migrates_legacy_sillytavern_and_loader_edge_cases(
     """Seed corrections upgrade legacy external SillyTavern; loader rejects malformed/ancestor-writable/missing."""
     from homelab_fleet.domain.seed import build_seed_corrections_graph
 
-    graph = default_topology()
+    graph = _with_workstation_sillytavern_contract(default_topology())
     legacy_nodes = []
     for n in graph.nodes:
         if n.id == "sillytavern-app" and isinstance(n.config, AppServiceConfig):
@@ -648,12 +695,14 @@ def test_seed_corrections_migrates_legacy_sillytavern_and_loader_edge_cases(
             legacy_nodes.append(n)
     legacy_graph = graph.model_copy(update={"nodes": legacy_nodes})
     migrated, changes = build_seed_corrections_graph(legacy_graph)
-    assert any("on-demand contract" in c for c in changes)
+    assert any("docker on brain-1" in c for c in changes)
     st_after = migrated.node_map()["sillytavern-app"]
     assert isinstance(st_after.config, AppServiceConfig)
-    assert st_after.config.runtime == "systemd"
-    assert st_after.config.lifecycle_policy == "on_demand"
-    assert st_after.config.service_contract_id == "sillytavern"
+    assert st_after.config.host_node_id == "brain-1"
+    assert st_after.config.runtime == "docker"
+    assert st_after.config.lifecycle_policy == "desired_state"
+    assert st_after.config.service_contract_id is None
+    assert st_after.config.compose_service == "sillytavern"
 
     # Loader edge cases: nonexistent root, malformed JSON, schema-invalid JSON, group-writable ancestor, missing ID
     root = tmp_path / "scan"
@@ -719,7 +768,7 @@ async def test_driver_disabled_lifecycle_and_unpinned_action_refusal(tmp_path: P
     assert "LoadedServiceContract" in repr(loaded[0])
     sha = loaded[0].descriptor_sha256
 
-    graph = default_topology()
+    graph = _with_workstation_sillytavern_contract(default_topology())
     st_node = graph.node_map()["sillytavern-app"]
     assert isinstance(st_node.config, AppServiceConfig)
     disabled_node = st_node.model_copy(

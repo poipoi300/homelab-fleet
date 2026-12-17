@@ -15,6 +15,7 @@ from homelab_fleet.domain.secrets import assert_no_inline_secrets, find_secret_v
 from homelab_fleet.domain.ui import ui
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+COMPOSE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 LINUX_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 BLADE_HOSTNAME_RE = re.compile(r"^truenas-r([1-9][0-9]*)-c([1-9][0-9]*)$")
@@ -63,6 +64,15 @@ def validate_slug(value: str, label: str = "id") -> str:
     if not SLUG_RE.fullmatch(value):
         raise ValueError(f"{label} must match ^[a-z0-9][a-z0-9-]{{0,62}}$")
     return value
+
+
+def validate_compose_service(value: str, label: str = "compose_service") -> str:
+    """Validate a Docker Compose service name without leading '-' flags, control chars, or inline secrets."""
+    cleaned = validate_no_control_chars(value, label).strip()
+    if not COMPOSE_SERVICE_RE.fullmatch(cleaned):
+        raise ValueError(f"{label} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$")
+    assert_no_inline_secrets(cleaned, label)
+    return cleaned
 
 
 def bounded_slug(prefix: str, core: str, suffix: str = "", *, max_len: int = 63) -> str:
@@ -696,6 +706,15 @@ class AppServiceConfig(BaseModel):
             visible_if={"field": "runtime", "equals": "forge_project"},
         ),
     )
+    compose_service: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="code",
+            group="Docker",
+            visible_if={"field": "runtime", "equals": "docker"},
+            help="Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+        ),
+    )
     service_contract_id: str | None = Field(
         default=None,
         json_schema_extra=ui(
@@ -741,6 +760,15 @@ class AppServiceConfig(BaseModel):
         cleaned = validate_no_control_chars(value, "app_service")
         assert_no_inline_secrets(cleaned, "app_service")
         return cleaned
+
+    @field_validator("compose_service", mode="before")
+    @classmethod
+    def _check_compose_service(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("compose_service must be a string")
+        return None if not value.strip() else validate_compose_service(value, "compose_service")
 
     @field_validator("service_contract_id")
     @classmethod
@@ -1210,6 +1238,21 @@ class FleetNode(BaseModel):
         if self.kind == "prometheus_server" and self.control_plane_role != "workload":
             raise ValueError("prometheus_server monitoring nodes must keep control_plane_role='workload'")
         return self
+
+
+def effective_compose_service(node: FleetNode) -> str | None:
+    """Return the validated Docker Compose service name from `config.compose_service` or legacy `overrides`."""
+    if not isinstance(node.config, AppServiceConfig):
+        return None
+    if node.config.compose_service is not None:
+        return node.config.compose_service
+    raw = node.overrides.get("compose_service")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return validate_compose_service(raw, "compose_service")
+    except ValueError:
+        return None
 
 
 # --- Typed edge data (discriminated union) ---

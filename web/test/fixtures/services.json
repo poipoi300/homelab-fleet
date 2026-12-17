@@ -70,6 +70,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -2606,6 +2627,27 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Dashboard"
+                  }
+                },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "controllable": {
@@ -5168,6 +5210,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -7724,6 +7787,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -10250,6 +10334,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -12731,6 +12836,27 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Dashboard"
+                  }
+                },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "controllable": {
@@ -15741,6 +15867,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -18259,6 +18406,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -20178,6 +20346,27 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Dashboard"
+                  }
+                },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "controllable": {
@@ -22745,6 +22934,27 @@
               "type": "string",
               "x-ui": {
                 "group": "Dashboard"
+              }
+            },
+            "compose_service": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Compose Service",
+              "x-ui": {
+                "format": "code",
+                "group": "Docker",
+                "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                "visible_if": {
+                  "equals": "docker",
+                  "field": "runtime"
+                }
               }
             },
             "controllable": {
@@ -26134,6 +26344,158 @@
         "min_tier": "read_only",
         "output_schema": {
           "$defs": {
+            "DeployedRevisionSummary": {
+              "additionalProperties": false,
+              "description": "Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.",
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "built_at": {
+                  "title": "Built At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "commits_behind": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Commits Behind"
+                },
+                "compose_service": {
+                  "title": "Compose Service",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "deployed_sha": {
+                  "title": "Deployed Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "last_build_ok": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Build Ok"
+                },
+                "last_checked_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Checked At",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Node Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "repo": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Repo",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "current",
+                    "stale",
+                    "recorded"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "current": "good",
+                      "recorded": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "target_sha": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Target Sha",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "compose_service",
+                "deployed_sha",
+                "built_at",
+                "status"
+              ],
+              "title": "DeployedRevisionSummary",
+              "type": "object"
+            },
             "ServiceCard": {
               "additionalProperties": false,
               "description": "One clickable service card shown on the default Dashboard landing page.",
@@ -26146,6 +26508,18 @@
                   "default": false,
                   "title": "Controllable",
                   "type": "boolean"
+                },
+                "deployed_revision": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/DeployedRevisionSummary"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Deployed git commit SHA and build metadata for git-backed Compose workloads, reported separately from HTTP health probe status."
                 },
                 "drift": {
                   "default": false,
@@ -26367,6 +26741,160 @@
         "interactive_only": false,
         "min_tier": "apply_safe",
         "output_schema": {
+          "$defs": {
+            "DeployedRevisionSummary": {
+              "additionalProperties": false,
+              "description": "Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.",
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "built_at": {
+                  "title": "Built At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "commits_behind": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Commits Behind"
+                },
+                "compose_service": {
+                  "title": "Compose Service",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "deployed_sha": {
+                  "title": "Deployed Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "last_build_ok": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Build Ok"
+                },
+                "last_checked_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Checked At",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Node Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "repo": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Repo",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "current",
+                    "stale",
+                    "recorded"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "current": "good",
+                      "recorded": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "target_sha": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Target Sha",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "compose_service",
+                "deployed_sha",
+                "built_at",
+                "status"
+              ],
+              "title": "DeployedRevisionSummary",
+              "type": "object"
+            }
+          },
           "additionalProperties": false,
           "description": "One clickable service card shown on the default Dashboard landing page.",
           "properties": {
@@ -26378,6 +26906,18 @@
               "default": false,
               "title": "Controllable",
               "type": "boolean"
+            },
+            "deployed_revision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeployedRevisionSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Deployed git commit SHA and build metadata for git-backed Compose workloads, reported separately from HTTP health probe status."
             },
             "drift": {
               "default": false,
@@ -26586,6 +27126,158 @@
     "id": "dashboard",
     "state_schema": {
       "$defs": {
+        "DeployedRevisionSummary": {
+          "additionalProperties": false,
+          "description": "Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.",
+          "properties": {
+            "branch": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Branch",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "built_at": {
+              "title": "Built At",
+              "type": "number",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "commits_behind": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Commits Behind"
+            },
+            "compose_service": {
+              "title": "Compose Service",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "deployed_sha": {
+              "title": "Deployed Sha",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "last_build_ok": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Build Ok"
+            },
+            "last_checked_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Checked At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Node Id",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "repo": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repo",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "status": {
+              "enum": [
+                "current",
+                "stale",
+                "recorded"
+              ],
+              "title": "Status",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "current": "good",
+                  "recorded": "info",
+                  "stale": "warn"
+                }
+              }
+            },
+            "target_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Sha",
+              "x-ui": {
+                "format": "code"
+              }
+            }
+          },
+          "required": [
+            "compose_service",
+            "deployed_sha",
+            "built_at",
+            "status"
+          ],
+          "title": "DeployedRevisionSummary",
+          "type": "object"
+        },
         "ServiceCard": {
           "additionalProperties": false,
           "description": "One clickable service card shown on the default Dashboard landing page.",
@@ -26598,6 +27290,18 @@
               "default": false,
               "title": "Controllable",
               "type": "boolean"
+            },
+            "deployed_revision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeployedRevisionSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Deployed git commit SHA and build metadata for git-backed Compose workloads, reported separately from HTTP health probe status."
             },
             "drift": {
               "default": false,
@@ -27453,6 +28157,27 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Dashboard"
+                  }
+                },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "controllable": {
@@ -30006,6 +30731,27 @@
                   "type": "string",
                   "x-ui": {
                     "group": "Dashboard"
+                  }
+                },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
                   }
                 },
                 "controllable": {
@@ -36382,6 +37128,27 @@
                     "group": "Dashboard"
                   }
                 },
+                "compose_service": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Compose Service",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Docker",
+                    "help": "Docker Compose service name used to match deployed-revision metadata and local compose controls.",
+                    "visible_if": {
+                      "equals": "docker",
+                      "field": "runtime"
+                    }
+                  }
+                },
                 "controllable": {
                   "default": true,
                   "title": "Controllable",
@@ -38886,6 +39653,158 @@
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
+            "DeployedRevisionSummary": {
+              "additionalProperties": false,
+              "description": "Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.",
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "built_at": {
+                  "title": "Built At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "commits_behind": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Commits Behind"
+                },
+                "compose_service": {
+                  "title": "Compose Service",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "deployed_sha": {
+                  "title": "Deployed Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "last_build_ok": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Build Ok"
+                },
+                "last_checked_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Checked At",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Node Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "repo": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Repo",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "current",
+                    "stale",
+                    "recorded"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "current": "good",
+                      "recorded": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "target_sha": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Target Sha",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "compose_service",
+                "deployed_sha",
+                "built_at",
+                "status"
+              ],
+              "title": "DeployedRevisionSummary",
+              "type": "object"
+            },
             "DiscoveredService": {
               "additionalProperties": false,
               "description": "One app or service found during read-only inventory discovery.",
@@ -39034,6 +39953,13 @@
             }
           },
           "properties": {
+            "deployed_revisions": {
+              "items": {
+                "$ref": "#/$defs/DeployedRevisionSummary"
+              },
+              "title": "Deployed Revisions",
+              "type": "array"
+            },
             "discovered_services": {
               "items": {
                 "$ref": "#/$defs/DiscoveredService"
@@ -39481,6 +40407,158 @@
         "min_tier": "plan_only",
         "output_schema": {
           "$defs": {
+            "DeployedRevisionSummary": {
+              "additionalProperties": false,
+              "description": "Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.",
+              "properties": {
+                "branch": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Branch",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "built_at": {
+                  "title": "Built At",
+                  "type": "number",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "commits_behind": {
+                  "anyOf": [
+                    {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Commits Behind"
+                },
+                "compose_service": {
+                  "title": "Compose Service",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "deployed_sha": {
+                  "title": "Deployed Sha",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "last_build_ok": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Build Ok"
+                },
+                "last_checked_at": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Last Checked At",
+                  "x-ui": {
+                    "format": "relative-time"
+                  }
+                },
+                "node_id": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Node Id",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "repo": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Repo",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                },
+                "status": {
+                  "enum": [
+                    "current",
+                    "stale",
+                    "recorded"
+                  ],
+                  "title": "Status",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "badge",
+                    "tones": {
+                      "current": "good",
+                      "recorded": "info",
+                      "stale": "warn"
+                    }
+                  }
+                },
+                "target_sha": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Target Sha",
+                  "x-ui": {
+                    "format": "code"
+                  }
+                }
+              },
+              "required": [
+                "compose_service",
+                "deployed_sha",
+                "built_at",
+                "status"
+              ],
+              "title": "DeployedRevisionSummary",
+              "type": "object"
+            },
             "DiscoveredService": {
               "additionalProperties": false,
               "description": "One app or service found during read-only inventory discovery.",
@@ -39629,6 +40707,13 @@
             }
           },
           "properties": {
+            "deployed_revisions": {
+              "items": {
+                "$ref": "#/$defs/DeployedRevisionSummary"
+              },
+              "title": "Deployed Revisions",
+              "type": "array"
+            },
             "discovered_services": {
               "items": {
                 "$ref": "#/$defs/DiscoveredService"
@@ -39687,6 +40772,23 @@
     "config_schema": {
       "additionalProperties": false,
       "properties": {
+        "deployed_revisions_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deployed Revisions Path",
+          "x-ui": {
+            "format": "path",
+            "help": "Optional read-only JSON metadata file written by homelab-autoupdate.sh with deployed commit SHAs and build timestamps for git-backed Compose services.",
+            "placeholder": "/data/deployed-revisions.json"
+          }
+        },
         "enable_background_polling": {
           "default": true,
           "title": "Enable Background Polling",
@@ -39745,6 +40847,158 @@
     "id": "inventory",
     "state_schema": {
       "$defs": {
+        "DeployedRevisionSummary": {
+          "additionalProperties": false,
+          "description": "Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.",
+          "properties": {
+            "branch": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Branch",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "built_at": {
+              "title": "Built At",
+              "type": "number",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "commits_behind": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Commits Behind"
+            },
+            "compose_service": {
+              "title": "Compose Service",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "deployed_sha": {
+              "title": "Deployed Sha",
+              "type": "string",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "last_build_ok": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Build Ok"
+            },
+            "last_checked_at": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Last Checked At",
+              "x-ui": {
+                "format": "relative-time"
+              }
+            },
+            "node_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Node Id",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "repo": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repo",
+              "x-ui": {
+                "format": "code"
+              }
+            },
+            "status": {
+              "enum": [
+                "current",
+                "stale",
+                "recorded"
+              ],
+              "title": "Status",
+              "type": "string",
+              "x-ui": {
+                "format": "badge",
+                "tones": {
+                  "current": "good",
+                  "recorded": "info",
+                  "stale": "warn"
+                }
+              }
+            },
+            "target_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Target Sha",
+              "x-ui": {
+                "format": "code"
+              }
+            }
+          },
+          "required": [
+            "compose_service",
+            "deployed_sha",
+            "built_at",
+            "status"
+          ],
+          "title": "DeployedRevisionSummary",
+          "type": "object"
+        },
         "DiscoveredService": {
           "additionalProperties": false,
           "description": "One app or service found during read-only inventory discovery.",
@@ -39893,6 +41147,13 @@
         }
       },
       "properties": {
+        "deployed_revisions": {
+          "items": {
+            "$ref": "#/$defs/DeployedRevisionSummary"
+          },
+          "title": "Deployed Revisions",
+          "type": "array"
+        },
         "discovered_services": {
           "items": {
             "$ref": "#/$defs/DiscoveredService"

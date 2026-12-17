@@ -128,6 +128,7 @@ const ACRONYMS: Record<string, string> = {
   mcp: "MCP",
   os: "OS",
   poe: "PoE",
+  sha: "SHA",
   sha256: "SHA256",
   ssh: "SSH",
   sso: "SSO",

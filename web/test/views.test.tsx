@@ -2322,6 +2322,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             has_capabilities: true,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
           {
             node_id: "st-starting",
@@ -2341,6 +2342,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             has_capabilities: false,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
           {
             node_id: "st-unpinned",
@@ -2360,6 +2362,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             has_capabilities: true,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
         ]}
         capabilities={[
@@ -2521,6 +2524,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             has_capabilities: false,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
         ]}
         onToggle={(id, next) => dualToggled.push([id, next])}
@@ -2558,6 +2562,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             has_capabilities: false,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
           {
             node_id: "st-drift",
@@ -2577,6 +2582,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             has_capabilities: false,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
         ]}
         onToggle={(id, next) => toggled.push([id, next])}
@@ -2665,6 +2671,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
               has_capabilities: true,
               runtime: "systemd",
               tags: [],
+              deployed_revision: null,
             },
             {
               node_id: "unpinned-app",
@@ -2684,6 +2691,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
               has_capabilities: true,
               runtime: "systemd",
               tags: [],
+              deployed_revision: null,
             },
           ],
         },
@@ -2830,6 +2838,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             port: 443,
             runtime: "docker",
             tags: [],
+            deployed_revision: null,
           },
           {
             node_id: "public-only",
@@ -2849,6 +2858,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             port: 443,
             runtime: "docker",
             tags: [],
+            deployed_revision: null,
           },
         ]}
         categories={["Apps"]}
@@ -2882,6 +2892,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       port: 9090,
       runtime: "prometheus",
       tags: [],
+      deployed_revision: null,
     };
     render(
       <DashboardView
@@ -2951,6 +2962,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       port: 9090,
       runtime: "prometheus",
       tags: [],
+      deployed_revision: null,
     };
     const view = () => (
       <DashboardView cards={[card]} categories={["Monitoring"]} onToggle={() => {}} />
@@ -3299,6 +3311,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             port: 8080,
             runtime: "external",
             tags: [],
+            deployed_revision: null,
           },
           {
             node_id: "workstation-1",
@@ -3318,6 +3331,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
             port: 8780,
             runtime: "systemd",
             tags: [],
+            deployed_revision: null,
           },
         ]}
         categories={["Infrastructure", "Hosts"]}
@@ -3389,5 +3403,121 @@ describe("Plan generated-artifact diffs", () => {
     expect(screen.getByText("- - job_name: node")).toBeTruthy();
     expect(screen.getByText("+ - job_name: homelab-fleet")).toBeTruthy();
     expect(screen.getByText("scrape_configs:", { exact: false })).toBeTruthy();
+  });
+});
+
+describe("DashboardView deployed revisions", () => {
+  test("surfaces healthy-but-stale, current, build-failed, and offline+current independently of HTTP health", () => {
+    const baseCard = {
+      category: "AI & Creative",
+      host_label: "Brain & Interconnect",
+      launch_note: null,
+      public_url: null,
+      port: 8000,
+      status_source: "observed" as const,
+      drift: false,
+      controllable: false,
+      enabled: true,
+      lifecycle_policy: "desired_state" as const,
+      has_capabilities: false,
+      runtime: "docker",
+      tags: ["ai", "docker"],
+    };
+    render(
+      <DashboardView
+        categories={["AI & Creative"]}
+        cards={[
+          {
+            ...baseCard,
+            node_id: "sillytavern-stale",
+            title: "SillyTavern",
+            launch_url: "http://sillytavern.box",
+            status: "online",
+            deployed_revision: {
+              node_id: "sillytavern-stale",
+              compose_service: "sillytavern",
+              deployed_sha: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              built_at: 1765886280,
+              branch: "main",
+              target_sha: "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              commits_behind: 3,
+              status: "stale",
+              last_checked_at: 1765886400,
+              last_build_ok: true,
+              repo: "SillyTavern/SillyTavern",
+            },
+          },
+          {
+            ...baseCard,
+            node_id: "sillytavern-current",
+            title: "Current App",
+            launch_url: "http://current.box",
+            status: "offline",
+            deployed_revision: {
+              node_id: "sillytavern-current",
+              compose_service: "current",
+              deployed_sha: "3333333ccccccccccccccccccccccccccccccccc",
+              built_at: 1765886280,
+              branch: null,
+              target_sha: "3333333ccccccccccccccccccccccccccccccccc",
+              commits_behind: 0,
+              status: "current",
+              last_checked_at: null,
+              last_build_ok: true,
+              repo: null,
+            },
+          },
+          {
+            ...baseCard,
+            node_id: "sillytavern-failed-build",
+            title: "Failed Build App",
+            launch_url: "http://failed-build.box",
+            status: "online",
+            deployed_revision: {
+              node_id: "sillytavern-failed-build",
+              compose_service: "failed-build",
+              deployed_sha: "4444444ddddddddddddddddddddddddddddddddd",
+              built_at: Number.NaN,
+              branch: "release",
+              target_sha: "5555555eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              commits_behind: null,
+              status: "stale",
+              last_checked_at: null,
+              last_build_ok: false,
+              repo: null,
+            },
+          },
+          {
+            ...baseCard,
+            node_id: "no-rev-app",
+            title: "Static App",
+            launch_url: "http://static.box",
+            status: "online",
+            deployed_revision: null,
+          },
+        ]}
+        onToggle={() => {}}
+      />,
+    );
+
+    const rows = screen.getAllByTestId("deployed-revision");
+    // Static App with deployed_revision=null emits no revision container.
+    expect(rows).toHaveLength(3);
+    // Healthy-but-stale shows online AND stale badge, SHA lag arrow, commits behind, branch, and UTC timestamp.
+    expect(screen.getAllByText("online").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("stale")).toHaveLength(2);
+    expect(screen.getByText("1111111")).toBeTruthy();
+    expect(screen.getByText("2222222")).toBeTruthy();
+    expect(screen.getByText("(3 behind)")).toBeTruthy();
+    expect(screen.getByText("main")).toBeTruthy();
+    expect(screen.getAllByText("2025-12-16 11:58 UTC").length).toBeGreaterThanOrEqual(1);
+    // Offline-but-current shows offline health badge with quiet SHA chip and omits "(0 behind)".
+    expect(screen.getByText("offline")).toBeTruthy();
+    expect(screen.getByText("3333333")).toBeTruthy();
+    expect(screen.queryByText("(0 behind)")).toBeNull();
+    // Failed build surfaces explicit build failed badge and tolerates non-finite built_at without throwing.
+    expect(screen.getByText("build failed")).toBeTruthy();
+    expect(screen.getByText("4444444")).toBeTruthy();
+    expect(screen.getByText("5555555")).toBeTruthy();
   });
 });

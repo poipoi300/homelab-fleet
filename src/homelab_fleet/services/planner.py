@@ -38,6 +38,7 @@ from homelab_fleet.domain.topology import (
     PrometheusServerConfig,
     TopologyGraph,
     bounded_slug,
+    effective_compose_service,
     validate_slug,
 )
 from homelab_fleet.domain.ui import ui
@@ -557,8 +558,8 @@ class PlannerService(Service[PlannerConfig, PlannerState]):
             return bool(str(node.overrides.get("systemd_unit")).strip())
         if node.config.runtime == "docker":
             cf = node.overrides.get("compose_file")
-            cs = node.overrides.get("compose_service")
-            return isinstance(cf, str) and bool(cf.strip()) and isinstance(cs, str) and bool(cs.strip())
+            cs = effective_compose_service(node)
+            return isinstance(cf, str) and bool(cf.strip()) and cs is not None
         return False
 
     @staticmethod
