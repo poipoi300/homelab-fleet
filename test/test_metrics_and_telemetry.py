@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import NamedTuple
 from unittest.mock import AsyncMock
@@ -46,6 +46,17 @@ from homelab_fleet.drivers.unifi import UniFiSwitchDriver
 from homelab_fleet.server import build_runtime
 from homelab_fleet.services import inventory as inventory_mod
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService
+
+
+def _on_app_loop[T](client: TestClient, func: Callable[..., Awaitable[T]], *args: object) -> T:
+    """Run `func(*args)` on the event loop serving `client`, the loop that also owns the runtime's asyncio locks.
+
+    `asyncio.run` from the test thread would wait on those locks from a second loop, and a release on the app's
+    thread never wakes that loop.
+    """
+    portal = client.portal
+    assert portal is not None, "call this inside `with TestClient(...)`"
+    return portal.call(func, *args)
 
 
 class _CountingObserverDriver:
@@ -354,7 +365,7 @@ def test_prometheus_metrics_endpoint_auth_and_query_action(tmp_path: Path) -> No
         )
         assert cfg_resp.status_code == 200
         old_ts = time.time() - 1000.0
-        asyncio.run(rt.metrics_db.record_batch([("cf-edge", "records_observed", old_ts, 7.0)]))
+        _on_app_loop(client, rt.metrics_db.record_batch, [("cf-edge", "records_observed", old_ts, 7.0)])
         slow_ok = client.get("/metrics", headers=headers)
         assert slow_ok.status_code == 200
         assert 'homelab_fleet_records_observed{node_id="cf-edge"} 7 ' in slow_ok.text
@@ -874,10 +885,10 @@ def test_static_prometheus_gauges_survive_restart_and_prune_on_empty_topology(tm
     reg1.register(_StubNasDriver(offline=False))
     rt1 = build_runtime(paths, driver_registry=reg1)
     app1 = create_app(rt1, trusted_proxies=("127.0.0.1",), allow_local_operator=False)
-    with TestClient(app1, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)):
+    with TestClient(app1, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as c1:
         inv1 = rt1.services["inventory"]
         assert isinstance(inv1, InventoryService)
-        asyncio.run(inv1.probe_fleet(NoInput()))
+        _on_app_loop(c1, inv1.probe_fleet, NoInput())
 
     # Process 2 (after restart): offline probe STILL keeps persisted vms_total alongside vms_running on /metrics
     reg2 = LiveDriverRegistry()
@@ -887,17 +898,17 @@ def test_static_prometheus_gauges_survive_restart_and_prune_on_empty_topology(tm
     with TestClient(app2, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as c2:
         inv2 = rt2.services["inventory"]
         assert isinstance(inv2, InventoryService)
-        asyncio.run(inv2.probe_fleet(NoInput()))
+        _on_app_loop(c2, inv2.probe_fleet, NoInput())
         prom = c2.get("/metrics", headers=headers)
         assert prom.status_code == 200
         assert 'homelab_fleet_vms_running{node_id="truenas-r1-c1"} 1 ' in prom.text
         assert 'homelab_fleet_vms_total{node_id="truenas-r1-c1"} 2 ' in prom.text
 
         # R4: Even with a pre-upgrade legacy metric_samples vms_total row, emptying topology removes it from /metrics!
-        asyncio.run(rt2.metrics_db.record_batch([("truenas-r1-c1", "vms_total", time.time(), 2.0)]))
+        _on_app_loop(c2, rt2.metrics_db.record_batch, [("truenas-r1-c1", "vms_total", time.time(), 2.0)])
         empty_graph = TopologyGraph(schema_version=1, revision=99, racks=[], nodes=[], edges=[])
-        asyncio.run(rt2.db.kv_put("topology", "committed", empty_graph.model_dump(mode="json")))
-        asyncio.run(inv2.probe_fleet(NoInput()))
+        _on_app_loop(c2, rt2.db.kv_put, "topology", "committed", empty_graph.model_dump(mode="json"))
+        _on_app_loop(c2, inv2.probe_fleet, NoInput())
         prom_empty = c2.get("/metrics", headers=headers)
         assert prom_empty.status_code == 200
         assert 'homelab_fleet_vms_total{node_id="truenas-r1-c1"}' not in prom_empty.text
