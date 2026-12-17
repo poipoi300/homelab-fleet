@@ -438,6 +438,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -485,6 +512,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -2935,6 +2976,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -2982,6 +3050,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -5454,6 +5536,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -5501,6 +5610,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -7969,6 +8092,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -8016,6 +8166,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -10454,6 +10618,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -10501,6 +10692,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -12896,6 +13101,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -12943,6 +13175,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -15863,6 +16109,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -15910,6 +16183,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -18289,6 +18576,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -18336,6 +18650,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -20220,6 +20548,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -20267,6 +20622,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -22746,6 +23115,33 @@
         "CaddyProxyConfig": {
           "additionalProperties": false,
           "properties": {
+            "caddyfile_path": {
+              "default": "/etc/caddy/Caddyfile",
+              "title": "Caddyfile Path",
+              "type": "string",
+              "x-ui": {
+                "format": "code",
+                "group": "Management",
+                "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+              }
+            },
+            "caddyfile_snippet_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Caddyfile Snippet Path",
+              "x-ui": {
+                "format": "code",
+                "group": "Management",
+                "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+              }
+            },
             "deployment": {
               "default": "docker_compose",
               "enum": [
@@ -22793,6 +23189,20 @@
               "default": "caddy_proxy",
               "title": "Kind",
               "type": "string"
+            },
+            "management": {
+              "default": "admin_api",
+              "enum": [
+                "admin_api",
+                "caddyfile_snippet"
+              ],
+              "title": "Management",
+              "type": "string",
+              "x-ui": {
+                "group": "Management",
+                "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                "widget": "select"
+              }
             },
             "tls_mode": {
               "default": "internal",
@@ -25756,9 +26166,29 @@
                   "title": "Host Label",
                   "type": "string"
                 },
+                "launch_note": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+                  "title": "Launch Note"
+                },
                 "launch_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
                   "title": "Launch Url",
-                  "type": "string",
                   "x-ui": {
                     "format": "url"
                   }
@@ -25968,9 +26398,29 @@
               "title": "Host Label",
               "type": "string"
             },
+            "launch_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+              "title": "Launch Note"
+            },
             "launch_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Launch Url",
-              "type": "string",
               "x-ui": {
                 "format": "url"
               }
@@ -26168,9 +26618,29 @@
               "title": "Host Label",
               "type": "string"
             },
+            "launch_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Why the card has no launch link, shown in its place when `launch_url` is null.",
+              "title": "Launch Note"
+            },
             "launch_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "Launch Url",
-              "type": "string",
               "x-ui": {
                 "format": "url"
               }
@@ -27353,6 +27823,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -27400,6 +27897,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -29865,6 +30376,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -29912,6 +30450,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",
@@ -36198,6 +36750,33 @@
             "CaddyProxyConfig": {
               "additionalProperties": false,
               "properties": {
+                "caddyfile_path": {
+                  "default": "/etc/caddy/Caddyfile",
+                  "title": "Caddyfile Path",
+                  "type": "string",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: the Caddyfile as the Caddy process sees it (inside its container under docker_compose), which Caddy adapts through its Admin API."
+                  }
+                },
+                "caddyfile_snippet_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Caddyfile Snippet Path",
+                  "x-ui": {
+                    "format": "code",
+                    "group": "Management",
+                    "help": "caddyfile_snippet only: absolute path, as the control plane sees it, of the `.caddy` file homelab-fleet owns, for example /srv/homelab/Caddy/fleet.d/homelab-fleet.caddy. Its directory must exist, and the Caddyfile must import the file."
+                  }
+                },
                 "deployment": {
                   "default": "docker_compose",
                   "enum": [
@@ -36245,6 +36824,20 @@
                   "default": "caddy_proxy",
                   "title": "Kind",
                   "type": "string"
+                },
+                "management": {
+                  "default": "admin_api",
+                  "enum": [
+                    "admin_api",
+                    "caddyfile_snippet"
+                  ],
+                  "title": "Management",
+                  "type": "string",
+                  "x-ui": {
+                    "group": "Management",
+                    "help": "admin_api: homelab-fleet keeps its own servers in Caddy's JSON config through the Admin API, and refuses to write while Caddy serves sites it does not manage. caddyfile_snippet: for a Caddyfile-managed Caddy on the control plane's own host; homelab-fleet writes its sites to a snippet the Caddyfile imports, has Caddy adapt the whole Caddyfile, and loads the result through the Admin API, which the control plane must reach in both modes.",
+                    "widget": "select"
+                  }
                 },
                 "tls_mode": {
                   "default": "internal",

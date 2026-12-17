@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
+import aiosqlite
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -410,3 +413,97 @@ def test_cname15_migration_helpers_handle_odd_rows() -> None:
         db_module._drop_stored_cname_target_ips("drafts", {"graph": default_topology().model_dump(mode="json")}) is None
     )
     assert db_module._drop_stored_cname_target_ips("config", legacy) is None
+
+
+async def _cname15_open_unmigrated_database(db_path: Path) -> Database:
+    """Open a Database handle against an existing SQLite file without running `_migrate` yet."""
+    connection = await aiosqlite.connect(db_path, isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    await connection.execute("PRAGMA journal_mode=WAL")
+    await connection.execute("PRAGMA synchronous=NORMAL")
+    await connection.execute("PRAGMA busy_timeout=5000")
+    read_connection = await aiosqlite.connect(db_path, isolation_level=None)
+    read_connection.row_factory = sqlite3.Row
+    await read_connection.execute("PRAGMA query_only=ON")
+    await read_connection.execute("PRAGMA busy_timeout=5000")
+    return Database(connection, read_connection, db_path)
+
+
+@pytest.mark.parametrize("statement", ["BEGIN IMMEDIATE", "COMMIT"])
+async def test_cname15_cancelled_migration_releases_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, statement: str
+) -> None:
+    """Cancelling `_migrate` during BEGIN IMMEDIATE or COMMIT propagates CancelledError and releases the writer."""
+    db_path = tmp_path / f"data-cname15-cancel-{statement.lower().replace(' ', '-')}" / "fleet.db"
+    _cname15_seed_legacy_db(db_path)
+    database = await _cname15_open_unmigrated_database(db_path)
+    try:
+        original_execute = database._connection.execute
+        fired = False
+
+        def cancel_on_statement(sql: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal fired
+            if sql == statement and not fired:
+                fired = True
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+            return original_execute(sql, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(database._connection, "execute", cancel_on_statement)
+            migrate_task = asyncio.create_task(database._migrate())
+            with pytest.raises(asyncio.CancelledError):
+                await migrate_task
+
+        # One round trip on the writer runs everything still queued behind the cancelled statement.
+        await database.data_version()
+        assert not database._connection.in_transaction
+
+        conn = sqlite3.connect(db_path)
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            committed = json.loads(conn.execute("SELECT value FROM kv WHERE namespace = 'topology'").fetchone()[0])
+        finally:
+            conn.close()
+        legacy_edge = next(edge for edge in committed["edges"] if edge["id"] == "dns-cname15-legacy")
+        if statement == "BEGIN IMMEDIATE":
+            assert version == 1
+            assert legacy_edge["data"]["target_ip"] == "192.168.2.2"
+        else:
+            # COMMIT still ran on aiosqlite's FIFO worker thread; rollback queued behind it as a no-op.
+            assert version == len(MIGRATIONS)
+            assert legacy_edge["data"]["target_ip"] is None
+        assert not any("rewrote stored" in record.getMessage() for record in caplog.records)
+
+        # Another process can immediately open/migrate and write without hitting a held transaction lock.
+        other = await Database.open(db_path)
+        try:
+            await other.kv_put("cname15-cancel", "other-writer", "unlocked")
+        finally:
+            await other.close()
+        assert await database.kv_get("cname15-cancel", "other-writer") == "unlocked"
+    finally:
+        await database.close()
+
+
+async def test_cname15_locked_migration_keeps_original_error(tmp_path: Path) -> None:
+    """When BEGIN IMMEDIATE fails on a locked DB, `_rollback` stays a no-op and preserves OperationalError."""
+    db_path = tmp_path / "data-cname15-locked" / "fleet.db"
+    _cname15_seed_legacy_db(db_path)
+    database = await _cname15_open_unmigrated_database(db_path)
+    blocker = await aiosqlite.connect(db_path, isolation_level=None)
+    try:
+        await database._connection.execute("PRAGMA busy_timeout=0")
+        await blocker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            await database._migrate()
+        await blocker.rollback()
+
+        assert not database._connection.in_transaction
+        await database._connection.execute("PRAGMA busy_timeout=5000")
+        await database._migrate()
+        assert await database._user_version() == len(MIGRATIONS)
+    finally:
+        await blocker.close()
+        await database.close()
