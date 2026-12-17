@@ -9,6 +9,7 @@ edited, and a restart reads the same files back.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import re
 import stat
@@ -42,6 +43,10 @@ _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 # A dial address: a host name or IPv4 literal, or a bracketed IPv6 literal, and a port.
 _ADDRESS_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):[0-9]+$")
 _ERROR_LIMIT = 300
+_DEFAULT_HTTP_PORT = 80
+_DEFAULT_HTTPS_PORT = 443
+# Caddy `ParseNetworkAddress` networks that carry a host:port listener (excludes unix/unix+mode/fd sockets).
+_PORT_NETWORKS = frozenset({"tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"})
 
 
 @dataclass(frozen=True)
@@ -197,12 +202,168 @@ def _claimed_hosts(route: JsonValue) -> set[str]:
     return hosts
 
 
+def _http_app(doc: JsonValue) -> dict[str, JsonValue] | None:
+    """Return `doc["apps"]["http"]` when present as a dict, otherwise None."""
+    apps = doc.get("apps") if isinstance(doc, dict) else None
+    http_app = apps.get("http") if isinstance(apps, dict) else None
+    return http_app if isinstance(http_app, dict) else None
+
+
 def _listener_ports(name: str, server: JsonValue) -> frozenset[str]:
     """The ports a server listens on (`:80`, `192.0.2.1:80`, `udp/[::]:443` all give the port), or its own name."""
     listen = server.get("listen") if isinstance(server, dict) else None
     addresses = listen if isinstance(listen, list) else []
     ports = {address.rsplit(":", 1)[-1] for address in addresses if isinstance(address, str)}
     return frozenset(ports) if ports else frozenset({f"server {name}"})
+
+
+def _parse_port_range(text: str) -> tuple[int, int] | None:
+    """Parse a Caddy port (`80`) or inclusive port range (`80-82`) into `(start, end)`."""
+    parts = text.split("-")
+    if len(parts) not in (1, 2) or not all(part.isascii() and part.isdigit() for part in parts):
+        return None
+    start = int(parts[0])
+    end = int(parts[-1])
+    if not (1 <= start <= end <= 65535):
+        return None
+    return (start, end)
+
+
+def _normalize_bind_host(host: str) -> tuple[str | None, int | None]:
+    """Return the normalized host and known IP family, leaving wildcard hosts unspecified."""
+    if host in {"", "*"}:
+        return (None, None)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return (host.lower(), None)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.scope_id is None and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    # An unspecified address (including a scoped `::`) covers both families unless the network restricts it.
+    return (None, None) if ip.is_unspecified else (str(ip).lower(), ip.version)
+
+
+@dataclass(frozen=True)
+class _ListenAddress:
+    address: str
+    ports: tuple[int, int]
+    host: str | None
+    family: int | None
+
+    def overlaps(self, other: _ListenAddress) -> bool:
+        return (
+            self.ports[0] <= other.ports[1]
+            and other.ports[0] <= self.ports[1]
+            and (self.family is None or other.family is None or self.family == other.family)
+            and (self.host is None or other.host is None or self.host == other.host)
+        )
+
+
+def _parse_listen_address(address: str) -> _ListenAddress | None:
+    """Parse a Caddy `listen` entry that binds a host and port range."""
+    network, separator, rest = address.partition("/")
+    network = network.lower() if separator else "tcp"
+    if network not in _PORT_NETWORKS:
+        return None
+    if not separator:
+        rest = address
+    if rest.startswith("["):
+        end_bracket = rest.find("]:")
+        if end_bracket == -1:
+            return None
+        host = rest[1:end_bracket]
+        port_text = rest[end_bracket + 2 :]
+    else:
+        if rest.count(":") != 1:
+            return None
+        host, port_text = rest.split(":", 1)
+    port_range = _parse_port_range(port_text)
+    if port_range is None:
+        return None
+    normalized_host, family = _normalize_bind_host(host)
+    if network.endswith(("4", "6")):
+        family = int(network[-1])
+    return _ListenAddress(address, port_range, normalized_host, family)
+
+
+def split_bind_listeners(doc: JsonValue) -> list[str]:
+    """Return sorted listener conflicts where another server overlaps a snippet server's port and bind address.
+
+    Catches a hand-written site with `bind <addr>` (or `bind 0.0.0.0` / `bind ::`) on one of the snippet's ports,
+    which gets a server of its own and can take connections that were meant for the snippet. Also catches overlapping
+    multi-address or re-prefixed specific binds. Disjoint addresses and IP families can share a port.
+    """
+    http_app = _http_app(doc)
+    servers = http_app.get("servers") if http_app is not None else None
+    parsed: list[tuple[str, bool, list[_ListenAddress]]] = []
+    for name, server in servers.items() if isinstance(servers, dict) else []:
+        if not isinstance(server, dict):
+            continue
+        routes = server.get("routes")
+        has_snippet = any(bool(route_markers(route)) for route in (routes if isinstance(routes, list) else []))
+        listen = server.get("listen")
+        entries = [
+            binding
+            for addr in (listen if isinstance(listen, list) else [])
+            if isinstance(addr, str) and (binding := _parse_listen_address(addr)) is not None
+        ]
+        parsed.append((name, has_snippet, entries))
+    conflicts: set[str] = set()
+    for name, has_snippet, entries in parsed:
+        if not has_snippet:
+            continue
+        for other_name, _other_has_snippet, other_entries in parsed:
+            if other_name == name:
+                continue
+            for listener in entries:
+                for other in other_entries:
+                    if listener.overlaps(other):
+                        conflicts.add(f"{other.address} vs {listener.address}")
+    return sorted(conflicts)
+
+
+def _configured_http_port(http_app: Mapping[str, JsonValue], key: str, default: int, caddyfile_path: str) -> int:
+    raw = http_app.get(key)
+    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool) and raw == 0):
+        return default
+    if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 65535:
+        return raw
+    raise DriverError(f"{caddyfile_path} adapted an invalid apps.http.{key}: {raw!r}")
+
+
+def _check_http_ports(
+    doc: JsonValue, expected_route_ids: AbstractSet[str], caddyfile_path: str, *, http_port: int, https_port: int
+) -> None:
+    """Compare ports with the node when Caddy emits an HTTP app for its sites."""
+    if not isinstance(doc, dict):
+        raise DriverError(f"{caddyfile_path} adapted to a non-object config")
+    apps = doc.get("apps")
+    if apps is None:
+        if expected_route_ids:
+            raise DriverError(f"{caddyfile_path} adapted config has no apps.http")
+        return
+    if not isinstance(apps, dict):
+        raise DriverError(f"{caddyfile_path} adapted config has a non-object apps section")
+    http_app = apps.get("http")
+    if http_app is None:
+        if expected_route_ids:
+            raise DriverError(f"{caddyfile_path} adapted config has no apps.http")
+        return
+    if not isinstance(http_app, dict):
+        raise DriverError(f"{caddyfile_path} adapted config has a non-object apps.http section")
+    adapted_http = _configured_http_port(http_app, "http_port", _DEFAULT_HTTP_PORT, caddyfile_path)
+    adapted_https = _configured_http_port(http_app, "https_port", _DEFAULT_HTTPS_PORT, caddyfile_path)
+    mismatches: list[str] = []
+    if adapted_http != http_port:
+        mismatches.append(f"http_port is {adapted_http} (node has {http_port})")
+    if adapted_https != https_port:
+        mismatches.append(f"https_port is {adapted_https} (node has {https_port})")
+    if mismatches:
+        raise DriverError(
+            f"{caddyfile_path} uses different HTTP/HTTPS ports than the Caddy node ({'; '.join(mismatches)}), "
+            "so the snippet's sites would open on different ports than the Caddyfile's; align the Caddy node's "
+            "http_port/https_port or the Caddyfile's global options before applying."
+        )
 
 
 def shadowed_hosts(doc: JsonValue) -> list[str]:
@@ -213,9 +374,8 @@ def shadowed_hosts(doc: JsonValue) -> list[str]:
     site bound to one address (`bind`) gets a server of its own on the same port, which wins for that address. A
     wildcard or host-less site that names the host in a matcher of its own serves it too.
     """
-    apps = doc.get("apps") if isinstance(doc, dict) else None
-    http_app = apps.get("http") if isinstance(apps, dict) else None
-    servers = http_app.get("servers") if isinstance(http_app, dict) else None
+    http_app = _http_app(doc)
+    servers = http_app.get("servers") if http_app is not None else None
     shadowed: set[str] = set()
     listeners: list[tuple[frozenset[str], set[str], set[str]]] = []
     for name, server in servers.items() if isinstance(servers, dict) else []:
@@ -352,13 +512,22 @@ async def adapt_caddyfile(client: httpx.AsyncClient, base: str, caddyfile_path: 
 
 
 def check_adapted(
-    doc: JsonValue, expected_route_ids: AbstractSet[str], render_id: str, caddyfile_path: str, snippet_path: str
+    doc: JsonValue,
+    expected_route_ids: AbstractSet[str],
+    render_id: str,
+    caddyfile_path: str,
+    snippet_path: str,
+    *,
+    http_port: int,
+    https_port: int,
 ) -> None:
-    """Check the adapted config serves exactly the snippet just written, and no other site block claims its hosts.
+    """Check the adapted config serves the written snippet on matching ports without split or shadowing sites.
 
     Raises:
         DriverError: The Caddyfile does not import the snippet; it imports homelab-fleet sites from another file or a
-            stale copy; or a hand-written site shadows one of the snippet's hosts.
+            stale copy; the adapted `apps.http.http_port`/`https_port` differ from the Caddy node's; a hand-written
+            site shadows one of the snippet's hosts; or another server overlaps a snippet server's port via a `bind`
+            or all-addresses listener split.
     """
     found = route_markers(doc)
     missing = expected_route_ids - found
@@ -376,9 +545,17 @@ def check_adapted(
             f"{extra}: another snippet file in the import, or a stale copy where Caddy looks for the snippet. Remove "
             "it, or fix the mount so Caddy reads the file homelab-fleet writes."
         )
+    _check_http_ports(doc, expected_route_ids, caddyfile_path, http_port=http_port, https_port=https_port)
     shadowed = shadowed_hosts(doc)
     if shadowed:
         raise DriverError(
             f"{caddyfile_path} also serves {', '.join(shadowed)} outside homelab-fleet's snippet, so one site would "
             "silently override the other; remove the hand-written block before applying."
+        )
+    split = split_bind_listeners(doc)
+    if split:
+        raise DriverError(
+            f"{caddyfile_path} splits listeners on a snippet port ({', '.join(split)}). Connections may reach a "
+            "server without homelab-fleet's routes. Remove `bind` from the hand-written site, align `default_bind`, "
+            "or move the site to another port before applying."
         )
