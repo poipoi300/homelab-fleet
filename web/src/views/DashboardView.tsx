@@ -1,6 +1,7 @@
 import { ExternalLink, Power, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
+  type DashboardState,
   type DeployedRevisionSummary,
   type Draft,
   type ManagedServiceCapabilities,
@@ -15,6 +16,7 @@ import {
 import { SchemaForm } from "@/schema/SchemaForm";
 import { StatusBadge } from "@/schema/SchemaView";
 import type { JsonSchema, Tone } from "@/schema/schema";
+import { ForgeObservations } from "@/views/ForgeObservations";
 import { MetricSparkline } from "@/views/MetricsView";
 
 const SPARKLINE_PRIORITY = [
@@ -121,6 +123,7 @@ function DeployedRevisionRow({ revision }: { revision: DeployedRevisionSummary }
 export function DashboardView({
   cards,
   categories,
+  forge,
   capabilities = [],
   metricSeries,
   onQueryMetrics,
@@ -133,6 +136,7 @@ export function DashboardView({
 }: {
   cards: ServiceCard[];
   categories: string[];
+  forge?: DashboardState["forge"];
   capabilities?: ManagedServiceCapabilities[];
   metricSeries?: MetricSeries[];
   onQueryMetrics?: (params: {
@@ -704,6 +708,7 @@ export function DashboardView({
           })}
         </div>
       )}
+      {forge ? <ForgeObservations forge={forge} /> : null}
     </section>
   );
 }

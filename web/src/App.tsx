@@ -661,6 +661,7 @@ export function App({
             <DashboardView
               cards={dashboardState.cards ?? []}
               categories={dashboardState.categories ?? []}
+              forge={dashboardState.forge}
               capabilities={capabilitiesState.services ?? []}
               onQueryMetrics={disableLiveFetch ? undefined : queryMetrics}
               onToggle={(nodeId, enabled) => {
