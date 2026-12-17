@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import anyio
@@ -449,7 +449,15 @@ def _box_edge(upstream_port: int = 8222) -> TopologyEdge:
     )
 
 
-def _snippet_node(snippet: Path, caddyfile: Path, real: _RealCaddy | None = None) -> FleetNode:
+def _caddy_host_path(path: Path) -> PurePosixPath:
+    """`path` as the POSIX path the Caddy host contract needs; a Windows temp file has none, so the test skips there."""
+    if not isinstance(path, PurePosixPath):
+        pytest.skip("snippet and Caddyfile paths are absolute POSIX paths on the Caddy host")
+    return path
+
+
+def _snippet_node(snippet: PurePosixPath, caddyfile: PurePosixPath, real: _RealCaddy | None = None) -> FleetNode:
+    """caddy-1 in snippet mode. Its paths are POSIX paths on the Caddy host: a native Windows `Path` never validates."""
     caddy = default_topology().node_map()["caddy-1"]
     ports = {} if real is None else {"http_port": real.http_port, "https_port": real.https_port}
     config = CaddyProxyConfig.model_validate(
@@ -485,7 +493,11 @@ def _host(
     import_line = f"import {snippet.parent}/*.caddy\n" if imports_snippet else ""
     hand_written = _HAND_WRITTEN if real is None else _HAND_WRITTEN.replace("{\n", "{\n" + real.global_options, 1)
     caddyfile.write_text(hand_written.replace("IMPORT_LINE\n", import_line))
-    graph = _with_node(default_topology(), _snippet_node(snippet, caddyfile, real), _box_edge(upstream_port))
+    graph = _with_node(
+        default_topology(),
+        _snippet_node(_caddy_host_path(snippet), _caddy_host_path(caddyfile), real),
+        _box_edge(upstream_port),
+    )
     if real is not None:
         brain = graph.node_map()["brain-1"]
         loopback = brain.config.model_copy(update={"management_ip": "127.0.0.1"})
@@ -561,7 +573,10 @@ def test_snippet_refuses_tokens_that_could_add_directives(route: CaddyRoute) -> 
 
 def test_ipv6_addresses_are_bracketed_for_caddy() -> None:
     """Unbracketed, Caddy would read an IPv6 address's last group as its port, or dial the whole address on :80."""
-    snippet, caddyfile = Path("/srv/homelab/Caddy/fleet.d/homelab-fleet.caddy"), Path("/etc/caddy/Caddyfile")
+    snippet, caddyfile = (
+        PurePosixPath("/srv/homelab/Caddy/fleet.d/homelab-fleet.caddy"),
+        PurePosixPath("/etc/caddy/Caddyfile"),
+    )
     authenticated = TopologyEdge(
         id="http-app",
         source_node="caddy-1",
@@ -920,7 +935,9 @@ async def test_files_and_directories_homelab_fleet_does_not_own_are_refused(tmp_
     real_dir.chmod(0o755)
     linked = tmp_path / "linked.d"
     linked.symlink_to(real_dir)
-    linked_graph = _with_node(graph, _snippet_node(linked / "homelab-fleet.caddy", caddyfile))
+    linked_graph = _with_node(
+        graph, _snippet_node(_caddy_host_path(linked / "homelab-fleet.caddy"), _caddy_host_path(caddyfile))
+    )
     with pytest.raises(DriverError, match="symlinks are refused"):
         await CaddyDriver().apply_step(_step(), linked_graph, linked_graph, caddy.context())
     assert list(real_dir.iterdir()) == [] and caddy.adapts == 0
@@ -946,7 +963,7 @@ async def test_moving_the_snippet_removes_the_old_file_and_rollback_restores_bot
     caddy = _FakeCaddyHost()
     running = copy.deepcopy(caddy.config)
     moved = tmp_path / "fleet.d" / "moved.caddy"
-    after = _with_node(before, _snippet_node(moved, caddyfile))
+    after = _with_node(before, _snippet_node(_caddy_host_path(moved), _caddy_host_path(caddyfile)))
     driver = CaddyDriver()
 
     outcome = await driver.apply_step(_step(), before, after, caddy.context())
@@ -972,7 +989,7 @@ async def test_a_move_that_leaves_nothing_behind_removes_nothing(tmp_path: Path,
         before_path = tmp_path / "alias" / "fleet.d" / snippet.name
     else:
         before_path = tmp_path / "removed.d" / snippet.name
-    before = _with_node(after, _snippet_node(before_path, caddyfile))
+    before = _with_node(after, _snippet_node(_caddy_host_path(before_path), _caddy_host_path(caddyfile)))
     caddy = _FakeCaddyHost()
 
     outcome = await CaddyDriver().apply_step(_step(), before, after, caddy.context())
@@ -1304,7 +1321,7 @@ async def test_a_failed_file_restore_leaves_the_files_of_the_config_caddy_runs(
     caddy = _FakeCaddyHost()
     running = copy.deepcopy(caddy.config)
     moved = tmp_path / "fleet.d" / "moved.caddy"
-    after = _with_node(before, _snippet_node(moved, caddyfile))
+    after = _with_node(before, _snippet_node(_caddy_host_path(moved), _caddy_host_path(caddyfile)))
     driver = CaddyDriver()
     await driver.apply_step(_step(), before, after, caddy.context())
 
@@ -2294,7 +2311,7 @@ async def test_moving_snippet_from_symlink_loop_raises_driver_error(tmp_path: Pa
     loop_b = tmp_path / "loop_b"
     loop_a.symlink_to(loop_b)
     loop_b.symlink_to(loop_a)
-    before = _with_node(after, _snippet_node(loop_a / "old.caddy", caddyfile))
+    before = _with_node(after, _snippet_node(_caddy_host_path(loop_a / "old.caddy"), _caddy_host_path(caddyfile)))
 
     with pytest.raises(DriverError, match="cannot inspect previous Caddy snippet path"):
         await CaddyDriver().apply_step(_step(), before, after, _FakeCaddyHost().context())
@@ -2809,7 +2826,11 @@ async def test_live_planner_cancelling_caddy_apply_rolls_back_in_flight_and_prio
                 node=app_node.model_copy(update={"config": app_node.config.model_copy(update={"enabled": False})}),
             )
         )
-        await topo.upsert_node(UpsertNodeInput(draft_id="cancel-caddy", node=_snippet_node(snippet, caddyfile)))
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="cancel-caddy", node=_snippet_node(_caddy_host_path(snippet), _caddy_host_path(caddyfile))
+            )
+        )
         await topo.upsert_edge(UpsertEdgeInput(draft_id="cancel-caddy", edge=_box_edge()))
         plan = await planner.simulate(SimulateInput(draft_id="cancel-caddy"))
         assert not plan.blocked, plan.diagnostics
