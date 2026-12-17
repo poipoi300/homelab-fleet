@@ -1020,9 +1020,13 @@ async def test_a_failed_rollback_keeps_its_record_for_a_retry(tmp_path: Path) ->
     assert caddy.config == running and not snippet.exists() and driver._applied == {}
 
 
-async def test_a_snippet_rollback_without_the_apply_record_refuses(tmp_path: Path) -> None:
+async def test_a_snippet_rollback_without_the_apply_record_refuses() -> None:
     """A snippet node's snapshot holds no servers: without the apply's record there is nothing to put back."""
-    _snippet, _caddyfile, graph = _host(tmp_path)
+    snippet, caddyfile = (
+        PurePosixPath("/srv/homelab/Caddy/fleet.d/homelab-fleet.caddy"),
+        PurePosixPath("/etc/caddy/Caddyfile"),
+    )
+    graph = _with_node(default_topology(), _snippet_node(snippet, caddyfile))
     caddy = _FakeCaddyHost()
     snapshot = await CaddyDriver().snapshot(graph.node_map()["caddy-1"], graph, caddy.context())
 
