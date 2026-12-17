@@ -34,6 +34,7 @@ from homelab_fleet.domain.topology import (
     CaddyProxyConfig,
     FleetNode,
     HttpUpstreamEdgeData,
+    LinuxHostConfig,
     NodeKind,
     TopologyEdge,
     TopologyGraph,
@@ -474,8 +475,8 @@ def _host(
 ) -> tuple[Path, Path, TopologyGraph]:
     """A Caddy host directory: the hand-written Caddyfile, an empty `fleet.d/`, and the snippet-mode graph.
 
-    With `real`, the Caddyfile also pins that Caddy to loopback, its random ports and local certificates, and brain-1's
-    apps (Authelia and the `vault.box` upstream at `upstream_port`) move to 127.0.0.1, so no route reaches the LAN.
+    With `real`, the Caddyfile also pins Caddy to loopback, random ports and local certificates. The graph puts
+    brain-1 at 127.0.0.1 for local upstreams such as `vault.box` at `upstream_port`.
     """
     snippet = tmp_path / "fleet.d" / "homelab-fleet.caddy"
     snippet.parent.mkdir(parents=True)
@@ -2003,7 +2004,7 @@ def test_the_recorded_adapter_output_is_what_this_caddy_produces(real_caddy: _Re
 
 @REAL_CADDY
 async def test_real_caddy_checks_authelia_before_the_upstream_and_drops_forged_identity_headers(
-    real_caddy: _RealCaddy, tmp_path: Path
+    real_caddy: _RealCaddy, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An authenticated https route: the upstream sees only the identity Authelia vouched for, or nothing at all."""
 
@@ -2013,9 +2014,18 @@ async def test_real_caddy_checks_authelia_before_the_upstream_and_drops_forged_i
     upstream, auth = _LoopbackServer(), _LoopbackServer(authelia)
     try:
         snippet, caddyfile, graph = _host(tmp_path / "host", real=real_caddy)
-        authelia_node = graph.node_map()["authelia-1"]
+        nodes = graph.node_map()
+        auth_host_ip = "192.0.2.2"
+        auth_host = FleetNode(
+            id="auth-test-host",
+            label="Authelia test host",
+            config=LinuxHostConfig(hostname="auth-test-host", management_ip=auth_host_ip),
+        )
+        authelia_node = nodes["authelia-1"]
         assert isinstance(authelia_node.config, AutheliaAuthConfig)
-        auth_config = authelia_node.config.model_copy(update={"port": auth.port})
+        auth_config = authelia_node.config.model_copy(update={"host_node_id": auth_host.id, "port": auth.port})
+        nodes[auth_host.id] = auth_host
+        nodes[authelia_node.id] = authelia_node.model_copy(update={"config": auth_config})
         app = TopologyEdge(
             id="http-app",
             source_node="caddy-1",
@@ -2024,7 +2034,24 @@ async def test_real_caddy_checks_authelia_before_the_upstream_and_drops_forged_i
             target_socket="http-in",
             data=HttpUpstreamEdgeData(hostname="app.homelab.example", upstream_port=upstream.port, auth_required=True),
         )
-        graph = _with_node(graph, authelia_node.model_copy(update={"config": auth_config}), app)
+        edges = [
+            edge.model_copy(update={"source_node": auth_host.id}) if edge.id == "host-brain-authelia" else edge
+            for edge in graph.edges
+        ]
+        graph = TopologyGraph(racks=graph.racks, nodes=list(nodes.values()), edges=[*edges, app])
+
+        def collect_loopback_routes(node: FleetNode, graph: TopologyGraph) -> list[CaddyRoute]:
+            # Validate the modeled endpoint before mapping it to the fixture's loopback listener.
+            routes = collect_caddy_routes(node, graph)
+            assert [route.authelia_addr for route in routes if route.edge_id == app.id] == [
+                f"{auth_host_ip}:{auth.port}"
+            ]
+            return [
+                replace(route, authelia_addr=f"127.0.0.1:{auth.port}") if route.edge_id == app.id else route
+                for route in routes
+            ]
+
+        monkeypatch.setattr("homelab_fleet.drivers.brain.collect_caddy_routes", collect_loopback_routes)
         real_caddy.start(caddyfile)
         await CaddyDriver().apply_step(_step(), graph, graph, real_caddy.context())
         assert "forward_auth" in snippet.read_text()
