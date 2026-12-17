@@ -9,7 +9,8 @@ import hashlib
 import json
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,34 @@ def canonical_drafts_hash(drafts: dict[str, JsonValue]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+async def _rollback(connection: aiosqlite.Connection, cause: BaseException) -> None:
+    """Roll back whatever transaction `cause` interrupted, without replacing `cause` with a rollback error.
+
+    aiosqlite runs every queued statement on its worker thread even after the awaiting task is cancelled, so a
+    cancelled BEGIN or COMMIT still takes effect. This rollback queues behind it on the same first-in, first-out
+    worker, and `sqlite3.Connection.rollback()` does nothing once no transaction is open.
+    """
+    try:
+        await connection.rollback()
+    except Exception as error:
+        cause.add_note(f"rolling back after {type(cause).__name__} also failed: {error!r}")
+
+
+@asynccontextmanager
+async def _transaction(connection: aiosqlite.Connection, begin: str) -> AsyncIterator[None]:
+    """Run one transaction that commits on success and rolls back on any exception, cancellation included.
+
+    Hold the connection's lock around it, so nothing else is queued between BEGIN and the cleanup that follows it.
+    """
+    try:
+        await connection.execute(begin)
+        yield
+        await connection.execute("COMMIT")
+    except BaseException as error:
+        await _rollback(connection, error)
+        raise
+
+
 class Database:
     """SQLite WAL state store with isolated reader/writer connections and explicit BEGIN IMMEDIATE transactions."""
 
@@ -161,8 +190,8 @@ class Database:
         for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
             try:
                 await self._connection.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {index};\nCOMMIT;")
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
+            except BaseException as error:
+                await _rollback(self._connection, error)
                 raise
 
     async def close(self) -> None:
@@ -173,7 +202,8 @@ class Database:
 
     async def data_version(self) -> int:
         """Return SQLite `PRAGMA data_version`, which increments whenever another process commits."""
-        async with self._writing, self._connection.execute("PRAGMA data_version") as cursor:
+        async with self._writing, self._connection.cursor() as cursor:  # See `fetch_all`.
+            await cursor.execute("PRAGMA data_version")
             row = await cursor.fetchone()
         return int(row[0]) if row is not None else 0
 
@@ -188,21 +218,20 @@ class Database:
             return int(cursor.rowcount)
 
     async def execute_many(self, sql: str, rows: Iterable[SqlParams]) -> None:
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                await self._connection.executemany(sql, rows)
-                await self._connection.execute("COMMIT")
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            await self._connection.executemany(sql, rows)
 
     async def fetch_all(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
-        async with self._reading, self._read_connection.execute(sql, params) as cursor:
+        # Open the cursor before the query runs, so it is closed even when the caller is cancelled or a row fails to
+        # convert. aiosqlite still runs a cancelled caller's query, and an unclosed query pins the snapshot it read for
+        # the connection's next one. The close queues behind it on the same first-in, first-out worker.
+        async with self._reading, self._read_connection.cursor() as cursor:
+            await cursor.execute(sql, params)
             return list(await cursor.fetchall())
 
     async def fetch_one(self, sql: str, params: SqlParams = ()) -> sqlite3.Row | None:
-        async with self._reading, self._read_connection.execute(sql, params) as cursor:
+        async with self._reading, self._read_connection.cursor() as cursor:  # See `fetch_all`.
+            await cursor.execute(sql, params)
             row: sqlite3.Row | None = await cursor.fetchone()
             return row
 
@@ -216,45 +245,35 @@ class Database:
         int,
     ]:
         """Atomically read committed topology, drafts, profiles, mixins, and profile version in one WAL snapshot."""
-        async with self._reading:
-            await self._read_connection.execute("BEGIN")
-            try:
-                async with self._read_connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                ) as cursor:
-                    topo_row = await cursor.fetchone()
-                committed: JsonValue | None = None if topo_row is None else json.loads(topo_row["value"])
+        async with self._reading, _transaction(self._read_connection, "BEGIN"):
+            async with self._read_connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+            ) as cursor:
+                topo_row = await cursor.fetchone()
+            committed: JsonValue | None = None if topo_row is None else json.loads(topo_row["value"])
 
-                async with self._read_connection.execute(
-                    "SELECT key, value FROM kv WHERE namespace = 'drafts'"
-                ) as cursor:
-                    draft_rows = await cursor.fetchall()
-                drafts = {str(row["key"]): json.loads(row["value"]) for row in draft_rows}
+            async with self._read_connection.execute("SELECT key, value FROM kv WHERE namespace = 'drafts'") as cursor:
+                draft_rows = await cursor.fetchall()
+            drafts = {str(row["key"]): json.loads(row["value"]) for row in draft_rows}
 
-                async with self._read_connection.execute(
-                    "SELECT key, value FROM kv WHERE namespace = 'profiles'"
-                ) as cursor:
-                    prof_rows = await cursor.fetchall()
-                profiles = {str(row["key"]): json.loads(row["value"]) for row in prof_rows}
+            async with self._read_connection.execute(
+                "SELECT key, value FROM kv WHERE namespace = 'profiles'"
+            ) as cursor:
+                prof_rows = await cursor.fetchall()
+            profiles = {str(row["key"]): json.loads(row["value"]) for row in prof_rows}
 
-                async with self._read_connection.execute(
-                    "SELECT key, value FROM kv WHERE namespace = 'mixins'"
-                ) as cursor:
-                    mixin_rows = await cursor.fetchall()
-                mixins = {str(row["key"]): json.loads(row["value"]) for row in mixin_rows}
+            async with self._read_connection.execute("SELECT key, value FROM kv WHERE namespace = 'mixins'") as cursor:
+                mixin_rows = await cursor.fetchall()
+            mixins = {str(row["key"]): json.loads(row["value"]) for row in mixin_rows}
 
-                async with self._read_connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
-                ) as cursor:
-                    ver_row = await cursor.fetchone()
-                raw_ver = None if ver_row is None else json.loads(ver_row["value"])
-                prof_ver = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
+            async with self._read_connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+            ) as cursor:
+                ver_row = await cursor.fetchone()
+            raw_ver = None if ver_row is None else json.loads(ver_row["value"])
+            prof_ver = int(raw_ver) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
 
-                await self._read_connection.execute("COMMIT")
-                return committed, drafts, profiles, mixins, prof_ver
-            except BaseException:
-                await self._read_connection.execute("ROLLBACK")
-                raise
+            return committed, drafts, profiles, mixins, prof_ver
 
     async def kv_get(self, namespace: str, key: str) -> JsonValue | None:
         row = await self.fetch_one("SELECT value FROM kv WHERE namespace = ? AND key = ?", (namespace, key))
@@ -296,34 +315,27 @@ class Database:
         now: float,
     ) -> JsonValue:
         """Atomically read, validate/mutate, and persist a staged draft inside BEGIN IMMEDIATE."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",
-                    (draft_id,),
-                ) as cursor:
-                    row = await cursor.fetchone()
-                if row is None:
-                    raise TopologyConflictError(f"draft {draft_id!r} was not found or was committed concurrently")
-                stored: JsonValue = json.loads(row["value"])
-                if expected_draft_hash is not None and isinstance(stored, dict):
-                    stored_hash = _canonical_graph_hash(stored.get("graph", {}))
-                    if stored_hash != expected_draft_hash:
-                        raise TopologyConflictError(
-                            f"draft {draft_id!r} changed concurrently "
-                            f"(expected {expected_draft_hash}, got {stored_hash})"
-                        )
-                updated = mutate(stored)
-                await self._connection.execute(
-                    "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = 'drafts' AND key = ?",
-                    (json.dumps(updated), now, draft_id),
-                )
-                await self._connection.execute("COMMIT")
-                return updated
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",
+                (draft_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                raise TopologyConflictError(f"draft {draft_id!r} was not found or was committed concurrently")
+            stored: JsonValue = json.loads(row["value"])
+            if expected_draft_hash is not None and isinstance(stored, dict):
+                stored_hash = _canonical_graph_hash(stored.get("graph", {}))
+                if stored_hash != expected_draft_hash:
+                    raise TopologyConflictError(
+                        f"draft {draft_id!r} changed concurrently (expected {expected_draft_hash}, got {stored_hash})"
+                    )
+            updated = mutate(stored)
+            await self._connection.execute(
+                "UPDATE kv SET value = ?, updated_at = ? WHERE namespace = 'drafts' AND key = ?",
+                (json.dumps(updated), now, draft_id),
+            )
+            return updated
 
     async def kv_delete(self, namespace: str, key: str) -> None:
         await self.execute("DELETE FROM kv WHERE namespace = ? AND key = ?", (namespace, key))
@@ -349,59 +361,53 @@ class Database:
         now: float,
     ) -> int:
         """Atomically verify topology/profile/drafts CAS, persist a profile/mixin entry, and bump version."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                if expected_topology_revision is not None:
-                    async with self._connection.execute(
-                        "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                    ) as topo_cursor:
-                        topo_row = await topo_cursor.fetchone()
-                    stored_rev = int(json.loads(topo_row["value"]).get("revision", 0)) if topo_row is not None else 0
-                    if stored_rev != expected_topology_revision:
-                        raise TopologyConflictError(
-                            f"committed topology changed concurrently during profile/mixin preflight "
-                            f"(expected revision {expected_topology_revision}, found {stored_rev}); retry"
-                        )
-                if expected_drafts_hash is not None:
-                    async with self._connection.execute(
-                        "SELECT key, value FROM kv WHERE namespace = 'drafts'"
-                    ) as draft_cursor:
-                        draft_rows = await draft_cursor.fetchall()
-                    stored_drafts: dict[str, JsonValue] = {str(r["key"]): json.loads(r["value"]) for r in draft_rows}
-                    actual_drafts_hash = canonical_drafts_hash(stored_drafts)
-                    if actual_drafts_hash != expected_drafts_hash:
-                        raise TopologyConflictError(
-                            "staged drafts changed concurrently during profile/mixin preflight; retry"
-                        )
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            if expected_topology_revision is not None:
                 async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
-                ) as cursor:
-                    row = await cursor.fetchone()
-                stored_ver = int(json.loads(row["value"])) if row is not None else 0
-                if expected_profile_version is not None and stored_ver != expected_profile_version:
+                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+                ) as topo_cursor:
+                    topo_row = await topo_cursor.fetchone()
+                stored_rev = int(json.loads(topo_row["value"]).get("revision", 0)) if topo_row is not None else 0
+                if stored_rev != expected_topology_revision:
                     raise TopologyConflictError(
-                        f"profiles/mixins changed concurrently during preflight "
-                        f"(expected version {expected_profile_version}, found {stored_ver}); retry"
+                        f"committed topology changed concurrently during profile/mixin preflight "
+                        f"(expected revision {expected_topology_revision}, found {stored_rev}); retry"
                     )
-                next_ver = stored_ver + 1
-                await self._connection.execute(
-                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT (namespace, key) DO UPDATE SET "
-                    "value = excluded.value, updated_at = excluded.updated_at",
-                    (namespace, key, json.dumps(value), now),
+            if expected_drafts_hash is not None:
+                async with self._connection.execute(
+                    "SELECT key, value FROM kv WHERE namespace = 'drafts'"
+                ) as draft_cursor:
+                    draft_rows = await draft_cursor.fetchall()
+                stored_drafts: dict[str, JsonValue] = {str(r["key"]): json.loads(r["value"]) for r in draft_rows}
+                actual_drafts_hash = canonical_drafts_hash(stored_drafts)
+                if actual_drafts_hash != expected_drafts_hash:
+                    raise TopologyConflictError(
+                        "staged drafts changed concurrently during profile/mixin preflight; retry"
+                    )
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+            ) as cursor:
+                row = await cursor.fetchone()
+            stored_ver = int(json.loads(row["value"])) if row is not None else 0
+            if expected_profile_version is not None and stored_ver != expected_profile_version:
+                raise TopologyConflictError(
+                    f"profiles/mixins changed concurrently during preflight "
+                    f"(expected version {expected_profile_version}, found {stored_ver}); retry"
                 )
-                await self._connection.execute(
-                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('profiles_meta', 'version', ?, ?) "
-                    "ON CONFLICT (namespace, key) DO UPDATE SET "
-                    "value = excluded.value, updated_at = excluded.updated_at",
-                    (json.dumps(next_ver), now),
-                )
-                await self._connection.execute("COMMIT")
-                return next_ver
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+            next_ver = stored_ver + 1
+            await self._connection.execute(
+                "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (namespace, key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (namespace, key, json.dumps(value), now),
+            )
+            await self._connection.execute(
+                "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('profiles_meta', 'version', ?, ?) "
+                "ON CONFLICT (namespace, key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (json.dumps(next_ver), now),
+            )
+            return next_ver
 
     async def consume_approval_atomic(
         self,
@@ -413,32 +419,24 @@ class Database:
         now: float,
     ) -> None:
         """Atomically burn a single-use approval token inside BEGIN IMMEDIATE before live driver execution."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                where_clauses = [
-                    "token_hash = ?",
-                    "consumed_at IS NULL",
-                    "expires_at >= ?",
-                    "plan_id = ?",
-                    "topology_hash = ?",
-                ]
-                params: list[Any] = [now, approval_token_hash, now, approval_plan_id, approval_topology_hash]
-                if forbid_actor_norm is not None:
-                    where_clauses.append("lower(trim(issued_by)) != ?")
-                    params.append(forbid_actor_norm)
-                cursor = await self._connection.execute(
-                    f"UPDATE approval_tokens SET consumed_at = ? WHERE {' AND '.join(where_clauses)}",
-                    params,
-                )
-                if int(cursor.rowcount) != 1:
-                    raise ApprovalConsumedError(
-                        "approval token is expired, consumed, same-actor, or does not match plan"
-                    )
-                await self._connection.execute("COMMIT")
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            where_clauses = [
+                "token_hash = ?",
+                "consumed_at IS NULL",
+                "expires_at >= ?",
+                "plan_id = ?",
+                "topology_hash = ?",
+            ]
+            params: list[Any] = [now, approval_token_hash, now, approval_plan_id, approval_topology_hash]
+            if forbid_actor_norm is not None:
+                where_clauses.append("lower(trim(issued_by)) != ?")
+                params.append(forbid_actor_norm)
+            cursor = await self._connection.execute(
+                f"UPDATE approval_tokens SET consumed_at = ? WHERE {' AND '.join(where_clauses)}",
+                params,
+            )
+            if int(cursor.rowcount) != 1:
+                raise ApprovalConsumedError("approval token is expired, consumed, same-actor, or does not match plan")
 
     async def commit_topology_atomic(
         self,
@@ -455,150 +453,138 @@ class Database:
         now: float,
     ) -> int:
         """Atomically verify revision + stored draft hash + profile version, burn approval, commit, delete draft."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+            ) as cursor:
+                row = await cursor.fetchone()
+            stored_rev = int(json.loads(row["value"]).get("revision", 0)) if row is not None else 0
+            if stored_rev != expected_revision:
+                raise TopologyConflictError(
+                    f"committed topology is at revision {stored_rev}, expected {expected_revision}"
+                )
+            if expected_profile_version is not None:
                 async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                ) as cursor:
-                    row = await cursor.fetchone()
-                stored_rev = int(json.loads(row["value"]).get("revision", 0)) if row is not None else 0
-                if stored_rev != expected_revision:
+                    "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+                ) as prof_cursor:
+                    prof_row = await prof_cursor.fetchone()
+                stored_prof_ver = int(json.loads(prof_row["value"])) if prof_row is not None else 0
+                if stored_prof_ver != expected_profile_version:
                     raise TopologyConflictError(
-                        f"committed topology is at revision {stored_rev}, expected {expected_revision}"
+                        f"profiles/mixins changed concurrently after planning "
+                        f"(expected version {expected_profile_version}, found {stored_prof_ver}); re-run fleet plan"
                     )
-                if expected_profile_version is not None:
-                    async with self._connection.execute(
-                        "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
-                    ) as prof_cursor:
-                        prof_row = await prof_cursor.fetchone()
-                    stored_prof_ver = int(json.loads(prof_row["value"])) if prof_row is not None else 0
-                    if stored_prof_ver != expected_profile_version:
-                        raise TopologyConflictError(
-                            f"profiles/mixins changed concurrently after planning "
-                            f"(expected version {expected_profile_version}, found {stored_prof_ver}); re-run fleet plan"
-                        )
-                if draft_id is not None and expected_draft_hash is not None:
-                    async with self._connection.execute(
-                        "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",
-                        (draft_id,),
-                    ) as draft_cursor:
-                        draft_row = await draft_cursor.fetchone()
-                    if draft_row is None:
-                        raise TopologyConflictError(f"draft {draft_id!r} was removed or already committed")
-                    stored_draft = json.loads(draft_row["value"])
-                    stored_hash = _canonical_graph_hash(stored_draft.get("graph", {}))
-                    if stored_hash != expected_draft_hash:
-                        raise TopologyConflictError(
-                            f"draft {draft_id!r} changed concurrently after planning "
-                            f"(expected hash {expected_draft_hash}, found {stored_hash})"
-                        )
-                if approval_token_hash is not None:
-                    where_clauses = [
-                        "token_hash = ?",
-                        "consumed_at IS NULL",
-                        "expires_at >= ?",
-                    ]
-                    params: list[Any] = [now, approval_token_hash, now]
-                    if approval_plan_id is not None and approval_topology_hash is not None:
-                        where_clauses.extend(["plan_id = ?", "topology_hash = ?"])
-                        params.extend([approval_plan_id, approval_topology_hash])
-                    if forbid_actor_norm is not None:
-                        where_clauses.append("lower(trim(issued_by)) != ?")
-                        params.append(forbid_actor_norm)
-                    update_cursor = await self._connection.execute(
-                        f"UPDATE approval_tokens SET consumed_at = ? WHERE {' AND '.join(where_clauses)}",
-                        params,
+            if draft_id is not None and expected_draft_hash is not None:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'drafts' AND key = ?",
+                    (draft_id,),
+                ) as draft_cursor:
+                    draft_row = await draft_cursor.fetchone()
+                if draft_row is None:
+                    raise TopologyConflictError(f"draft {draft_id!r} was removed or already committed")
+                stored_draft = json.loads(draft_row["value"])
+                stored_hash = _canonical_graph_hash(stored_draft.get("graph", {}))
+                if stored_hash != expected_draft_hash:
+                    raise TopologyConflictError(
+                        f"draft {draft_id!r} changed concurrently after planning "
+                        f"(expected hash {expected_draft_hash}, found {stored_hash})"
                     )
-                    if int(update_cursor.rowcount) != 1:
-                        raise ApprovalConsumedError(
-                            "approval token is expired, consumed, same-actor, or does not match plan"
-                        )
+            if approval_token_hash is not None:
+                where_clauses = [
+                    "token_hash = ?",
+                    "consumed_at IS NULL",
+                    "expires_at >= ?",
+                ]
+                params: list[Any] = [now, approval_token_hash, now]
+                if approval_plan_id is not None and approval_topology_hash is not None:
+                    where_clauses.extend(["plan_id = ?", "topology_hash = ?"])
+                    params.extend([approval_plan_id, approval_topology_hash])
+                if forbid_actor_norm is not None:
+                    where_clauses.append("lower(trim(issued_by)) != ?")
+                    params.append(forbid_actor_norm)
+                update_cursor = await self._connection.execute(
+                    f"UPDATE approval_tokens SET consumed_at = ? WHERE {' AND '.join(where_clauses)}",
+                    params,
+                )
+                if int(update_cursor.rowcount) != 1:
+                    raise ApprovalConsumedError(
+                        "approval token is expired, consumed, same-actor, or does not match plan"
+                    )
+            await self._connection.execute(
+                "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
+                "ON CONFLICT (namespace, key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (next_graph_json, now),
+            )
+            # Revoke active enrollment tokens for deleted, decommissioned, or kind-changed nodes.
+            prev_nodes = json.loads(row["value"]).get("nodes", []) if row is not None else []
+            next_nodes = json.loads(next_graph_json).get("nodes", [])
+            prev_kinds = {
+                str(n["id"]): str((n.get("config") or {}).get("kind", ""))
+                for n in prev_nodes
+                if isinstance(n, dict) and isinstance(n.get("id"), str)
+            }
+            next_lifecycles = {
+                str(n["id"]): str(n.get("lifecycle", ""))
+                for n in next_nodes
+                if isinstance(n, dict) and isinstance(n.get("id"), str)
+            }
+            next_kinds = {
+                str(n["id"]): str((n.get("config") or {}).get("kind", ""))
+                for n in next_nodes
+                if isinstance(n, dict) and isinstance(n.get("id"), str)
+            }
+            deleted_node_ids = set(prev_kinds) - set(next_lifecycles)
+            kind_changed_node_ids = {
+                nid for nid, old_kind in prev_kinds.items() if nid in next_kinds and next_kinds[nid] != old_kind
+            }
+            revoke_node_ids = (
+                deleted_node_ids
+                | kind_changed_node_ids
+                | {nid for nid, lifecycle in next_lifecycles.items() if lifecycle == "decommissioned"}
+            )
+            clear_enrolled_ids = deleted_node_ids | kind_changed_node_ids
+            for revoke_id in sorted(revoke_node_ids):
                 await self._connection.execute(
-                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
-                    "ON CONFLICT (namespace, key) DO UPDATE SET "
-                    "value = excluded.value, updated_at = excluded.updated_at",
-                    (next_graph_json, now),
+                    "UPDATE enrollment_tokens SET revoked_at = ? "
+                    "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                    (now, revoke_id),
                 )
-                # Revoke active enrollment tokens for deleted, decommissioned, or kind-changed nodes.
-                prev_nodes = json.loads(row["value"]).get("nodes", []) if row is not None else []
-                next_nodes = json.loads(next_graph_json).get("nodes", [])
-                prev_kinds = {
-                    str(n["id"]): str((n.get("config") or {}).get("kind", ""))
-                    for n in prev_nodes
-                    if isinstance(n, dict) and isinstance(n.get("id"), str)
-                }
-                next_lifecycles = {
-                    str(n["id"]): str(n.get("lifecycle", ""))
-                    for n in next_nodes
-                    if isinstance(n, dict) and isinstance(n.get("id"), str)
-                }
-                next_kinds = {
-                    str(n["id"]): str((n.get("config") or {}).get("kind", ""))
-                    for n in next_nodes
-                    if isinstance(n, dict) and isinstance(n.get("id"), str)
-                }
-                deleted_node_ids = set(prev_kinds) - set(next_lifecycles)
-                kind_changed_node_ids = {
-                    nid for nid, old_kind in prev_kinds.items() if nid in next_kinds and next_kinds[nid] != old_kind
-                }
-                revoke_node_ids = (
-                    deleted_node_ids
-                    | kind_changed_node_ids
-                    | {nid for nid, lifecycle in next_lifecycles.items() if lifecycle == "decommissioned"}
+            for clear_id in sorted(clear_enrolled_ids):
+                await self._connection.execute(
+                    "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                    (clear_id,),
                 )
-                clear_enrolled_ids = deleted_node_ids | kind_changed_node_ids
-                for revoke_id in sorted(revoke_node_ids):
-                    await self._connection.execute(
-                        "UPDATE enrollment_tokens SET revoked_at = ? "
-                        "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-                        (now, revoke_id),
-                    )
-                for clear_id in sorted(clear_enrolled_ids):
-                    await self._connection.execute(
-                        "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
-                        (clear_id,),
-                    )
-                if draft_id is not None:
-                    await self._connection.execute(
-                        "DELETE FROM kv WHERE namespace = 'drafts' AND key = ?",
-                        (draft_id,),
-                    )
-                await self._connection.execute("COMMIT")
-                return expected_revision + 1
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+            if draft_id is not None:
+                await self._connection.execute(
+                    "DELETE FROM kv WHERE namespace = 'drafts' AND key = ?",
+                    (draft_id,),
+                )
+            return expected_revision + 1
 
     async def reset_topology_atomic(self, *, build_graph_json: Callable[[int], str], now: float) -> int:
         """Atomically reset committed topology at the next revision, clear drafts, and revoke active tokens."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                ) as cursor:
-                    row = await cursor.fetchone()
-                stored_rev = int(json.loads(row["value"]).get("revision", 0)) if row is not None else 0
-                next_rev = stored_rev + 1
-                next_graph_json = build_graph_json(next_rev)
-                await self._connection.execute(
-                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
-                    "ON CONFLICT (namespace, key) DO UPDATE SET "
-                    "value = excluded.value, updated_at = excluded.updated_at",
-                    (next_graph_json, now),
-                )
-                await self._connection.execute("DELETE FROM kv WHERE namespace = 'drafts'")
-                await self._connection.execute("DELETE FROM kv WHERE namespace = 'enrolled_nodes'")
-                await self._connection.execute(
-                    "UPDATE enrollment_tokens SET revoked_at = ? WHERE consumed_at IS NULL AND revoked_at IS NULL",
-                    (now,),
-                )
-                await self._connection.execute("COMMIT")
-                return next_rev
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+            ) as cursor:
+                row = await cursor.fetchone()
+            stored_rev = int(json.loads(row["value"]).get("revision", 0)) if row is not None else 0
+            next_rev = stored_rev + 1
+            next_graph_json = build_graph_json(next_rev)
+            await self._connection.execute(
+                "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('topology', 'committed', ?, ?) "
+                "ON CONFLICT (namespace, key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (next_graph_json, now),
+            )
+            await self._connection.execute("DELETE FROM kv WHERE namespace = 'drafts'")
+            await self._connection.execute("DELETE FROM kv WHERE namespace = 'enrolled_nodes'")
+            await self._connection.execute(
+                "UPDATE enrollment_tokens SET revoked_at = ? WHERE consumed_at IS NULL AND revoked_at IS NULL",
+                (now,),
+            )
+            return next_rev
 
     async def insert_enrollment_token_atomic(
         self,
@@ -614,116 +600,104 @@ class Database:
         expected_profile_version: int | None = None,
     ) -> None:
         """Atomically verify node existence/lifecycle/kind/CAS state and persist a single-use enrollment token."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                ) as topo_cursor:
-                    topo_row = await topo_cursor.fetchone()
-                if topo_row is not None:
-                    committed_doc = json.loads(topo_row["value"])
-                    stored_rev = int(committed_doc.get("revision", 0)) if isinstance(committed_doc, dict) else 0
-                    if expected_topology_revision is not None and stored_rev != expected_topology_revision:
-                        raise EnrollmentError(
-                            f"committed topology changed concurrently during USB bundle mint "
-                            f"(expected revision {expected_topology_revision}, found {stored_rev}); retry",
-                            status=409,
-                        )
-                    committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
-                    target_node = next(
-                        (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
-                        None,
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+            ) as topo_cursor:
+                topo_row = await topo_cursor.fetchone()
+            if topo_row is not None:
+                committed_doc = json.loads(topo_row["value"])
+                stored_rev = int(committed_doc.get("revision", 0)) if isinstance(committed_doc, dict) else 0
+                if expected_topology_revision is not None and stored_rev != expected_topology_revision:
+                    raise EnrollmentError(
+                        f"committed topology changed concurrently during USB bundle mint "
+                        f"(expected revision {expected_topology_revision}, found {stored_rev}); retry",
+                        status=409,
                     )
-                    if target_node is None:
-                        raise EnrollmentError(f"unknown node {scrub_identifier(node_id)}", status=404)
-                    if expected_node_kind is not None:
-                        actual_kind = (target_node.get("config") or {}).get("kind")
-                        if actual_kind != expected_node_kind:
-                            raise EnrollmentError(
-                                f"node {node_id!r} kind changed concurrently from {expected_node_kind!r} "
-                                f"to {actual_kind!r}; rebuild USB bundle",
-                                status=409,
-                            )
-                    lifecycle = target_node.get("lifecycle")
-                    if lifecycle == "decommissioned":
+                committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
+                target_node = next(
+                    (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
+                    None,
+                )
+                if target_node is None:
+                    raise EnrollmentError(f"unknown node {scrub_identifier(node_id)}", status=404)
+                if expected_node_kind is not None:
+                    actual_kind = (target_node.get("config") or {}).get("kind")
+                    if actual_kind != expected_node_kind:
                         raise EnrollmentError(
-                            f"cannot mint USB enrollment bundle for decommissioned node {node_id!r}",
+                            f"node {node_id!r} kind changed concurrently from {expected_node_kind!r} "
+                            f"to {actual_kind!r}; rebuild USB bundle",
                             status=409,
                         )
-                    if forbid_live_or_enrolled and lifecycle == "live":
+                lifecycle = target_node.get("lifecycle")
+                if lifecycle == "decommissioned":
+                    raise EnrollmentError(
+                        f"cannot mint USB enrollment bundle for decommissioned node {node_id!r}",
+                        status=409,
+                    )
+                if forbid_live_or_enrolled and lifecycle == "live":
+                    raise EnrollmentError(
+                        f"cannot mint USB enrollment bundle for live node {node_id!r} over MCP; "
+                        "use interactive UI/CLI or target a planned node",
+                        status=403,
+                    )
+            if expected_profile_version is not None:
+                async with self._connection.execute(
+                    "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
+                ) as prof_cursor:
+                    prof_row = await prof_cursor.fetchone()
+                stored_prof_ver = int(json.loads(prof_row["value"])) if prof_row is not None else 0
+                if stored_prof_ver != expected_profile_version:
+                    raise EnrollmentError(
+                        f"profiles/mixins changed concurrently during USB bundle mint "
+                        f"(expected version {expected_profile_version}, found {stored_prof_ver}); retry",
+                        status=409,
+                    )
+            if forbid_live_or_enrolled:
+                async with self._connection.execute(
+                    "SELECT 1 FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                    (node_id,),
+                ) as enr_cursor:
+                    if await enr_cursor.fetchone() is not None:
                         raise EnrollmentError(
-                            f"cannot mint USB enrollment bundle for live node {node_id!r} over MCP; "
-                            "use interactive UI/CLI or target a planned node",
+                            f"cannot mint USB enrollment bundle for already-enrolled node {node_id!r} over MCP; "
+                            "use interactive UI/CLI for re-provisioning",
                             status=403,
                         )
-                if expected_profile_version is not None:
-                    async with self._connection.execute(
-                        "SELECT value FROM kv WHERE namespace = 'profiles_meta' AND key = 'version'"
-                    ) as prof_cursor:
-                        prof_row = await prof_cursor.fetchone()
-                    stored_prof_ver = int(json.loads(prof_row["value"])) if prof_row is not None else 0
-                    if stored_prof_ver != expected_profile_version:
-                        raise EnrollmentError(
-                            f"profiles/mixins changed concurrently during USB bundle mint "
-                            f"(expected version {expected_profile_version}, found {stored_prof_ver}); retry",
-                            status=409,
-                        )
-                if forbid_live_or_enrolled:
-                    async with self._connection.execute(
-                        "SELECT 1 FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
-                        (node_id,),
-                    ) as enr_cursor:
-                        if await enr_cursor.fetchone() is not None:
-                            raise EnrollmentError(
-                                f"cannot mint USB enrollment bundle for already-enrolled node {node_id!r} over MCP; "
-                                "use interactive UI/CLI for re-provisioning",
-                                status=403,
-                            )
-                # Supersede any prior active unconsumed enrollment tokens for this node so only one remains live.
-                await self._connection.execute(
-                    "UPDATE enrollment_tokens SET revoked_at = ? "
-                    "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-                    (created_at, node_id),
-                )
-                await self._connection.execute(
-                    "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (token_id, node_id, token_hash, created_at, expires_at),
-                )
-                await self._connection.execute("COMMIT")
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+            # Supersede any prior active unconsumed enrollment tokens for this node so only one remains live.
+            await self._connection.execute(
+                "UPDATE enrollment_tokens SET revoked_at = ? "
+                "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                (created_at, node_id),
+            )
+            await self._connection.execute(
+                "INSERT INTO enrollment_tokens (token_id, node_id, token_hash, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (token_id, node_id, token_hash, created_at, expires_at),
+            )
 
     async def reset_node_enrollment_atomic(self, *, node_id: str, now: float) -> tuple[int, bool]:
         """Atomically revoke active enrollment tokens and clear any bound enrollment identity for `node_id`."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                ) as topo_cursor:
-                    topo_row = await topo_cursor.fetchone()
-                if topo_row is not None:
-                    committed_doc = json.loads(topo_row["value"])
-                    committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
-                    if not any(isinstance(n, dict) and n.get("id") == node_id for n in committed_nodes):
-                        raise EnrollmentError(f"unknown node {scrub_identifier(node_id)}", status=404)
-                rev_cursor = await self._connection.execute(
-                    "UPDATE enrollment_tokens SET revoked_at = ? "
-                    "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-                    (now, node_id),
-                )
-                del_cursor = await self._connection.execute(
-                    "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
-                    (node_id,),
-                )
-                await self._connection.execute("COMMIT")
-                return int(rev_cursor.rowcount), int(del_cursor.rowcount) > 0
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+            ) as topo_cursor:
+                topo_row = await topo_cursor.fetchone()
+            if topo_row is not None:
+                committed_doc = json.loads(topo_row["value"])
+                committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
+                if not any(isinstance(n, dict) and n.get("id") == node_id for n in committed_nodes):
+                    raise EnrollmentError(f"unknown node {scrub_identifier(node_id)}", status=404)
+            rev_cursor = await self._connection.execute(
+                "UPDATE enrollment_tokens SET revoked_at = ? "
+                "WHERE node_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                (now, node_id),
+            )
+            del_cursor = await self._connection.execute(
+                "DELETE FROM kv WHERE namespace = 'enrolled_nodes' AND key = ?",
+                (node_id,),
+            )
+            return int(rev_cursor.rowcount), int(del_cursor.rowcount) > 0
 
     async def verify_enrollment_token(self, *, token_hash: str, node_id: str, now: float) -> str:
         """Non-destructively validate an enrollment token before resolving profile state."""
@@ -752,112 +726,106 @@ class Database:
         wireguard_public_key: str | None,
     ) -> tuple[str, bool]:
         """Atomically validate and burn a single-use enrollment token and persist any WireGuard public key."""
-        async with self._writing:
-            await self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                async with self._connection.execute(
-                    "SELECT token_id, node_id, expires_at, consumed_at, revoked_at "
-                    "FROM enrollment_tokens WHERE token_hash = ?",
-                    (token_hash,),
-                ) as cursor:
-                    row = await cursor.fetchone()
-                if row is None:
-                    raise EnrollmentError("invalid enrollment token", status=403)
-                if str(row["node_id"]) != node_id:
-                    raise EnrollmentError("enrollment token is bound to a different node", status=403)
-                if row["revoked_at"] is not None:
-                    raise EnrollmentError("enrollment token has been revoked", status=403)
-                if row["consumed_at"] is not None:
-                    raise EnrollmentError("enrollment token has already been used", status=403)
-                if float(row["expires_at"]) < now:
-                    raise EnrollmentError("enrollment token has expired", status=403)
-                async with self._connection.execute(
-                    "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
-                ) as topo_cursor:
-                    topo_row = await topo_cursor.fetchone()
-                if topo_row is not None:
-                    committed_doc = json.loads(topo_row["value"])
-                    committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
-                    target_node = next(
-                        (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
-                        None,
+        async with self._writing, _transaction(self._connection, "BEGIN IMMEDIATE"):
+            async with self._connection.execute(
+                "SELECT token_id, node_id, expires_at, consumed_at, revoked_at "
+                "FROM enrollment_tokens WHERE token_hash = ?",
+                (token_hash,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                raise EnrollmentError("invalid enrollment token", status=403)
+            if str(row["node_id"]) != node_id:
+                raise EnrollmentError("enrollment token is bound to a different node", status=403)
+            if row["revoked_at"] is not None:
+                raise EnrollmentError("enrollment token has been revoked", status=403)
+            if row["consumed_at"] is not None:
+                raise EnrollmentError("enrollment token has already been used", status=403)
+            if float(row["expires_at"]) < now:
+                raise EnrollmentError("enrollment token has expired", status=403)
+            async with self._connection.execute(
+                "SELECT value FROM kv WHERE namespace = 'topology' AND key = 'committed'"
+            ) as topo_cursor:
+                topo_row = await topo_cursor.fetchone()
+            if topo_row is not None:
+                committed_doc = json.loads(topo_row["value"])
+                committed_nodes = committed_doc.get("nodes", []) if isinstance(committed_doc, dict) else []
+                target_node = next(
+                    (n for n in committed_nodes if isinstance(n, dict) and n.get("id") == node_id),
+                    None,
+                )
+                if target_node is None:
+                    raise EnrollmentError(f"cannot enroll unknown or deleted node {node_id!r}", status=404)
+                if target_node.get("lifecycle") == "decommissioned":
+                    raise EnrollmentError(
+                        f"cannot redeem enrollment token for decommissioned node {node_id!r}",
+                        status=409,
                     )
-                    if target_node is None:
-                        raise EnrollmentError(f"cannot enroll unknown or deleted node {node_id!r}", status=404)
-                    if target_node.get("lifecycle") == "decommissioned":
-                        raise EnrollmentError(
-                            f"cannot redeem enrollment token for decommissioned node {node_id!r}",
-                            status=409,
-                        )
-                token_id = str(row["token_id"])
-                stored_wg = False
-                existing_node_wg: str | None = None
-                incoming_wg_bytes: bytes | None = None
-                canonical_wg: str | None = None
-                if wireguard_public_key is not None:
-                    try:
-                        decoded = base64.b64decode(wireguard_public_key, validate=True)
-                    except (binascii.Error, ValueError) as error:
-                        raise EnrollmentError("invalid WireGuard public key encoding", status=422) from error
-                    if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != wireguard_public_key:
-                        raise EnrollmentError("wireguard_public_key must be canonical 32-byte base64", status=422)
-                    incoming_wg_bytes = decoded
-                    canonical_wg = wireguard_public_key
-                async with self._connection.execute(
-                    "SELECT key, value FROM kv WHERE namespace = 'enrolled_nodes'"
-                ) as existing_wg_cursor:
-                    enrolled_rows = await existing_wg_cursor.fetchall()
-                for enrolled_row in enrolled_rows:
-                    existing_doc = json.loads(enrolled_row["value"])
-                    existing_key = existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
-                    enrolled_node_id = str(enrolled_row["key"])
-                    if enrolled_node_id == node_id and isinstance(existing_key, str):
-                        existing_node_wg = existing_key
-                    if incoming_wg_bytes is None or not isinstance(existing_key, str):
-                        continue
-                    try:
-                        existing_bytes = base64.b64decode(existing_key, validate=True)
-                    except (binascii.Error, ValueError):
-                        existing_bytes = existing_key.encode("utf-8")
-                    if enrolled_node_id == node_id and existing_bytes != incoming_wg_bytes:
-                        raise EnrollmentError(
-                            f"node {node_id!r} already has a bound WireGuard identity and cannot be "
-                            "silently re-bound by enrollment",
-                            status=409,
-                        )
-                    if enrolled_node_id != node_id and existing_bytes == incoming_wg_bytes:
-                        raise EnrollmentError(
-                            f"WireGuard public key is already bound to node {enrolled_node_id!r}",
-                            status=409,
-                        )
-                update_cursor = await self._connection.execute(
-                    "UPDATE enrollment_tokens SET consumed_at = ? "
-                    "WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL",
-                    (now, token_hash),
-                )
-                if int(update_cursor.rowcount) != 1:
-                    raise EnrollmentError("enrollment token has already been consumed", status=403)
-                final_wg_key = canonical_wg if canonical_wg is not None else existing_node_wg
-                record = json.dumps(
-                    {
-                        "node_id": node_id,
-                        "token_id": token_id,
-                        "wireguard_public_key": final_wg_key,
-                        "enrolled_at": now,
-                    }
-                )
-                await self._connection.execute(
-                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('enrolled_nodes', ?, ?, ?) "
-                    "ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value, "
-                    "updated_at = excluded.updated_at",
-                    (node_id, record, now),
-                )
-                stored_wg = canonical_wg is not None
-                await self._connection.execute("COMMIT")
-                return token_id, stored_wg
-            except BaseException:
-                await self._connection.execute("ROLLBACK")
-                raise
+            token_id = str(row["token_id"])
+            stored_wg = False
+            existing_node_wg: str | None = None
+            incoming_wg_bytes: bytes | None = None
+            canonical_wg: str | None = None
+            if wireguard_public_key is not None:
+                try:
+                    decoded = base64.b64decode(wireguard_public_key, validate=True)
+                except (binascii.Error, ValueError) as error:
+                    raise EnrollmentError("invalid WireGuard public key encoding", status=422) from error
+                if len(decoded) != 32 or base64.b64encode(decoded).decode("ascii") != wireguard_public_key:
+                    raise EnrollmentError("wireguard_public_key must be canonical 32-byte base64", status=422)
+                incoming_wg_bytes = decoded
+                canonical_wg = wireguard_public_key
+            async with self._connection.execute(
+                "SELECT key, value FROM kv WHERE namespace = 'enrolled_nodes'"
+            ) as existing_wg_cursor:
+                enrolled_rows = await existing_wg_cursor.fetchall()
+            for enrolled_row in enrolled_rows:
+                existing_doc = json.loads(enrolled_row["value"])
+                existing_key = existing_doc.get("wireguard_public_key") if isinstance(existing_doc, dict) else None
+                enrolled_node_id = str(enrolled_row["key"])
+                if enrolled_node_id == node_id and isinstance(existing_key, str):
+                    existing_node_wg = existing_key
+                if incoming_wg_bytes is None or not isinstance(existing_key, str):
+                    continue
+                try:
+                    existing_bytes = base64.b64decode(existing_key, validate=True)
+                except (binascii.Error, ValueError):
+                    existing_bytes = existing_key.encode("utf-8")
+                if enrolled_node_id == node_id and existing_bytes != incoming_wg_bytes:
+                    raise EnrollmentError(
+                        f"node {node_id!r} already has a bound WireGuard identity and cannot be "
+                        "silently re-bound by enrollment",
+                        status=409,
+                    )
+                if enrolled_node_id != node_id and existing_bytes == incoming_wg_bytes:
+                    raise EnrollmentError(
+                        f"WireGuard public key is already bound to node {enrolled_node_id!r}",
+                        status=409,
+                    )
+            update_cursor = await self._connection.execute(
+                "UPDATE enrollment_tokens SET consumed_at = ? "
+                "WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                (now, token_hash),
+            )
+            if int(update_cursor.rowcount) != 1:
+                raise EnrollmentError("enrollment token has already been consumed", status=403)
+            final_wg_key = canonical_wg if canonical_wg is not None else existing_node_wg
+            record = json.dumps(
+                {
+                    "node_id": node_id,
+                    "token_id": token_id,
+                    "wireguard_public_key": final_wg_key,
+                    "enrolled_at": now,
+                }
+            )
+            await self._connection.execute(
+                "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('enrolled_nodes', ?, ?, ?) "
+                "ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value, "
+                "updated_at = excluded.updated_at",
+                (node_id, record, now),
+            )
+            stored_wg = canonical_wg is not None
+            return token_id, stored_wg
 
     async def record_audit(
         self,

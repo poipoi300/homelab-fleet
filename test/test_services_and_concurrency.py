@@ -85,8 +85,8 @@ async def test_cross_process_atomic_commits_and_persistence(tmp_path: Path) -> N
             channel="mcp",
             tier="plan_only",
         )
-        synced = await rt_server.sync_external_changes()
-        assert synced is True
+        # The server's own watcher may consume the change first; either way, state is current once this returns.
+        await rt_server.sync_external_changes()
         assert any(draft.draft_id == "mcp-live-draft" for draft in topo_server.state.drafts)
         audit_server = rt_server.services["audit"]
         assert isinstance(audit_server, AuditService)

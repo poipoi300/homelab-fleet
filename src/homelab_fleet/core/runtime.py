@@ -188,6 +188,8 @@ class Runtime:
             return True
 
     async def _watch_db_loop(self) -> None:
+        task = asyncio.current_task()
+        assert task is not None
         try:
             while self._db is not None:
                 await asyncio.sleep(0.15)
@@ -195,6 +197,9 @@ class Runtime:
                     await self.sync_external_changes()
                 except Exception:
                     self.log.exception("background SQLite sync failed")
+                # A reload can swallow `stop()`'s cancellation or turn it into an error: return so `stop()` finishes.
+                if task.cancelling():
+                    return
         except asyncio.CancelledError:
             return
 
