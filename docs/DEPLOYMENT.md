@@ -93,6 +93,21 @@ To compare running containers against recorded upstream commits without mixing r
 - **Status semantics:** `deployed_sha` is the commit SHA currently running in the container (updated only after `docker compose up -d --no-deps --build` succeeds). `deployed_revision.status` (`"current"`, `"stale"`, or `"recorded"` when neither `upstream_sha` nor `commits_behind` is supplied) is computed strictly from SHA and `commits_behind` lag, completely independent of HTTP probe health (`online`, `degraded`, `offline`) and `last_build_ok`. When `last_build_ok` is `false`, the Dashboard renders a separate `build failed` badge alongside the revision status.
 - **Validation & security:** Timestamps accept UTC Unix epoch numbers or timezone-aware ISO-8601 strings (`Z` or explicit offset). Never write credentials or secrets into this file; `homelab-fleet` refuses symlinks, world-writable files (on POSIX), oversized files (>256 KiB), and secret-shaped values.
 
+Use a Fleet CLI build that includes `record-deployed-revision` in the updater's host environment. Call it from the updater's existing serialized success path. Keep that serialization in force through publication so overlapping builds cannot replace each other's records. Pass the SHA confirmed for the running container and the build completion time. Leave the previous record in place if the build or rollout fails. `--upstream-sha` is optional and should come from the same update attempt when available.
+
+This comment-only example shows where the invocation belongs. Its variables represent values the updater has already established.
+
+```sh
+# After the updater confirms that the successful build is running:
+# homelab-fleet record-deployed-revision \
+#   --output "$revisions_dir/deployed-revisions.json" \
+#   --host-node-id brain-1 --compose-service sillytavern \
+#   --deployed-sha "$confirmed_running_sha" --built-at "$build_completed_at_utc" \
+#   --upstream-sha "$checked_upstream_sha"
+```
+
+Use an existing directory writable only by the updater's trusted users. The command creates a host-scoped document or updates an existing document with the same host. It preserves other services and the updated service's optional `node_id`, `branch`, and `repo`. It records the confirmed build and replaces previous comparison data. Omit the `--upstream-sha` option when no current comparison is available. A publication error returns nonzero and leaves the previous file in place. Handle it in the updater as a metadata publication failure after a successful deployment.
+
 ## Rolling Out Prometheus Monitoring
 
 Prometheus is a fleet-managed `prometheus_server` node (`docs/SPEC.md` §4.4), so it ships through the same draft → `fleet plan` → apply → rollback path as every other change. Examples below use documentation addresses (`192.0.2.0/24`, `.home.arpa`).

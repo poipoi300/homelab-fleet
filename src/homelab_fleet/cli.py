@@ -21,6 +21,7 @@ from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import ActionError, CapabilityTier
 from homelab_fleet.domain.planner import ExecutionPlan, build_plan
 from homelab_fleet.domain.secrets import format_validation_error, scrub_secrets_in_text
+from homelab_fleet.drivers.revisions import record_deployed_revision
 from homelab_fleet.mcp_server.server import FleetMcpServer
 from homelab_fleet.server import build_app, build_runtime
 from homelab_fleet.services.profiles import ProfilesService
@@ -324,6 +325,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     seed_corr_cmd.add_argument("--draft-id", default="seed-corrections")
 
+    revision_cmd = sub.add_parser("record-deployed-revision", help="Publish metadata for a confirmed Compose build.")
+    revision_cmd.add_argument("--output", required=True, type=Path)
+    revision_cmd.add_argument("--host-node-id", required=True)
+    revision_cmd.add_argument("--compose-service", required=True)
+    revision_cmd.add_argument("--deployed-sha", required=True)
+    revision_cmd.add_argument(
+        "--built-at", required=True, help="Build completion time as a timezone-aware ISO timestamp."
+    )
+    revision_cmd.add_argument("--upstream-sha")
+
     mcp_cmd = sub.add_parser("mcp", help="Run the policy-gated MCP server on stdio.")
     mcp_cmd.add_argument(
         "--tier",
@@ -354,6 +365,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_run_clone_blade(args.draft_id, args.source, args.data_dir))
     if args.command == "stage-seed-corrections":
         return asyncio.run(_run_stage_seed_corrections(args.draft_id, args.data_dir))
+    if args.command == "record-deployed-revision":
+        try:
+            record_deployed_revision(
+                args.output,
+                host_node_id=args.host_node_id,
+                compose_service=args.compose_service,
+                deployed_sha=args.deployed_sha,
+                built_at=args.built_at,
+                upstream_sha=args.upstream_sha,
+            )
+        except (OSError, ValueError) as error:
+            print(f"error: {_format_cli_error(error)}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "mcp":
         return asyncio.run(_run_mcp(args.tier, args.actor, args.data_dir))
     if args.command == "serve":

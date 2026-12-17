@@ -10,15 +10,21 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import JsonValue, ValidationError
 
+from homelab_fleet.api.app import create_app
+from homelab_fleet.cli import main
 from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.core.service import NoInput
 from homelab_fleet.domain.topology import SecretRef
-from homelab_fleet.drivers.protocol import DriverContext
+from homelab_fleet.drivers.base import NodeObservation
+from homelab_fleet.drivers.brain import AppServiceDriver
+from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver, RuntimeSecretResolver, SecretResolver, SecretValue
 from homelab_fleet.server import build_runtime
-from homelab_fleet.services.dashboard import DashboardService
+from homelab_fleet.services import inventory as inventory_module
+from homelab_fleet.services.dashboard import DashboardService, DashboardState, ServiceCard
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService, InventoryState
 from homelab_fleet.services.topology import TopologyService
 
@@ -27,10 +33,12 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 ORIGIN = "github.com/example/demo"
 
 
-def project(project_id: str = "demo", *, origin: str | None = ORIGIN, port: int | None = 41234) -> dict[str, JsonValue]:
+def project(
+    project_id: str = "demo", *, origin: str | None = ORIGIN, port: int | None = 41234, head_sha: str = SHA
+) -> dict[str, JsonValue]:
     return {
         "id": project_id,
-        "git": {"canonical_origin": origin, "branch": "main", "head_sha": SHA},
+        "git": {"canonical_origin": origin, "branch": "main", "head_sha": head_sha},
         "gates": {"checks_result": "passing", "checks_passed": 1, "checks_total": 1},
         "services": [{"id": "api", "state": "running", "owner": "dashboard", "port": port}],
         "deployments": [{"id": "sso-app", "health": "down", "status_code": 302}],
@@ -40,10 +48,11 @@ def project(project_id: str = "demo", *, origin: str | None = ORIGIN, port: int 
 def snapshot(
     *projects: dict[str, JsonValue],
     generated_at: float = 1_800_000_000,
+    machine: str = "worker-synth",
 ) -> dict[str, JsonValue]:
     return {
         "schema_version": 1,
-        "machine": "worker-synth",
+        "machine": machine,
         "generated_at": generated_at,
         "loaded": True,
         "truncated": False,
@@ -138,6 +147,152 @@ async def test_scan_groups_checkouts_by_origin_and_keeps_worker_identity(tmp_pat
         assert [worker.machine for worker in state.forge.workers] == ["worker-synth"] * 3
         assert dashboard.state.forge == state.forge
         assert topology.state.model_dump() == before
+
+
+def test_fleet_api_combines_forge_checkouts_and_hosted_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = "github.com/example/sillytavern"
+    upstream = "fedcba9876543210fedcba9876543210fedcba98"
+    metadata = tmp_path / "deployed-revisions.json"
+    tokens = {"worker-a": "fixture-bearer-worker-a", "worker-b": "fixture-bearer-worker-b"}
+    workers = {
+        "worker-a": snapshot(project("checkout-a", origin=origin), machine="forge-a"),
+        "worker-b": snapshot(project("checkout-b", origin=origin, port=42100, head_sha=upstream), machine="forge-b"),
+    }
+    app_online = True
+
+    def local_observation(node_id: str) -> NodeObservation:
+        return NodeObservation(node_id=node_id, status="online", observed_at=1_800_000_000)
+
+    monkeypatch.setattr(inventory_module, "observe_local_host", local_observation)
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == "/api/fleet/snapshot":
+            worker = request.url.host.removesuffix(".example.test")
+            assert request.url.scheme == "https" and request.headers["Authorization"] == f"Bearer {tokens[worker]}"
+            if worker not in workers:
+                raise httpx.ConnectError("synthetic worker outage", request=request)
+            return httpx.Response(200, json=workers[worker])
+        assert "Authorization" not in request.headers
+        if str(request.url) == "http://127.0.0.1:8760/api/health":
+            return httpx.Response(200)
+        assert str(request.url) == "http://sillytavern.box/"
+        if not app_online:
+            raise httpx.ConnectError("synthetic workload outage", request=request)
+        return httpx.Response(200)
+
+    def client_factory(timeout: float, _verify: bool) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(transport), timeout=timeout)
+
+    def publish(deployed_sha: str, completed_at: str) -> None:
+        assert (
+            main(
+                [
+                    "record-deployed-revision",
+                    "--output",
+                    str(metadata),
+                    "--host-node-id",
+                    "brain-1",
+                    "--compose-service",
+                    "sillytavern",
+                    "--deployed-sha",
+                    deployed_sha,
+                    "--built-at",
+                    completed_at,
+                    "--upstream-sha",
+                    upstream,
+                ]
+            )
+            == 0
+        )
+
+    runtime = build_runtime(
+        DataPaths(tmp_path / "fleet-db"),
+        driver_registry=LiveDriverRegistry((AppServiceDriver(),)),
+        driver_context=DriverContext(
+            secrets=DictSecretResolver({f"FORGE_TEST_{worker[-1].upper()}": token for worker, token in tokens.items()}),
+            http_client_factory=client_factory,
+            user_bus_available=False,
+        ),
+    )
+    app = create_app(runtime)
+    publish(SHA, "2026-12-16T11:58:00Z")
+    with TestClient(app, base_url="http://127.0.0.1:8780", client=("127.0.0.1", 50000)) as client:
+        topology_path = "/api/services/topology/state"
+        before = client.get(topology_path).raise_for_status().json()["state"]["committed"]
+        dns_edge = next(edge for edge in before["edges"] if edge["id"] == "dns-sillytavern")
+        assert dns_edge["data"]["fqdn"] == "sillytavern.box"
+        assert dns_edge["data"]["record_type"] == "CNAME" and dns_edge["data"]["target_host"] == "brain-1.home.arpa"
+        client.put(
+            "/api/services/inventory/config",
+            json={
+                "local_host_node_id": "brain-1",
+                "enable_remote_probes": True,
+                "deployed_revisions_path": str(metadata),
+                "forge_workers": {
+                    worker: {
+                        "base_url": f"https://{worker}.example.test:41234",
+                        "bearer_token": {"provider": "env", "ref": f"FORGE_TEST_{worker[-1].upper()}"},
+                    }
+                    for worker in workers
+                },
+            },
+        ).raise_for_status()
+
+        def scan() -> tuple[InventoryState, ServiceCard]:
+            client.post("/api/services/inventory/actions/scan", json={}).raise_for_status()
+            inventory_response = client.get("/api/services/inventory/state").raise_for_status()
+            dashboard_response = client.get("/api/services/dashboard/state").raise_for_status()
+            assert all(
+                token not in reply.text
+                for token in tokens.values()
+                for reply in (inventory_response, dashboard_response)
+            )
+            inventory = InventoryState.model_validate(inventory_response.json()["state"])
+            dashboard = DashboardState.model_validate(dashboard_response.json()["state"])
+            assert dashboard.forge == inventory.forge
+            card = next(card for card in dashboard.cards if card.node_id == "sillytavern-app")
+            assert card.launch_url == "http://sillytavern.box" and card.runtime == "docker"
+            assert card.status_source == "observed" and inventory.node_observations[card.node_id].status == card.status
+            assert inventory.deployed_revisions == [card.deployed_revision]
+            assert client.get(topology_path).raise_for_status().json()["state"]["committed"] == before
+            return inventory, card
+
+        fresh, healthy = scan()
+        assert healthy.status == "online" and healthy.deployed_revision is not None
+        assert healthy.deployed_revision.status == "stale"
+        assert (healthy.deployed_revision.deployed_sha, healthy.deployed_revision.target_sha) == (SHA, upstream)
+        assert all(worker.error is None and worker.stale_at is not None for worker in fresh.forge.workers)
+        [group] = fresh.forge.projects
+        assert group.canonical_origin == origin
+        [first, second] = group.checkouts
+        assert (first.worker_id, first.project.id, first.project.services[0].port) == ("worker-a", "checkout-a", 41234)
+        assert (second.worker_id, second.project.id, second.project.services[0].port) == (
+            "worker-b",
+            "checkout-b",
+            42100,
+        )
+
+        del workers["worker-b"]
+        workers["worker-a"] = snapshot(
+            project("checkout-a", origin=origin, port=42700), generated_at=1_800_000_001, machine="forge-a"
+        )
+        app_online = False
+        stale, offline = scan()
+        assert offline.status == "offline" and offline.deployed_revision == healthy.deployed_revision
+        [group] = stale.forge.projects
+        assert group.canonical_origin == origin
+        assert group.checkouts[0].project.services[0].port == 42700 and group.checkouts[1] == second
+        assert stale.forge.workers[0].error is None and stale.forge.workers[0].generated_at == 1_800_000_001
+        assert stale.forge.workers[1] == fresh.forge.workers[1].model_copy(update={"error": "http"})
+
+        publish(upstream, "2026-12-16T12:05:00Z")
+        _, current = scan()
+        assert current.status == "offline" and current.deployed_revision is not None
+        assert current.deployed_revision.status == "current"
+        assert (current.deployed_revision.deployed_sha, current.deployed_revision.target_sha) == (upstream, upstream)
 
 
 class PausedBody(httpx.AsyncByteStream):
