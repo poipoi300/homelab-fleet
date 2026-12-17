@@ -678,6 +678,7 @@ def _preflight(
     current: TopologyGraph,
     draft: Draft,
     *,
+    caddy_render_ids: set[str],
     profiles: Mapping[str, NodeProfile] | None = None,
     mixins: Mapping[str, HardwareMixin] | None = None,
 ) -> list[PreflightDiagnostic]:
@@ -1160,10 +1161,9 @@ def _preflight(
                 )
             )
         if edge.data.auth_required:
-            policy = effective_auth_policy(graph, edge.source_node, edge.data.hostname)
-            enforced = policy is not None and policy.policy != "bypass"
-            # Caddy sends every non-bypassed route to Authelia, including one no rule matches (default_policy).
-            if edge.data.entrypoint == "lan_http" and (policy is None or policy.policy != "bypass"):
+            matched = effective_auth_policy(graph, edge.source_node, edge.data.hostname)
+            bypass = matched is not None and matched[0].policy == "bypass"
+            if edge.data.entrypoint == "lan_http" and not bypass:
                 # Authelia sets its session cookie `Secure` and does not support protecting plain-HTTP sites: browsers
                 # are always sent back to the login portal, and an Authorization header would cross the LAN in clear.
                 diagnostics.append(
@@ -1181,19 +1181,37 @@ def _preflight(
                         edge_ids=[edge.id],
                     )
                 )
-            if not enforced:
+            if matched is None or bypass:
+                owners = live_wired_authelia_ids(graph, edge.source_node) if matched is None else []
+                ambiguity = ""
+                if len(owners) > 1:
+                    ambiguity = f" The default Authelia destination is ambiguous among {', '.join(owners)}."
                 diagnostics.append(
                     PreflightDiagnostic(
                         code="MISSING_AUTH_POLICY",
                         severity="error",
                         message=(
                             f"Caddy route {edge.data.hostname!r} requires auth but has no enforcing Authelia policy "
-                            f"wired to {edge.source_node!r}."
+                            f"wired to {edge.source_node!r}.{ambiguity}"
                         ),
                         node_ids=[edge.source_node, target.id],
                         edge_ids=[edge.id],
                     )
                 )
+            elif edge.source_node in caddy_render_ids:
+                policy, owner = matched
+                try:
+                    authelia_route_endpoint(graph, owner, edge.data.hostname, policy)
+                except ValueError as exc:
+                    diagnostics.append(
+                        PreflightDiagnostic(
+                            code="INVALID_AUTH_DESTINATION",
+                            severity="error",
+                            message=str(exc),
+                            node_ids=[edge.source_node, owner.id],
+                            edge_ids=[edge.id],
+                        )
+                    )
 
     for (proxy_id, host_key), route_edge_ids in sorted(http_routes_by_proxy.items()):
         if len(route_edge_ids) > 1:
@@ -1463,16 +1481,10 @@ def auth_policy_sort_key(item: tuple[str, AuthPolicyEdgeData]) -> tuple[int, int
     return (-tier, -depth, -length, 0 if pol.policy == "bypass" else 1, pol.domain_pattern.lower(), eid)
 
 
-def effective_auth_policy(graph: TopologyGraph, proxy_id: str, hostname: str) -> AuthPolicyEdgeData | None:
-    """Return the auth_policy a proxy applies to `hostname`, or None when no rule wired to it matches.
-
-    Preflight and the Caddy driver both decide through this, so a route preflight treats as protected is never
-    rendered without its Authelia check. Policies from a decommissioned Authelia node never apply, and neither do a
-    not-yet-live node's while the proxy is live.
-    """
+def _proxy_auth_policies(graph: TopologyGraph, proxy_id: str) -> Iterable[tuple[str, AuthPolicyEdgeData, FleetNode]]:
+    """Yield wired policies and their owners, allowing planned owners only for inactive proxies."""
     nodes = graph.node_map()
     proxy = nodes.get(proxy_id)
-    candidates: list[tuple[str, AuthPolicyEdgeData]] = []
     for edge in graph.edges:
         if edge.target_node != proxy_id or not isinstance(edge.data, AuthPolicyEdgeData):
             continue
@@ -1481,9 +1493,95 @@ def effective_auth_policy(graph: TopologyGraph, proxy_id: str, hostname: str) ->
             continue
         if proxy is not None and proxy.lifecycle == "live" and auth_node.lifecycle != "live":
             continue
-        if domain_matches(hostname, edge.data.domain_pattern):
-            candidates.append((edge.id, edge.data))
-    return min(candidates, key=auth_policy_sort_key)[1] if candidates else None
+        yield edge.id, edge.data, auth_node
+
+
+def effective_auth_policy(
+    graph: TopologyGraph, proxy_id: str, hostname: str
+) -> tuple[AuthPolicyEdgeData, FleetNode] | None:
+    """Return the winning proxy-wired policy and its Authelia owner, if any."""
+    candidates = (
+        item for item in _proxy_auth_policies(graph, proxy_id) if domain_matches(hostname, item[1].domain_pattern)
+    )
+    matched = min(candidates, key=lambda item: auth_policy_sort_key((item[0], item[1])), default=None)
+    return (matched[1], matched[2]) if matched is not None else None
+
+
+def live_wired_authelia_ids(graph: TopologyGraph, proxy_id: str) -> list[str]:
+    """Return distinct live Authelia owners wired to a proxy, in ID order."""
+    return sorted({owner.id for _, _, owner in _proxy_auth_policies(graph, proxy_id) if owner.lifecycle == "live"})
+
+
+def authelia_rules(graph: TopologyGraph, owner_id: str) -> list[AuthPolicyEdgeData]:
+    """Return all rules enforced by an Authelia instance in first-match order."""
+    return [
+        policy
+        for _, policy in sorted(
+            (
+                (edge.id, edge.data)
+                for edge in graph.edges
+                if edge.source_node == owner_id and isinstance(edge.data, AuthPolicyEdgeData)
+            ),
+            key=auth_policy_sort_key,
+        )
+    ]
+
+
+def _live_dial_address(
+    nodes: Mapping[str, FleetNode], host_id: str
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    host = nodes.get(host_id)
+    host_ip = management_ip_of(host) if host is not None and host.lifecycle == "live" else None
+    if not host_ip:
+        return None
+    address = ipaddress.ip_address(host_ip)
+    return (address.ipv4_mapped or address) if isinstance(address, ipaddress.IPv6Address) else address
+
+
+def authelia_route_endpoint(
+    graph: TopologyGraph, owner: FleetNode, hostname: str, policy: AuthPolicyEdgeData | None
+) -> tuple[str, int]:
+    """Return the owner's live endpoint if it will enforce the route's expected policy.
+
+    Raises:
+        ValueError: The owner has no unique usable live endpoint or enforces a different policy.
+    """
+    config = owner.config
+    assert isinstance(config, AutheliaAuthConfig)
+    nodes = graph.node_map()
+    address = _live_dial_address(nodes, config.host_node_id)
+    if owner.lifecycle != "live" or address is None:
+        raise ValueError(f"Caddy route {hostname!r} cannot reach a live management endpoint for Authelia {owner.id!r}.")
+    # A shared host does not establish a shared network namespace for Caddy and Authelia.
+    if address.is_unspecified or address.is_loopback:
+        raise ValueError(
+            f"Caddy route {hostname!r} uses Authelia {owner.id!r} at unusable management address {address}."
+        )
+    shared = sorted(
+        other.id
+        for other in graph.nodes
+        if other.id != owner.id
+        and other.lifecycle == "live"
+        and isinstance(other.config, AutheliaAuthConfig)
+        and other.config.port == config.port
+        and (other_address := _live_dial_address(nodes, other.config.host_node_id)) is not None
+        and other_address.packed == address.packed
+    )
+    if shared:
+        raise ValueError(
+            f"Caddy route {hostname!r} uses Authelia {owner.id!r} at a listener shared with {', '.join(shared)}."
+        )
+
+    expected = policy.policy if policy is not None else config.default_policy
+    actual = next(
+        (rule.policy for rule in authelia_rules(graph, owner.id) if domain_matches(hostname, rule.domain_pattern)),
+        config.default_policy,
+    )
+    if actual != expected:
+        raise ValueError(
+            f"Caddy route {hostname!r} uses Authelia {owner.id!r}, which enforces {actual} instead of {expected}."
+        )
+    return str(address), config.port
 
 
 _domain_matches = domain_matches
@@ -1917,7 +2015,6 @@ def build_plan(
     `deployed_prometheus_configs` maps a Prometheus node ID to the sha256 of the prometheus.yml it runs (None when
     none is on disk); a listed node gets a re-render step whenever its draft render differs from that digest.
     """
-    diagnostics = _preflight(current, draft, profiles=profiles, mixins=mixins)
     cuts_before = set(find_cut_vertices(current))
     cuts_after = set(find_cut_vertices(draft.graph))
     cut_set = cuts_before | cuts_after
@@ -2126,6 +2223,11 @@ def build_plan(
             verification=VerificationSpec(check_kind="driver_observe", target=rack_id, timeout_s=15),
         )
 
+    # Caddy's apply driver also renders routes for planned proxies with an executable step.
+    caddy_render_ids = caddy_targets | {
+        node_id for node_id in steps_by_node.keys() & after_nodes.keys() if after_nodes[node_id].kind == "caddy_proxy"
+    }
+    diagnostics = _preflight(current, draft, caddy_render_ids=caddy_render_ids, profiles=profiles, mixins=mixins)
     step_list = list(steps_by_node.values())
     deps = _step_dependencies(steps_by_node, current, draft.graph)
     waves, cyclic_leftover = _toposort_layers(step_list, deps)
