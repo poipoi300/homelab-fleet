@@ -24,6 +24,7 @@ from homelab_fleet.domain.topology import (
     TopologyGraph,
 )
 from homelab_fleet.drivers.brain import (
+    AutheliaDriver,
     CaddyDriver,
     merge_managed_caddy_servers,
     partition_caddy_config,
@@ -36,6 +37,7 @@ from homelab_fleet.services.planner import (
     MintApprovalInput,
     PlannerConfig,
     PlannerService,
+    RunRef,
     SimulateInput,
 )
 from homelab_fleet.services.topology import CreateDraftInput, TopologyService, UpsertEdgeInput
@@ -495,5 +497,64 @@ async def test_live_planner_apply_cannot_wipe_caddyfile_routes(tmp_path: Path) -
         assert caddy.config == original
         assert topo.committed.revision == revision
         assert planner.state.recent_runs[-1].status == "rolled_back"
+    finally:
+        await rt.stop()
+
+
+async def test_live_planner_apply_restores_caddy_forward_auth_after_policy_edit(tmp_path: Path) -> None:
+    graph = _graph_with_auth_route(authelia_live=True)
+    policy = graph.edge_map()["auth-vault-bypass"].model_copy(
+        update={
+            "id": "auth-dns-bypass",
+            "data": AuthPolicyEdgeData(domain_pattern="dns.home.arpa", policy="bypass", justification="Test fixture"),
+        }
+    )
+    graph = TopologyGraph(racks=graph.racks, nodes=graph.nodes, edges=[*graph.edges, policy])
+    caddy = _FakeCaddy(render_caddy_config(graph.node_map()["caddy-1"], graph))
+
+    def dns_route() -> dict[str, Any]:
+        routes = caddy.config["apps"]["http"]["servers"]["homelab_fleet_https"]["routes"]
+        return dict(next(route for route in routes if route["match"] == [{"host": ["dns.home.arpa"]}]))
+
+    assert [handler["handler"] for handler in dns_route()["handle"]] == ["headers", "reverse_proxy"]
+    rt = build_runtime(
+        DataPaths(tmp_path / "caddy-policy"),
+        driver_registry=LiveDriverRegistry((CaddyDriver(), AutheliaDriver())),
+        driver_context=caddy.context(),
+    )
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        # Model an already deployed bypass. Current preflight rejects adding it to an auth-required route.
+        await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=graph, label="seed-bypass")
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        draft_id = "protect-dns-route"
+        await topo.create_draft(CreateDraftInput(draft_id=draft_id, title="Require two-factor auth"))
+        protected = policy.model_copy(
+            update={"data": AuthPolicyEdgeData(domain_pattern="dns.home.arpa", policy="two_factor")}
+        )
+        await topo.upsert_edge(UpsertEdgeInput(draft_id=draft_id, edge=protected))
+        plan = await planner.simulate(SimulateInput(draft_id=draft_id))
+        assert not plan.blocked
+        approval = await planner.mint_approval(
+            MintApprovalInput(draft_id=draft_id, expected_topology_hash=plan.topology_hash)
+        )
+        result = await planner.apply(
+            ApplyPlanInput(
+                draft_id=draft_id, expected_topology_hash=plan.topology_hash, approval_token=approval.approval_token
+            )
+        )
+
+        assert len(caddy.writes) == 1
+        headers, auth, upstream = dns_route()["handle"]
+        assert headers["handler"] == "headers" and upstream["handler"] == "reverse_proxy"
+        assert auth["handler"] == "subroute"
+        check = auth["routes"][0]["handle"][0]
+        assert check["handler"] == "reverse_proxy"
+        assert check["rewrite"] == {"method": "GET", "uri": "/api/authz/forward-auth"}
+        assert result.status == "awaiting_dead_man_confirm" and result.run_id is not None
+        run = await planner.confirm_run(RunRef(run_id=result.run_id))
+        assert run.status == "completed"
     finally:
         await rt.stop()
