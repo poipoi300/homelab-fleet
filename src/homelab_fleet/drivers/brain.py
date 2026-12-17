@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
 import secrets
 import time
 from collections.abc import Coroutine, Mapping
@@ -92,6 +93,8 @@ CADDY_MANAGED_ROUTE_ID_PREFIX = "homelab-fleet:"
 _CADDY_SERVER_NAMES: dict[str, str] = {"https": "homelab_fleet_https", "lan_http": "homelab_fleet_lan_http"}
 _UNMANAGED_PREVIEW_LIMIT = 5
 _CADDY_ERROR_LIMIT = 300
+# Whether local paths are POSIX paths, which a caddyfile_snippet_path needs to name the file Caddy imports.
+_POSIX_CONTROL_PLANE = os.name == "posix"
 
 
 def _forward_auth_handler(authelia_addr: str) -> JsonValue:
@@ -680,8 +683,18 @@ class _SnippetChange:
 
 
 def _require_caddy_host(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> None:
-    """Refuse snippet writes unless the control plane runs on the Caddy node's host, the only place it can write."""
+    """Refuse snippet writes unless a POSIX control plane runs on the Caddy node's host, the only place it can write.
+
+    The snippet path is a POSIX path on the Caddy host. On a non-POSIX control plane `Path` would name a different
+    file, such as `\\srv\\x.caddy` on the current Windows drive, which Caddy never reads.
+    """
     assert isinstance(node.config, CaddyProxyConfig)
+    if not _POSIX_CONTROL_PLANE:
+        raise DriverError(
+            f"refusing to write the Caddy snippet for {node.id!r}: caddyfile_snippet mode needs a POSIX control plane; "
+            f"{node.config.caddyfile_snippet_path!r} names a file on the Caddy host, and this control plane "
+            f"(os.name {os.name!r}) would write a different one"
+        )
     host_id = node.config.host_node_id
     if ctx.local_host_node_id is None or host_id != ctx.local_host_node_id:
         raise DriverError(
