@@ -15,6 +15,7 @@ FORGE_REPO = "https://github.com/poipoi300/forge"
 FORGE_WORKFLOW = "poipoi300/forge/.github/workflows/gates.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 EXPECTED_OS = ["ubuntu-24.04", "macos-15", "windows-2025"]
+CADDY_CHECK = ["uv", "run", "--locked", "python", ".github/scripts/test_caddy_snippet.py"]
 
 
 def _load_precommit() -> dict[str, Any]:
@@ -46,6 +47,14 @@ def _check_ci(workflow: dict[str, Any]) -> None:
     assert gates["uses"].startswith(f"{FORGE_WORKFLOW}@")
     assert set(gates) == {"uses", "with"}
     assert "os" not in gates["with"]
+
+    assert "caddy-snippet" in workflow["jobs"]
+    caddy = workflow["jobs"]["caddy-snippet"]
+    assert caddy["runs-on"] == "ubuntu-24.04"
+    assert not {"if", "continue-on-error"} & caddy.keys()
+    caddy_steps = [step for step in caddy["steps"] if step.get("run") == " ".join(CADDY_CHECK)]
+    assert len(caddy_steps) == 1
+    assert not {"if", "continue-on-error"} & caddy_steps[0].keys()
 
     web_gates = workflow["jobs"]["web-gates"]
     assert web_gates["strategy"]["matrix"]["os"] == EXPECTED_OS
@@ -104,8 +113,9 @@ def test_precommit_hooks_match_forge_project_manifest() -> None:
             expected_stage,
             "--all-files",
         ]
-    web_check_ids = {check["id"] for check in checks if check["stage"] == "ci"}
-    assert web_check_ids == {"biome", "tsc", "bun-test", "web-build"}
+    ci_checks = {check["id"]: check for check in checks if check["stage"] == "ci"}
+    assert set(ci_checks) == {"biome", "tsc", "bun-test", "web-build", "caddy-snippet"}
+    assert ci_checks["caddy-snippet"]["argv"] == CADDY_CHECK
 
 
 def test_hooks_ci_and_agents_pin_same_forge_commit() -> None:
@@ -118,7 +128,7 @@ def test_hooks_ci_and_agents_pin_same_forge_commit() -> None:
     assert (ROOT / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
 
 
-def test_ci_enforces_forge_and_web_gates() -> None:
+def test_ci_enforces_forge_web_and_caddy_gates() -> None:
     _check_ci(_load_ci())
 
 
@@ -134,6 +144,8 @@ def _lower_web_threshold(wf: dict[str, Any]) -> None:
         lambda wf: wf["on"].remove("pull_request"),
         lambda wf: wf["jobs"]["gates"].__setitem__("secrets", {"token": "${{ secrets.T }}"}),
         lambda wf: wf["jobs"]["gates"]["with"].__setitem__("os", '["ubuntu-24.04"]'),
+        lambda wf: wf["jobs"]["caddy-snippet"].__setitem__("runs-on", "macos-15"),
+        lambda wf: wf["jobs"]["caddy-snippet"].__setitem__("if", "false"),
         lambda wf: wf["jobs"]["web-gates"]["steps"][1].__setitem__("uses", "actions/checkout@v4"),
         lambda wf: wf["jobs"]["web-gates"]["strategy"]["matrix"].__setitem__("os", ["ubuntu-24.04"]),
         lambda wf: wf["jobs"].pop("web-coverage"),
@@ -143,6 +155,8 @@ def _lower_web_threshold(wf: dict[str, Any]) -> None:
         "drop-pr",
         "pass-secret",
         "linux-only-gates",
+        "caddy-runs-outside-linux",
+        "conditional-caddy-job",
         "unpinned-action",
         "linux-only-web",
         "drop-web-coverage",
