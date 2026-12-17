@@ -1374,10 +1374,12 @@ async def test_phase2_driver_error_paths_and_edge_cases(
         await caddy_drv.observe(wrong_node, graph, err_ctx)
     with pytest.raises(DriverError):
         await caddy_drv.snapshot(wrong_node, graph, err_ctx)
-    with pytest.raises(DriverError):
-        await caddy_drv.snapshot(caddy_node, graph, err_ctx)
-    with pytest.raises(DriverError):
-        await caddy_drv.snapshot(caddy_node, graph, net_ctx)
+    # An unreachable Admin API is recorded rather than fatal; a rollback with no apply record then refuses.
+    for unreachable_ctx in (err_ctx, net_ctx):
+        unavailable = await caddy_drv.snapshot(caddy_node, graph, unreachable_ctx)
+        assert "admin_api_unavailable" in unavailable.payload
+        with pytest.raises(DriverError, match="nothing to restore"):
+            await caddy_drv.rollback_step(_step("s", "caddy-1", "caddy_proxy"), unavailable, graph, unreachable_ctx)
     with pytest.raises(DriverError):
         await caddy_drv.apply_step(_step("s", "caddy-1", "caddy_proxy"), graph, graph, err_ctx)
     with pytest.raises(DriverError):
@@ -3034,14 +3036,16 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(topo, "commit_direct", _conflict_and_fail_rollback)
-            with pytest.raises(ActionError, match="compensating rollback FAILED"):
+            with pytest.raises(ActionError, match=r"compensating rollback FAILED for sillytavern-app$"):
                 await dash.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
         live_runner._responses.clear()
         assert planner.state.active_run is None
         rb_fail_status: str = planner.state.recent_runs[-1].status
         assert rb_fail_status == "failed"
         assert planner.state.recent_runs[-1].rollback_reason is not None
-        assert "FAILED" in planner.state.recent_runs[-1].rollback_reason
+        assert planner.state.recent_runs[-1].rollback_reason.endswith(
+            "; compensating rollback FAILED for sillytavern-app"
+        )
     finally:
         await rt.stop()
 

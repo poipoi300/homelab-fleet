@@ -6,6 +6,7 @@ import {
   type MetricSeries,
   type MetricsQueryResult,
   type MetricWindow,
+  reachableFromViewer,
   type ServiceCard,
   type StepOutcome,
   safeHttpUrl,
@@ -294,7 +295,13 @@ export function DashboardView({
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((card) => {
-            const safeHref = safeHttpUrl(card.launch_url);
+            const launchHref = card.launch_url ? safeHttpUrl(card.launch_url) : null;
+            const unreachableHref =
+              launchHref !== null && !reachableFromViewer(launchHref, window.location.hostname);
+            const safeHref = unreachableHref ? null : launchHref;
+            const launchNote = unreachableHref
+              ? `${launchHref} is a loopback address on the control plane's machine, so it cannot open from this browser.`
+              : card.launch_note;
             const safePublicHref = card.public_url ? safeHttpUrl(card.public_url) : null;
             const primaryHref = safeHref ?? safePublicHref;
             const showDualLinks = Boolean(
@@ -358,6 +365,9 @@ export function DashboardView({
                       {card.host_label}
                       {card.port ? <span className="figures"> · :{card.port}</span> : null}
                     </p>
+                    {!primaryHref && launchNote ? (
+                      <p className="mt-1 text-xs text-[var(--fleet-muted)]">{launchNote}</p>
+                    ) : null}
                   </div>
                   <div className="flex flex-col items-end gap-1">
                     <div className="flex items-center gap-1">
@@ -597,7 +607,9 @@ export function DashboardView({
                       </a>
                     ) : (
                       <span className="rounded-md border border-[var(--fleet-border)] px-2.5 py-1 text-xs text-[var(--fleet-muted)]">
-                        Invalid URL
+                        {unreachableHref || !(card.launch_url || card.public_url)
+                          ? "No link"
+                          : "Invalid URL"}
                       </span>
                     )}
                   </div>

@@ -6,8 +6,10 @@ import asyncio
 import io
 import json
 import os
-from collections.abc import Iterator
-from contextlib import AbstractContextManager
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -580,11 +582,27 @@ async def test_inventory_slug_disambiguation_and_authelia_dashboard_ports(tmp_pa
         await rt_a.stop()
 
 
+def _leaked_sqlite_worker_threads(
+    threads_before: set[threading.Thread],
+    *,
+    timeout_seconds: float = 1.0,
+) -> list[threading.Thread]:
+    """Wait up to a bounded deadline for newly started aiosqlite worker threads to exit and return any still alive."""
+    candidates = [
+        thread
+        for thread in threading.enumerate()
+        if thread not in threads_before and "connection_worker" in thread.name
+    ]
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    for thread in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            thread.join(timeout=remaining)
+    return [thread for thread in candidates if thread.is_alive()]
+
+
 def test_future_topology_schema_version_exits_cleanly_without_thread_leaks(tmp_path: Path) -> None:
     import sqlite3
-    import threading
-
-    from homelab_fleet.cli import main as cli_main
 
     future_dir = tmp_path / "future-schema-r11"
     assert cli_main(["--data-dir", str(future_dir), "plan"]) == 0
@@ -600,14 +618,11 @@ def test_future_topology_schema_version_exits_cleanly_without_thread_leaks(tmp_p
     conn.commit()
     conn.close()
 
-    threads_before = {t.ident for t in threading.enumerate()}
+    threads_before = set(threading.enumerate())
     rc_plan = cli_main(["--data-dir", str(future_dir), "plan"])
     rc_mcp = cli_main(["--data-dir", str(future_dir), "mcp"])
     assert rc_plan == 1 and rc_mcp == 1
-    leaked_sqlite_threads = [
-        t for t in threading.enumerate() if t.ident not in threads_before and "connection_worker" in t.name
-    ]
-    assert leaked_sqlite_threads == []
+    assert _leaked_sqlite_worker_threads(threads_before) == []
 
     with pytest.raises(RuntimeError, match="failed validation"):
         TopologyService._validate_stored_graph({"schema_version": 1, "revision": "not-an-int"})
@@ -615,6 +630,123 @@ def test_future_topology_schema_version_exits_cleanly_without_thread_leaks(tmp_p
         TopologyService._validate_stored_draft({"draft_id": "d", "graph": {"schema_version": 2}})
     with pytest.raises(RuntimeError, match="failed validation"):
         TopologyService._validate_stored_draft({"draft_id": "d", "graph": {"schema_version": 1}})
+
+
+class _HeldWorkerThread(threading.Thread):
+    """Real thread held on an Event, optionally releasing on join() or reporting a reused ident."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        release_on_join: bool = False,
+        reused_ident: int | None = None,
+    ) -> None:
+        self._started_event = threading.Event()
+        self._release_event = threading.Event()
+        self._release_on_join = release_on_join
+        self._reused_ident = reused_ident
+        self.join_timeouts: list[float | None] = []
+        super().__init__(target=self._run_held, name=name, daemon=True)
+
+    def _run_held(self) -> None:
+        self._started_event.set()
+        self._release_event.wait(timeout=5.0)
+
+    @property
+    def ident(self) -> int | None:
+        if self._reused_ident is not None:
+            return self._reused_ident
+        return super().ident
+
+    def release(self) -> None:
+        self._release_event.set()
+
+    def join(self, timeout: float | None = None) -> None:
+        self.join_timeouts.append(timeout)
+        if self._release_on_join:
+            self._release_event.set()
+        super().join(timeout=timeout)
+
+    def wait_until_running(self) -> None:
+        assert self._started_event.wait(timeout=2.0)
+
+    def cleanup(self) -> None:
+        self._release_event.set()
+        super().join(timeout=2.0)
+
+
+@contextmanager
+def _managed_held_threads() -> Iterator[Callable[..., _HeldWorkerThread]]:
+    started: list[_HeldWorkerThread] = []
+
+    def spawn(*, name: str, release_on_join: bool = False, reused_ident: int | None = None) -> _HeldWorkerThread:
+        thread = _HeldWorkerThread(name=name, release_on_join=release_on_join, reused_ident=reused_ident)
+        thread.start()
+        started.append(thread)
+        thread.wait_until_running()
+        return thread
+
+    try:
+        yield spawn
+    finally:
+        for thread in started:
+            thread.cleanup()
+    assert all(not thread.is_alive() for thread in started)
+
+
+def test_sqlite_worker_leak_check_allows_delayed_teardown() -> None:
+    with _managed_held_threads() as spawn:
+        threads_before = set(threading.enumerate())
+        delayed_worker = spawn(name="Thread-delayed (_connection_worker_thread)", release_on_join=True)
+        assert delayed_worker in threading.enumerate() and delayed_worker.is_alive()
+
+        assert _leaked_sqlite_worker_threads(threads_before, timeout_seconds=1.0) == []
+        assert not delayed_worker.is_alive()
+        assert len(delayed_worker.join_timeouts) == 1
+        assert delayed_worker.join_timeouts[0] is not None
+        assert 0.0 < delayed_worker.join_timeouts[0] <= 1.0
+
+
+def test_sqlite_worker_leak_check_reports_never_exiting_workers_within_bounded_budget() -> None:
+    with _managed_held_threads() as spawn:
+        threads_before = set(threading.enumerate())
+        leaked_a = spawn(name="Thread-leaked-a (_connection_worker_thread)")
+        leaked_b = spawn(name="Thread-leaked-b (_connection_worker_thread)")
+
+        budget_seconds = 0.05
+        leaked = _leaked_sqlite_worker_threads(threads_before, timeout_seconds=budget_seconds)
+        assert set(leaked) == {leaked_a, leaked_b}
+
+        recorded = leaked_a.join_timeouts + leaked_b.join_timeouts
+        assert 1 <= len(recorded) <= 2
+        assert all(timeout is not None and 0.0 < timeout <= budget_seconds for timeout in recorded)
+        # Shared deadline ensures the second worker does not receive a fresh full budget after expiry.
+        total_budget_requested = sum(timeout for timeout in recorded if timeout is not None)
+        assert total_budget_requested < budget_seconds * 1.5
+
+
+def test_sqlite_worker_leak_check_scopes_to_new_workers_even_when_ident_is_reused() -> None:
+    with _managed_held_threads() as spawn:
+        preexisting_worker = spawn(name="Thread-preexisting (_connection_worker_thread)")
+        prior_thread = spawn(name="Thread-prior-exited")
+        prior_ident = prior_thread.ident
+        assert prior_ident is not None
+
+        threads_before = set(threading.enumerate())
+        assert preexisting_worker in threads_before
+        assert prior_thread in threads_before
+
+        prior_thread.release()
+        prior_thread.join(timeout=2.0)
+        assert not prior_thread.is_alive()
+
+        spawn(name="Thread-unrelated-background")
+        reused_ident_worker = spawn(name="Thread-reused (_connection_worker_thread)", reused_ident=prior_ident)
+        assert reused_ident_worker.ident == prior_ident
+        assert reused_ident_worker.ident in {thread.ident for thread in threads_before}
+
+        assert _leaked_sqlite_worker_threads(threads_before, timeout_seconds=0.05) == [reused_ident_worker]
 
 
 async def test_mcp_live_blade_guards_and_paired_bmc_deletion(tmp_path: Path) -> None:

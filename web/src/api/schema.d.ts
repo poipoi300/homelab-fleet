@@ -1434,6 +1434,13 @@ export interface components {
         /** CaddyProxyConfig */
         CaddyProxyConfig: {
             /**
+             * Caddyfile Path
+             * @default /etc/caddy/Caddyfile
+             */
+            caddyfile_path: string;
+            /** Caddyfile Snippet Path */
+            caddyfile_snippet_path?: string | null;
+            /**
              * Deployment
              * @default docker_compose
              * @enum {string}
@@ -1456,6 +1463,12 @@ export interface components {
              * @enum {string}
              */
             kind: "caddy_proxy";
+            /**
+             * Management
+             * @default admin_api
+             * @enum {string}
+             */
+            management: "admin_api" | "caddyfile_snippet";
             /**
              * Tls Mode
              * @default internal
@@ -3146,8 +3159,13 @@ export interface components {
             has_capabilities: boolean;
             /** Host Label */
             host_label: string;
+            /**
+             * Launch Note
+             * @description Why the card has no launch link, shown in its place when `launch_url` is null.
+             */
+            launch_note: string | null;
             /** Launch Url */
-            launch_url: string;
+            launch_url: string | null;
             /**
              * Lifecycle Policy
              * @default desired_state

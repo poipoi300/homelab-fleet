@@ -45,6 +45,7 @@ from homelab_fleet.domain.topology import (
     FleetNode,
     GatewayConfig,
     HostsWorkloadEdgeData,
+    HttpUpstreamEdgeData,
     LinuxHostConfig,
     NodeKind,
     NodeLifecycle,
@@ -74,7 +75,7 @@ from homelab_fleet.drivers.protocol import (
 )
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver
 from homelab_fleet.server import build_runtime
-from homelab_fleet.services.dashboard import DashboardService
+from homelab_fleet.services.dashboard import DashboardService, _is_loopback
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService
 from homelab_fleet.services.monitoring import MonitoringService
 from homelab_fleet.services.planner import (
@@ -1185,6 +1186,85 @@ async def test_dashboard_card_and_monitoring_api_report_ready_probe_and_targets(
         await rt.stop()
 
 
+@pytest.mark.parametrize(
+    ("host", "loopback"),
+    [
+        ("localhost", True),
+        ("LocalHost.", True),
+        (" 127.0.0.1 ", True),
+        ("127.0.0.2", True),
+        ("::1", True),
+        ("::ffff:127.0.0.1", True),
+        ("192.0.2.10", False),
+        ("::ffff:192.0.2.10", False),
+        ("fd00::1", False),
+        ("nas.home.arpa", False),
+    ],
+)
+def test_loopback_detection_covers_names_ranges_and_mapped_addresses(host: str, loopback: bool) -> None:
+    assert _is_loopback(host) is loopback
+
+
+def _prometheus_card(dash: DashboardService, graph: TopologyGraph) -> tuple[str | None, str | None]:
+    dash._rebuild(graph)
+    card = next(card for card in dash.state.cards if card.node_id == "prometheus-1")
+    return card.launch_url, card.launch_note
+
+
+async def test_dashboard_links_loopback_prometheus_only_on_the_control_plane_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_id = InventoryConfig().local_host_node_id
+    base = _graph(extra_nodes=[_host(local_id, "192.0.2.20")])
+
+    def with_prom(*edges: TopologyEdge, **cfg: object) -> TopologyGraph:
+        graph = _replace_node(base, _prometheus(**cfg))
+        return graph.model_copy(update={"edges": [*graph.edges, *edges]})
+
+    route = TopologyEdge(
+        id="caddy-prometheus",
+        source_node="caddy-1",
+        source_socket="upstreams",
+        target_node="prometheus-1",
+        target_socket="ingress",
+        data=HttpUpstreamEdgeData(hostname="prometheus.home.arpa", upstream_port=9090),
+    )
+    hint = "Add an http_upstream route from Caddy to open it from here."
+    rt = build_runtime(DataPaths(tmp_path / "data"))
+    await rt.start()
+    try:
+        dash = rt.services["dashboard"]
+        planner = rt.services["planner"]
+        assert isinstance(dash, DashboardService) and isinstance(planner, PlannerService)
+
+        # Remote loopback binds never send the viewer to its own machine, and the card says why.
+        for bind in ("127.0.0.1", "::1"):
+            note = f"Listens on loopback {bind} on host-a, which is not this control plane's host. {hint}"
+            assert _prometheus_card(dash, with_prom(bind_host=bind)) == (None, note)
+        # A wildcard bind on a remote host with no modeled address has nothing reachable to link.
+        note = f"Listens on all addresses on ghost-host, which has no modeled management IP. {hint}"
+        assert _prometheus_card(dash, with_prom(bind_host="0.0.0.0", host_node_id="ghost-host")) == (None, note)
+        assert _prometheus_card(dash, with_prom(bind_host="::", host_node_id=local_id))[0] == "http://192.0.2.20:9090/"
+
+        # Unchanged: the local host's loopback, a remote LAN address, and routed Prometheus keep their links.
+        assert _prometheus_card(dash, with_prom(host_node_id=local_id)) == ("http://127.0.0.1:9090/", None)
+        assert _prometheus_card(dash, with_prom(bind_host="::1", host_node_id=local_id)) == ("http://[::1]:9090/", None)
+        assert _prometheus_card(dash, with_prom(bind_host="0.0.0.0")) == ("http://192.0.2.10:9090/", None)
+        assert _prometheus_card(dash, with_prom(route)) == ("https://prometheus.home.arpa", None)
+
+        # Live apply trusts the local host only once the observed hostname matches, the same rule app cards use.
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply"))
+        observed = "some-other-machine"
+        monkeypatch.setattr(dash, "_observed_hostname", lambda: observed)
+        unverified = "the observed hostname does not confirm this control plane runs there"
+        note = f"Listens on loopback 127.0.0.1 on {local_id}, {unverified}. {hint}"
+        assert _prometheus_card(dash, with_prom(host_node_id=local_id)) == (None, note)
+        observed = f"{local_id}.home.arpa"
+        assert _prometheus_card(dash, with_prom(host_node_id=local_id)) == ("http://127.0.0.1:9090/", None)
+    finally:
+        await rt.stop()
+
+
 # --- Live apply: a monitoring failure never undoes the spine ----------------------------------------------------------
 
 
@@ -1496,8 +1576,10 @@ async def test_dead_man_expiry_after_failed_in_step_recovery_keeps_the_previous_
 
         await planner._dead_man_watchdog(armed.run_id, 0)
 
+        # The spine rolled back, but the previous Prometheus stack never restarted, so the run is not a clean revert.
         run = planner.state.recent_runs[-1]
-        assert run.run_id == armed.run_id and run.status == "rolled_back"
+        assert run.run_id == armed.run_id and run.status == "failed"
+        assert (run.rollback_reason or "").endswith("; failed step could not undo itself: prometheus-1")
         prometheus_results = [outcome for outcome in run.step_results if outcome.node_id == "prometheus-1"]
         assert [outcome.status for outcome in prometheus_results] == ["failed"]
         assert _file_bytes(managed_root / "a") == deployed
@@ -1510,6 +1592,67 @@ class _UnrollbackableDriver(_StubDriver):
         self, step: PlanStep, snapshot: ApplySnapshot, _b: TopologyGraph, _ctx: DriverContext
     ) -> StepOutcome:
         raise DriverError(f"compose down failed for {snapshot.node_id}")
+
+
+class _UnrecoverableDriver(_StubDriver):
+    """Its `fail_on` steps fail and cannot put the previous stack back either."""
+
+    async def apply_step(
+        self, step: PlanStep, before: TopologyGraph, after: TopologyGraph, ctx: DriverContext
+    ) -> StepOutcome:
+        if step.node_id in self.fail_on:
+            raise DriverRecoveryError(f"previous stack of {step.node_id} did not restart")
+        return await super().apply_step(step, before, after, ctx)
+
+
+async def test_dead_man_expiry_after_an_unrecovered_monitoring_step_fails_the_run(tmp_path: Path) -> None:
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    rt, topo, planner = await _live_planner(
+        tmp_path, spine, _UnrecoverableDriver("prometheus_server", fail_on=["prometheus-1"])
+    )
+    try:
+        await _stage(topo, "spine", _e1_spine_draft(topo.committed))
+        armed = await _approved_apply(planner, "spine")
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+
+        await planner._dead_man_watchdog(armed.run_id, 0)
+
+        run = planner.state.recent_runs[-1]
+        assert run.status == "failed" and set(spine.rolled_back) == set(spine.applied)
+        assert (run.rollback_reason or "").endswith("; failed step could not undo itself: prometheus-1")
+    finally:
+        await rt.stop()
+
+
+async def test_commit_conflict_after_an_unrecovered_monitoring_step_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spine = _StubDriver("linux_host")
+    rt, topo, planner = await _live_planner(
+        tmp_path, spine, _UnrecoverableDriver("prometheus_server", fail_on=["prometheus-1"])
+    )
+    try:
+        await _stage(topo, "toggle", _replace_node(topo.committed, _host("host-c", "192.0.2.12", node_exporter=True)))
+
+        async def _conflict(*_args: object, **_kwargs: object) -> TopologyGraph:
+            raise ActionError("simulated revision conflict", status=409)
+
+        monkeypatch.setattr(topo, "commit_draft", _conflict)
+        with pytest.raises(ActionError) as raised:
+            await _approved_apply(planner, "toggle")
+
+        assert raised.value.message == "simulated revision conflict; failed step could not undo itself: prometheus-1"
+        run = planner.state.recent_runs[-1]
+        assert run.status == "failed" and spine.rolled_back == ["host-c"]
+    finally:
+        await rt.stop()
+
+
+class _UnregisteredSnapshotDriver(_StubDriver):
+    """Its snapshots name a driver kind nobody registered, so no rollback outcome ever comes back for its steps."""
+
+    async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+        return ApplySnapshot(node_id=node.id, driver_kind="caddy_proxy")
 
 
 async def test_failed_monitoring_rollback_fails_the_run_and_keeps_the_still_deployed_node(tmp_path: Path) -> None:
@@ -1531,6 +1674,29 @@ async def test_failed_monitoring_rollback_fails_the_run_and_keeps_the_still_depl
         committed = topo.committed.node_map()
         assert committed["prometheus-2"] == second
         assert committed["prometheus-1"] == before_prometheus
+    finally:
+        await rt.stop()
+
+
+async def test_monitoring_step_without_a_rollback_outcome_stays_deployed_and_fails_the_run(tmp_path: Path) -> None:
+    second = _prometheus(port=9091, config_dir="/srv/homelab-fleet/p2", compose_project="p2").model_copy(
+        update={"id": "prometheus-2"}
+    )
+    monitoring = _UnregisteredSnapshotDriver("prometheus_server", fail_on=["prometheus-2"])
+    rt, topo, planner = await _live_planner(
+        tmp_path, _StubDriver("gateway", "unifi_switch", "linux_host"), monitoring, graph=_graph(extra_nodes=[second])
+    )
+    try:
+        updated = _prometheus(retention_days=30)
+        after = _replace_node(_replace_node(topo.committed, updated), second.model_copy(update={"label": "P2"}))
+        await _stage(topo, "both", after)
+
+        result = await _approved_apply(planner, "both")
+
+        assert monitoring.applied == ["prometheus-1"] and monitoring.rolled_back == []
+        assert result.status == "failed"
+        assert "rollback FAILED for update-prometheus-1" in (planner.state.recent_runs[-1].rollback_reason or "")
+        assert topo.committed.node_map()["prometheus-1"] == updated
     finally:
         await rt.stop()
 
