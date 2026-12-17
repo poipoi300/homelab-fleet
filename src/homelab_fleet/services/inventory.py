@@ -27,6 +27,11 @@ from homelab_fleet.core.metrics_db import (
     extract_static_prometheus_samples,
 )
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
+from homelab_fleet.domain.revisions import (
+    DeployedRevisionsDocument,
+    DeployedRevisionSummary,
+    match_deployed_revisions,
+)
 from homelab_fleet.domain.secrets import assert_no_inline_secrets, format_validation_error
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
@@ -50,12 +55,14 @@ from homelab_fleet.drivers.protocol import (
     resolve_local_host_node_id,
     resolve_observed_hostname,
 )
+from homelab_fleet.drivers.revisions import load_deployed_revisions
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
     from homelab_fleet.core.runtime import Runtime
 
 ObservationListener = Callable[[NodeObservation], None]
+RevisionListener = Callable[[], None]
 
 
 def _node_probe_fingerprint(node: FleetNode) -> str:
@@ -112,11 +119,35 @@ class InventoryConfig(BaseModel):
             ),
         ),
     )
+    deployed_revisions_path: str | None = Field(
+        default=None,
+        json_schema_extra=ui(
+            format="path",
+            placeholder="/data/deployed-revisions.json",
+            help=(
+                "Optional read-only JSON metadata file written by homelab-autoupdate.sh with deployed commit SHAs "
+                "and build timestamps for git-backed Compose services."
+            ),
+        ),
+    )
 
     @field_validator("local_host_node_id")
     @classmethod
     def _check_local_host_node_id(cls, value: str) -> str:
         return validate_slug(value, "local_host_node_id")
+
+    @field_validator("deployed_revisions_path", mode="before")
+    @classmethod
+    def _check_deployed_revisions_path(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("deployed_revisions_path must be a file path string")
+        cleaned = validate_no_control_chars(value, "deployed_revisions_path").strip()
+        if not cleaned:
+            return None
+        assert_no_inline_secrets(cleaned, "inventory.deployed_revisions_path")
+        return cleaned
 
     @field_validator("forge_scan_roots")
     @classmethod
@@ -137,6 +168,7 @@ class InventoryConfig(BaseModel):
 class InventoryState(BaseModel):
     local_observation: NodeObservation | None = None
     node_observations: dict[str, NodeObservation] = Field(default_factory=dict)
+    deployed_revisions: list[DeployedRevisionSummary] = Field(default_factory=list)
     discovered_services: list[DiscoveredService] = Field(default_factory=list)
     scan_warnings: list[str] = Field(default_factory=list)
     last_scanned_at: float | None = Field(default=None, json_schema_extra=ui(format="relative-time"))
@@ -179,19 +211,60 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         self._driver_ctx = driver_context or DriverContext()
         self._enable_background_sampler = enable_background_sampler
         self._listeners: list[ObservationListener] = []
+        self._revision_listeners: list[RevisionListener] = []
         self._sampler_task: asyncio.Task[None] | None = None
         self._last_node_poll: dict[str, float] = {}
         self._last_static_samples: dict[tuple[str, str], LatestSample] = {}
         self._obs_fingerprints: dict[str, str] = {}
         self._obs_commit_lock = asyncio.Lock()
         self._last_prune_at: float = 0.0
+        self._revisions_doc: DeployedRevisionsDocument | None = None
+        self._revisions_generation: int = 0
+        self._probe_warnings: list[str] = []
+        self._revision_warnings: list[str] = []
+        topology.listen(self._on_topology_changed)
 
     def listen(self, callback: ObservationListener) -> None:
         self._listeners.append(callback)
 
+    def listen_revisions(self, callback: RevisionListener) -> None:
+        self._revision_listeners.append(callback)
+
     def _notify(self, obs: NodeObservation) -> None:
         for callback in self._listeners:
             callback(obs)
+
+    def _notify_revisions(self) -> None:
+        for callback in self._revision_listeners:
+            callback()
+
+    def _combined_warnings(self) -> list[str]:
+        return [*self._probe_warnings, *self._revision_warnings]
+
+    def _match_cached_revisions(self, graph: TopologyGraph) -> list[DeployedRevisionSummary]:
+        if self._revisions_doc is None:
+            return []
+        return match_deployed_revisions(self._revisions_doc, graph)
+
+    def _on_topology_changed(self, graph: TopologyGraph) -> None:
+        """Pure in-memory re-match of cached deployed revisions whenever the committed topology changes."""
+        if self._revisions_doc is None and not self.state.deployed_revisions:
+            return
+        matched = self._match_cached_revisions(graph)
+        if matched != self.state.deployed_revisions:
+            self.set_state(self.state.model_copy(update={"deployed_revisions": matched}))
+            self._notify_revisions()
+
+    async def _load_revisions_doc(
+        self,
+    ) -> tuple[str | None, int, DeployedRevisionsDocument | None, list[str]]:
+        raw_path = self.config.deployed_revisions_path
+        generation = self._revisions_generation
+        if raw_path is None:
+            return None, generation, None, []
+        warnings: list[str] = []
+        doc = await asyncio.to_thread(load_deployed_revisions, Path(raw_path).expanduser(), warnings=warnings)
+        return raw_path, generation, doc, warnings
 
     def _interval_for_kind(self, node_kind: str) -> float:
         base = float(self.config.poll_interval_s)
@@ -387,8 +460,10 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         last_scanned_at: float,
         discovered_services: list[DiscoveredService] | None = None,
         scan_warnings: list[str] | None = None,
+        revisions_update: tuple[str | None, int, DeployedRevisionsDocument | None, list[str]] | None = None,
     ) -> InventoryState:
         """Atomically serialize DB writes, target-config checks, pruning, and state publication."""
+        revisions_changed = False
         async with self._obs_commit_lock:
             active_local_obs = (
                 local_obs if local_obs is not None and local_obs.node_id == self.config.local_host_node_id else None
@@ -486,18 +561,35 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             if discovered_services is not None:
                 updates["discovered_services"] = discovered_services
             if scan_warnings is not None:
-                updates["scan_warnings"] = scan_warnings
+                self._probe_warnings = list(scan_warnings)
+            applied_revisions = False
+            if revisions_update is not None:
+                loaded_path, loaded_gen, rev_doc, rev_warnings = revisions_update
+                if loaded_path == self.config.deployed_revisions_path and loaded_gen == self._revisions_generation:
+                    self._revisions_doc = rev_doc
+                    self._revision_warnings = rev_warnings
+                    matched_revisions = self._match_cached_revisions(self._topology.committed)
+                    revisions_changed = matched_revisions != self.state.deployed_revisions
+                    updates["deployed_revisions"] = matched_revisions
+                    applied_revisions = True
+            if scan_warnings is not None or applied_revisions:
+                updates["scan_warnings"] = self._combined_warnings()
             state = self.state.model_copy(update=updates)
             self.set_state(state)
         for item in batch:
             self._notify(item)
+        if revisions_changed:
+            self._notify_revisions()
         return state
 
     async def _sample_once(self) -> None:
         """One background sampling tick calling internal observers directly (no audit spam)."""
         now = time.time()
         mono_now = time.monotonic()
-        obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+        obs, revisions_update = await asyncio.gather(
+            asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
+            self._load_revisions_doc(),
+        )
         remote_obs: dict[str, NodeObservation] = {}
         probed_fps: dict[str, str] = {}
         probed_remote = False
@@ -512,6 +604,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             probed_remote=probed_remote,
             probed_fingerprints=probed_fps,
             last_scanned_at=now,
+            revisions_update=revisions_update,
         )
         if mono_now - self._last_prune_at >= 600.0:
             try:
@@ -599,7 +692,10 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
 
     @override
     async def start(self) -> None:
-        obs = await asyncio.to_thread(observe_local_host, self.config.local_host_node_id)
+        obs, (loaded_path, loaded_gen, rev_doc, rev_warnings) = await asyncio.gather(
+            asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
+            self._load_revisions_doc(),
+        )
         self._cache_static_samples([obs])
         if self._enable_background_sampler:
             had_local_specs = False
@@ -615,15 +711,24 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             ):
                 await self._reassign_misattributed_local_host(obs, local_node_id=obs.node_id)
         self._last_prune_at = time.monotonic()
+        self._probe_warnings = []
+        if loaded_path == self.config.deployed_revisions_path and loaded_gen == self._revisions_generation:
+            self._revisions_doc = rev_doc
+            self._revision_warnings = rev_warnings
+        matched_revisions = self._match_cached_revisions(self._topology.committed)
         self.set_state(
             InventoryState(
                 local_observation=obs,
                 node_observations={obs.node_id: obs},
+                deployed_revisions=matched_revisions,
                 discovered_services=[],
+                scan_warnings=self._combined_warnings(),
                 last_scanned_at=obs.observed_at,
             )
         )
         self._notify(obs)
+        if matched_revisions:
+            self._notify_revisions()
         self._start_sampler_if_enabled()
 
     @override
@@ -674,6 +779,26 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                     )
             if should_notify:
                 self._notify(obs)
+        if previous.deployed_revisions_path != self.config.deployed_revisions_path:
+            self._revisions_generation += 1
+            loaded_path, loaded_gen, rev_doc, rev_warnings = await self._load_revisions_doc()
+            revisions_changed = False
+            async with self._obs_commit_lock:
+                if loaded_path == self.config.deployed_revisions_path and loaded_gen == self._revisions_generation:
+                    self._revisions_doc = rev_doc
+                    self._revision_warnings = rev_warnings
+                    matched_revisions = self._match_cached_revisions(self._topology.committed)
+                    revisions_changed = matched_revisions != self.state.deployed_revisions
+                    self.set_state(
+                        self.state.model_copy(
+                            update={
+                                "deployed_revisions": matched_revisions,
+                                "scan_warnings": self._combined_warnings(),
+                            }
+                        )
+                    )
+            if revisions_changed:
+                self._notify_revisions()
         if (
             previous.enable_background_polling != self.config.enable_background_polling
             or previous.poll_interval_s != self.config.poll_interval_s
@@ -686,7 +811,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         """Observe local host telemetry, optionally probe live drivers, and scan forge.project.toml roots."""
         roots = [Path(raw).expanduser() for raw in self.config.forge_scan_roots]
         scan_warnings: list[str] = []
-        obs, found = await asyncio.gather(
+        obs, found, revisions_update = await asyncio.gather(
             asyncio.to_thread(observe_local_host, self.config.local_host_node_id),
             asyncio.to_thread(
                 discover_forge_projects,
@@ -694,6 +819,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
                 host_node_id=self.config.local_host_node_id,
                 warnings=scan_warnings,
             ),
+            self._load_revisions_doc(),
         )
         probed_remote = False
         remote_obs: dict[str, NodeObservation] = {}
@@ -710,12 +836,16 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             last_scanned_at=time.time(),
             discovered_services=found,
             scan_warnings=scan_warnings,
+            revisions_update=revisions_update,
         )
 
     @action(title="Probe live fleet drivers", min_tier="plan_only")
     async def probe_fleet(self, _request: NoInput) -> InventoryState:
         """Actively run read-only live driver probes across all live nodes (TrueNAS, Pi-hole, UniFi, IPMI, apps)."""
-        remote, probe_warnings, valid_ids, probed_fps = await self._probe_live_nodes()
+        (remote, probe_warnings, valid_ids, probed_fps), revisions_update = await asyncio.gather(
+            self._probe_live_nodes(),
+            self._load_revisions_doc(),
+        )
         return await self._commit_probe_results(
             local_obs=None,
             remote_obs=remote,
@@ -723,6 +853,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
             probed_fingerprints=probed_fps,
             last_scanned_at=time.time(),
             scan_warnings=probe_warnings,
+            revisions_update=revisions_update,
         )
 
     @action(

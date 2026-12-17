@@ -62,6 +62,37 @@ journalctl -u homelab-autoupdate.service -n 50 --no-pager
 /srv/homelab/bin/homelab-autoupdate.sh
 ```
 
+### Deployed-Revision Metadata Contract (`homelab.autoupdate=git`)
+
+To compare running containers against recorded upstream commits without mixing revision lag into HTTP probe health, `/srv/homelab/bin/homelab-autoupdate.sh` can atomically write a read-only JSON metadata file (temp file + `rename(2)`, mode `0644`, never world-writable) inside a dedicated directory and bind-mount that **directory** read-only (`:ro`) into the `homelab-fleet` container (for example `/srv/homelab/HomelabFleet/revisions:/data/revisions:ro`), then point `inventory.config.deployed_revisions_path` at `/data/revisions/deployed-revisions.json`. Do not single-file bind-mount the JSON file directly: Linux single-file bind mounts pin the original inode, so atomic host renames are invisible inside the container until restart.
+
+```json
+{
+  "schema_version": 1,
+  "host_node_id": "brain-1",
+  "generated_at": "2026-12-16T12:00:00Z",
+  "services": {
+    "sillytavern": {
+      "compose_service": "sillytavern",
+      "deployed_sha": "0123456789abcdef0123456789abcdef01234567",
+      "upstream_sha": "fedcba9876543210fedcba9876543210fedcba98",
+      "commits_behind": 2,
+      "branch": "main",
+      "built_at": "2026-12-16T11:58:00Z",
+      "last_checked_at": "2026-12-16T12:00:00Z",
+      "last_build_ok": true,
+      "repo": "SillyTavern/SillyTavern"
+    }
+  }
+}
+```
+
+- **Schema rules (`extra="forbid"`):** Unknown keys at the top level or inside a service record reject the entire document and record a warning in `inventory.state.scan_warnings`.
+  - Top-level keys: `schema_version` (optional, defaults to integer `1`), `services` (map keyed by Compose service name), optional `host_node_id` (scopes matching to live Docker apps on that host), and optional `generated_at`.
+  - Per-service keys: required `deployed_sha` (7–40 hex characters) and `built_at`; optional `compose_service` (defaults to the map key and must match if present), `node_id` (explicit target `app_service` node ID), `upstream_sha`, `commits_behind` (non-negative integer), `branch`, `last_checked_at`, `last_build_ok` (boolean), and `repo` (canonical `owner/name` string — URLs containing `://` are rejected).
+- **Status semantics:** `deployed_sha` is the commit SHA currently running in the container (updated only after `docker compose up -d --no-deps --build` succeeds). `deployed_revision.status` (`"current"`, `"stale"`, or `"recorded"` when neither `upstream_sha` nor `commits_behind` is supplied) is computed strictly from SHA and `commits_behind` lag, completely independent of HTTP probe health (`online`, `degraded`, `offline`) and `last_build_ok`. When `last_build_ok` is `false`, the Dashboard renders a separate `build failed` badge alongside the revision status.
+- **Validation & security:** Timestamps accept UTC Unix epoch numbers or timezone-aware ISO-8601 strings (`Z` or explicit offset). Never write credentials or secrets into this file; `homelab-fleet` refuses symlinks, world-writable files (on POSIX), oversized files (>256 KiB), and secret-shaped values.
+
 ## Rolling Out Prometheus Monitoring
 
 Prometheus is a fleet-managed `prometheus_server` node (`docs/SPEC.md` §4.4), so it ships through the same draft → `fleet plan` → apply → rollback path as every other change. Examples below use documentation addresses (`192.0.2.0/24`, `.home.arpa`).

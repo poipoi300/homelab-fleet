@@ -163,6 +163,7 @@ export const SAMPLE_STATES: FleetStates = {
           has_capabilities: false,
           runtime: "external",
           tags: ["ai"],
+          deployed_revision: null,
         },
         {
           node_id: "bitwarden-app",
@@ -181,6 +182,7 @@ export const SAMPLE_STATES: FleetStates = {
           has_capabilities: false,
           runtime: "docker",
           tags: ["secrets"],
+          deployed_revision: null,
         },
       ],
     },

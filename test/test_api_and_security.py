@@ -185,7 +185,7 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
         assert dash_state["total_count"] >= 5
         toggled = client.post(
             "/api/services/dashboard/actions/toggle-service",
-            json={"node_id": "sillytavern-app", "enabled": False},
+            json={"node_id": "forge-dashboard-app", "enabled": False},
         )
         assert toggled.status_code == 200
         assert toggled.json()["enabled"] is False
@@ -257,7 +257,7 @@ def test_fastapi_http_websocket_spa_enroll_and_origin_guard(tmp_path: Path) -> N
             assert hello["kind"] == "hello"
             res = client.post(
                 "/api/services/dashboard/actions/toggle-service",
-                json={"node_id": "sillytavern-app", "enabled": True},
+                json={"node_id": "forge-dashboard-app", "enabled": True},
             )
             assert res.status_code == 200
             ws.send_json({"kind": "resync"})

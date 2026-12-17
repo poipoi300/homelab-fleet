@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from homelab_fleet.core.events import Event, Severity
 from homelab_fleet.core.service import ActionError, NoInput, Service, action
 from homelab_fleet.domain.rack import management_ip_of
+from homelab_fleet.domain.revisions import DeployedRevisionSummary
 from homelab_fleet.domain.topology import (
     AppServiceConfig,
     AutheliaAuthConfig,
@@ -107,6 +108,13 @@ class ServiceCard(BaseModel):
     has_capabilities: bool = False
     runtime: str = "service"
     tags: list[str] = Field(default_factory=list)
+    deployed_revision: DeployedRevisionSummary | None = Field(
+        default=None,
+        description=(
+            "Deployed git commit SHA and build metadata for git-backed Compose workloads, reported separately from "
+            "HTTP health probe status."
+        ),
+    )
 
 
 class DashboardConfig(BaseModel):
@@ -175,6 +183,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
         topology.listen(self._rebuild)
         if inventory is not None:
             inventory.listen(self._on_observation)
+            inventory.listen_revisions(self._on_revisions_changed)
 
     def _local_host_id(self) -> str | None:
         return self._inventory.config.local_host_node_id if self._inventory is not None else None
@@ -231,6 +240,9 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     def _on_observation(self, obs: NodeObservation) -> None:
         self._observations[obs.node_id] = obs
+        self._rebuild(self._topology.committed)
+
+    def _on_revisions_changed(self) -> None:
         self._rebuild(self._topology.committed)
 
     def _app_status(
@@ -378,6 +390,11 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
 
     def _rebuild(self, graph: TopologyGraph) -> None:
         nodes = graph.node_map()
+        revisions_by_node = (
+            {item.node_id: item for item in self._inventory.state.deployed_revisions if item.node_id is not None}
+            if self._inventory is not None
+            else {}
+        )
         self._prune_pending_transitions(set(nodes))
         cards: list[ServiceCard] = []
         for node in graph.nodes:
@@ -428,6 +445,7 @@ class DashboardService(Service[DashboardConfig, DashboardState]):
                         has_capabilities=cfg.service_contract_id is not None,
                         runtime=cfg.runtime,
                         tags=list(node.tags),
+                        deployed_revision=revisions_by_node.get(node.id),
                     )
                 )
             elif isinstance(cfg, PiholeDnsConfig):

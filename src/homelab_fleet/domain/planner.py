@@ -728,6 +728,15 @@ def _preflight(
                     continue
                 resolved_val = effective_values.get(sync_field)
                 typed_val = getattr(node.config, sync_field)
+                # Preserve backward compatibility for pre-#14 graphs using overrides["compose_service"] with
+                # config.compose_service omitted (None).
+                if (
+                    sync_field == "compose_service"
+                    and isinstance(node.config, AppServiceConfig)
+                    and typed_val is None
+                    and layer == "override"
+                ):
+                    continue
                 if resolved_val != typed_val:
                     diagnostics.append(
                         PreflightDiagnostic(
@@ -1552,6 +1561,7 @@ _EXECUTION_CONFIG_FIELDS: frozenset[str] = frozenset(
         "runtime",
         "host_node_id",
         "forge_project_id",
+        "compose_service",
         "service_contract_id",
         "descriptor_sha256",
         "lifecycle_policy",
@@ -1579,6 +1589,7 @@ def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None
         return (
             after.config.runtime != "external"
             or after.config.forge_project_id is not None
+            or after.config.compose_service is not None
             or after.config.service_contract_id is not None
             or after.config.descriptor_sha256 is not None
             or any(_is_execution_override_key(k) for k in after.overrides)
@@ -1591,6 +1602,7 @@ def _mutates_execution_binding(before: FleetNode | None, after: FleetNode | None
         before.config.runtime != after.config.runtime
         or before.config.host_node_id != after.config.host_node_id
         or before.config.forge_project_id != after.config.forge_project_id
+        or before.config.compose_service != after.config.compose_service
         or before.config.service_contract_id != after.config.service_contract_id
         or before.config.descriptor_sha256 != after.config.descriptor_sha256
         or before.config.lifecycle_policy != after.config.lifecycle_policy

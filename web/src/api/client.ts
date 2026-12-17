@@ -9,6 +9,7 @@ export type HelloMessage = components["schemas"]["HelloMessage"];
 export type StateMessage = components["schemas"]["StateMessage"];
 export type EventMessage = components["schemas"]["EventMessage"];
 export type ServiceCard = components["schemas"]["ServiceCard"];
+export type DeployedRevisionSummary = components["schemas"]["DeployedRevisionSummary"];
 export type DashboardState = components["schemas"]["DashboardState"];
 export type ManagedServiceCapabilities = components["schemas"]["ManagedServiceCapabilities"];
 export type CapabilitiesState = components["schemas"]["CapabilitiesState"];
