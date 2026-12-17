@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from homelab_fleet.domain.profiles import HardwareMixin, NodeProfile
 from homelab_fleet.domain.topology import (
+    HOST_NODE_KINDS,
     AppServiceConfig,
     AutheliaAuthConfig,
     AuthPolicyEdgeData,
@@ -33,6 +34,7 @@ from homelab_fleet.domain.topology import (
     UUnitPlacement,
     WireGuardPeerEdgeData,
     WireGuardVpnConfig,
+    bounded_slug,
 )
 
 
@@ -212,7 +214,7 @@ def default_topology() -> TopologyGraph:
             config=PiholeDnsConfig(
                 host_node_id="pihole-host",
                 management_ip="192.168.2.3",
-                local_domain="home.arpa",
+                local_domain="box",
                 web_port=8080,
                 api_secret=SecretRef(provider="bitwarden", ref="bw://homelab/pihole/api-token"),
             ),
@@ -253,7 +255,7 @@ def default_topology() -> TopologyGraph:
             config=DockerStackConfig(
                 host_node_id="brain-1",
                 compose_project="homelab-core",
-                compose_path="/opt/homelab/docker-compose.yml",
+                compose_path="/srv/homelab/docker-compose.yml",
                 published_ports=[8080],
             ),
             canvas_pos=CanvasPosition(x=940, y=260),
@@ -416,19 +418,19 @@ def default_topology() -> TopologyGraph:
             id="sillytavern-app",
             label="SillyTavern",
             config=AppServiceConfig(
-                host_node_id="workstation-1",
+                host_node_id="brain-1",
                 category="AI & Creative",
-                runtime="systemd",
-                bind_host="127.0.0.1",
+                runtime="docker",
+                bind_host="0.0.0.0",
                 port=8000,
-                launch_url="http://127.0.0.1:8000",
+                launch_url="http://sillytavern.box",
                 health_path="/",
                 controllable=True,
-                lifecycle_policy="on_demand",
-                service_contract_id="sillytavern",
+                lifecycle_policy="desired_state",
+                compose_service="sillytavern",
             ),
             canvas_pos=CanvasPosition(x=1540, y=260),
-            tags=["ai", "workstation"],
+            tags=["ai", "docker"],
         ),
         FleetNode(
             id="comfyui-app",
@@ -615,12 +617,12 @@ def default_topology() -> TopologyGraph:
             data=HostsWorkloadEdgeData(isolation="native"),
         ),
         TopologyEdge(
-            id="host-pc-sillytavern",
-            source_node="workstation-1",
+            id="host-brain-sillytavern",
+            source_node="brain-1",
             source_socket="workloads",
             target_node="sillytavern-app",
             target_socket="hosted-on",
-            data=HostsWorkloadEdgeData(isolation="native"),
+            data=HostsWorkloadEdgeData(isolation="docker"),
         ),
         TopologyEdge(
             id="host-pc-comfyui",
@@ -710,12 +712,49 @@ def default_topology() -> TopologyGraph:
             data=HttpUpstreamEdgeData(hostname="vault.home.arpa", upstream_port=8222, auth_required=False),
         ),
         TopologyEdge(
+            id="http-sillytavern",
+            source_node="caddy-1",
+            source_socket="upstreams",
+            target_node="sillytavern-app",
+            target_socket="http-in",
+            data=HttpUpstreamEdgeData(
+                hostname="sillytavern.box",
+                entrypoint="lan_http",
+                upstream_port=8000,
+                auth_required=False,
+            ),
+        ),
+        TopologyEdge(
             id="dns-vault",
             source_node="pihole-1",
             source_socket="records",
             target_node="caddy-1",
             target_socket="dns-target",
             data=DnsRecordEdgeData(fqdn="vault.home.arpa", record_type="A", target_ip="192.168.2.2"),
+        ),
+        TopologyEdge(
+            id="dns-sillytavern",
+            source_node="pihole-1",
+            source_socket="records",
+            target_node="caddy-1",
+            target_socket="dns-target",
+            data=DnsRecordEdgeData(fqdn="sillytavern.box", record_type="CNAME", target_host="brain-1.home.arpa"),
+        ),
+        TopologyEdge(
+            id="dns-tavern",
+            source_node="pihole-1",
+            source_socket="records",
+            target_node="caddy-1",
+            target_socket="dns-target",
+            data=DnsRecordEdgeData(fqdn="tavern.box", record_type="CNAME", target_host="brain-1.home.arpa"),
+        ),
+        TopologyEdge(
+            id="dns-fleet",
+            source_node="pihole-1",
+            source_socket="records",
+            target_node="caddy-1",
+            target_socket="dns-target",
+            data=DnsRecordEdgeData(fqdn="fleet.box", record_type="CNAME", target_host="brain-1.home.arpa"),
         ),
     ]
 
@@ -736,10 +775,64 @@ _LEGACY_SEED_LABELS: dict[str, str] = {
 }
 
 
+_SILLYTAVERN_MANUAL_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {"systemd_unit", "compose_file", "compose_service", "supervisor"}
+)
+
+
+def _is_legacy_workstation_sillytavern(node: FleetNode) -> bool:
+    """Return True when `sillytavern-app` still matches a legacy workstation seed shape without operator pins."""
+    if not isinstance(node.config, AppServiceConfig) or node.lifecycle == "decommissioned":
+        return False
+    cfg = node.config
+    if cfg.host_node_id != "workstation-1" or cfg.descriptor_sha256 is not None:
+        return False
+    if any(key in node.overrides for key in _SILLYTAVERN_MANUAL_OVERRIDE_KEYS):
+        return False
+    is_pre_m24 = (
+        cfg.runtime == "external"
+        and cfg.bind_host == "0.0.0.0"
+        and cfg.launch_url == "http://192.168.2.50:8000"
+        and cfg.service_contract_id is None
+    )
+    is_mid_m24 = (
+        cfg.runtime == "external"
+        and cfg.bind_host == "127.0.0.1"
+        and cfg.launch_url == "http://127.0.0.1:8000"
+        and cfg.service_contract_id is None
+    )
+    is_m24_contract = (
+        cfg.runtime == "systemd"
+        and cfg.bind_host == "127.0.0.1"
+        and cfg.launch_url == "http://127.0.0.1:8000"
+        and cfg.lifecycle_policy == "on_demand"
+        and cfg.service_contract_id == "sillytavern"
+    )
+    return is_pre_m24 or is_mid_m24 or is_m24_contract
+
+
+def _allocate_edge_id(preferred: str, used_ids: set[str]) -> str:
+    candidate = preferred
+    suffix = 2
+    while candidate in used_ids:
+        candidate = bounded_slug("", preferred, f"-{suffix}")
+        suffix += 1
+    used_ids.add(candidate)
+    return candidate
+
+
 def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGraph, list[str]]:
     """Compute a non-destructive graph applying updated seed defaults only where legacy defaults remain."""
     seed = default_topology()
     seed_nodes = seed.node_map()
+    committed_nodes = committed.node_map()
+    brain_node = committed_nodes.get("brain-1")
+    brain_can_host_live = (
+        brain_node is not None and brain_node.kind in HOST_NODE_KINDS and brain_node.lifecycle == "live"
+    )
+    brain_can_host_non_live = (
+        brain_node is not None and brain_node.kind in HOST_NODE_KINDS and brain_node.lifecycle != "decommissioned"
+    )
     changes: list[str] = []
     legacy_r1c1_ipmi_edge_data = EthernetEdgeData(switch_port=5, vlan_id=1, speed_mbps=1000)
     has_legacy_r1c1_ipmi_edge = any(
@@ -755,6 +848,7 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
         for e in committed.edges
     )
     migrate_r1c1_ncsi = has_legacy_r1c1_ipmi_edge and has_r1c1_host_eth
+    silly_migrated_to_brain = False
 
     next_nodes: list[FleetNode] = []
 
@@ -801,11 +895,28 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             and isinstance(updated.config, PiholeDnsConfig)
             and isinstance(target.config, PiholeDnsConfig)
         ):
+            ph_updates: dict[str, object] = {}
             if updated.config.web_port == 80 and target.config.web_port != 80:
-                updated = updated.model_copy(
-                    update={"config": updated.config.model_copy(update={"web_port": target.config.web_port})}
-                )
+                ph_updates["web_port"] = target.config.web_port
                 changes.append(f"pihole-1.web_port -> {target.config.web_port}")
+            if updated.config.local_domain == "home.arpa" and target.config.local_domain != "home.arpa":
+                ph_updates["local_domain"] = target.config.local_domain
+                changes.append(f"pihole-1.local_domain -> {target.config.local_domain}")
+            if ph_updates:
+                updated = updated.model_copy(update={"config": updated.config.model_copy(update=ph_updates)})
+        elif (
+            node.id == "brain-docker"
+            and isinstance(updated.config, DockerStackConfig)
+            and isinstance(target.config, DockerStackConfig)
+        ):
+            if (
+                updated.config.compose_path == "/opt/homelab/docker-compose.yml"
+                and target.config.compose_path != "/opt/homelab/docker-compose.yml"
+            ):
+                updated = updated.model_copy(
+                    update={"config": updated.config.model_copy(update={"compose_path": target.config.compose_path})}
+                )
+                changes.append(f"brain-docker.compose_path -> {target.config.compose_path}")
         elif (
             node.id == "truenas-r2-c2"
             and isinstance(updated.config, TrueNasBladeConfig)
@@ -881,18 +992,33 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             and isinstance(updated.config, AppServiceConfig)
             and isinstance(target.config, AppServiceConfig)
         ):
-            st_updates: dict[str, object] = {}
-            if updated.config.launch_url == "http://192.168.2.50:8000" and updated.config.bind_host == "0.0.0.0":
-                st_updates["bind_host"] = target.config.bind_host
-                st_updates["launch_url"] = target.config.launch_url
-                changes.append("sillytavern-app -> loopback 127.0.0.1:8000")
-            if updated.config.service_contract_id is None and updated.config.runtime == "external":
-                st_updates["runtime"] = target.config.runtime
-                st_updates["lifecycle_policy"] = target.config.lifecycle_policy
-                st_updates["service_contract_id"] = target.config.service_contract_id
-                changes.append("sillytavern-app -> on-demand contract 'sillytavern'")
-            if st_updates:
-                updated = updated.model_copy(update={"config": updated.config.model_copy(update=st_updates)})
+            can_migrate_brain = brain_can_host_live if updated.lifecycle == "live" else brain_can_host_non_live
+            if can_migrate_brain and _is_legacy_workstation_sillytavern(updated):
+                next_tags: list[str] = []
+                for tag in updated.tags:
+                    mapped = "docker" if tag == "workstation" else tag
+                    if mapped not in next_tags:
+                        next_tags.append(mapped)
+                if "docker" not in next_tags:
+                    next_tags.append("docker")
+                updated = updated.model_copy(
+                    update={
+                        "tags": next_tags,
+                        "config": updated.config.model_copy(
+                            update={
+                                "host_node_id": target.config.host_node_id,
+                                "runtime": target.config.runtime,
+                                "bind_host": target.config.bind_host,
+                                "launch_url": target.config.launch_url,
+                                "lifecycle_policy": target.config.lifecycle_policy,
+                                "service_contract_id": target.config.service_contract_id,
+                                "compose_service": target.config.compose_service,
+                            }
+                        ),
+                    }
+                )
+                silly_migrated_to_brain = True
+                changes.append("sillytavern-app -> docker on brain-1 (http://sillytavern.box)")
         elif (
             node.id == "comfyui-app"
             and isinstance(updated.config, AppServiceConfig)
@@ -935,11 +1061,43 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
         next_nodes.append(updated)
 
     next_node_map = {n.id: n for n in next_nodes}
+    caddy_node = next_node_map.get("caddy-1")
+    caddy_active = (
+        caddy_node is not None
+        and isinstance(caddy_node.config, CaddyProxyConfig)
+        and caddy_node.lifecycle != "decommissioned"
+    )
+    pihole_node = next_node_map.get("pihole-1")
+    pihole_box_active = (
+        pihole_node is not None
+        and isinstance(pihole_node.config, PiholeDnsConfig)
+        and pihole_node.lifecycle != "decommissioned"
+        and pihole_node.config.local_domain == "box"
+    )
     silly_node = next_node_map.get("sillytavern-app")
-    silly_is_loopback = (
+    silly_cfg = (
+        silly_node.config if silly_node is not None and isinstance(silly_node.config, AppServiceConfig) else None
+    )
+    silly_is_remote_loopback = (
+        silly_cfg is not None
+        and silly_cfg.bind_host in {"127.0.0.1", "localhost", "::1"}
+        and (
+            not caddy_active
+            or (
+                caddy_node is not None
+                and isinstance(caddy_node.config, CaddyProxyConfig)
+                and caddy_node.config.host_node_id != silly_cfg.host_node_id
+            )
+        )
+    )
+    silly_on_brain_box = (
         silly_node is not None
-        and isinstance(silly_node.config, AppServiceConfig)
-        and silly_node.config.bind_host in {"127.0.0.1", "localhost", "::1"}
+        and silly_cfg is not None
+        and silly_node.lifecycle != "decommissioned"
+        and silly_cfg.host_node_id == "brain-1"
+        and silly_cfg.runtime == "docker"
+        and silly_cfg.launch_url == "http://sillytavern.box"
+        and not silly_is_remote_loopback
     )
     r1c1_ipmi = next_node_map.get("truenas-r1-c1-ipmi")
     r1c1_is_shared_ncsi = (
@@ -947,13 +1105,107 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
         and isinstance(r1c1_ipmi.config, IpmiBmcConfig)
         and r1c1_ipmi.config.lan_mode == "shared_ncsi"
     )
+
+    other_caddy_hostnames = {
+        edge.data.hostname.lower()
+        for edge in committed.edges
+        if edge.id != "http-sillytavern"
+        and edge.source_node == "caddy-1"
+        and isinstance(edge.data, HttpUpstreamEdgeData)
+    }
+    other_pihole_fqdns = {
+        edge.data.fqdn.lower()
+        for edge in committed.edges
+        if edge.id != "dns-tavern" and edge.source_node == "pihole-1" and isinstance(edge.data, DnsRecordEdgeData)
+    }
+
     next_edges: list[TopologyEdge] = []
+    has_brain_silly_host_edge = False
     for edge in committed.edges:
         if migrate_r1c1_ncsi and r1c1_is_shared_ncsi and edge.id == "eth-sw-ipmi-r1c1":
             changes.append("removed duplicate switch port edge 'eth-sw-ipmi-r1c1' (shared NC-SI on port 4)")
             continue
-        if silly_is_loopback and edge.id in {"http-sillytavern", "dns-tavern"}:
+        if (
+            silly_migrated_to_brain
+            and isinstance(edge.data, HostsWorkloadEdgeData)
+            and edge.target_node == "sillytavern-app"
+        ):
+            if edge.source_node == "brain-1":
+                has_brain_silly_host_edge = True
+                next_edges.append(edge.model_copy(deep=True))
+            else:
+                changes.append(f"removed legacy workstation hosting edge {edge.id!r}")
+            continue
+        if (
+            silly_is_remote_loopback
+            and edge.id == "http-sillytavern"
+            and isinstance(edge.data, HttpUpstreamEdgeData)
+            and edge.target_node == "sillytavern-app"
+        ):
             changes.append(f"removed loopback-crossing seed edge {edge.id!r}")
+            continue
+        if (
+            silly_is_remote_loopback
+            and edge.id == "dns-tavern"
+            and edge.source_node == "pihole-1"
+            and isinstance(edge.data, DnsRecordEdgeData)
+            and edge.data.fqdn == "tavern.home.arpa"
+            and edge.data.record_type == "A"
+            and edge.data.target_ip == "192.168.2.2"
+        ):
+            changes.append(f"removed loopback-crossing seed edge {edge.id!r}")
+            continue
+        if (
+            caddy_active
+            and silly_on_brain_box
+            and silly_cfg is not None
+            and edge.id == "http-sillytavern"
+            and edge.source_node == "caddy-1"
+            and edge.target_node == "sillytavern-app"
+            and isinstance(edge.data, HttpUpstreamEdgeData)
+            and edge.data.hostname == "tavern.home.arpa"
+            and "sillytavern.box" not in other_caddy_hostnames
+        ):
+            next_edges.append(
+                edge.model_copy(
+                    update={
+                        "data": HttpUpstreamEdgeData(
+                            hostname="sillytavern.box",
+                            entrypoint="lan_http",
+                            upstream_port=silly_cfg.port,
+                            auth_required=False,
+                        )
+                    }
+                )
+            )
+            changes.append("http-sillytavern -> lan_http sillytavern.box")
+            continue
+        if (
+            caddy_active
+            and pihole_box_active
+            and silly_on_brain_box
+            and edge.id == "dns-tavern"
+            and edge.source_node == "pihole-1"
+            and edge.target_node == "caddy-1"
+            and isinstance(edge.data, DnsRecordEdgeData)
+            and edge.data.fqdn == "tavern.home.arpa"
+            and edge.data.record_type == "A"
+            and edge.data.target_ip == "192.168.2.2"
+            and "tavern.box" not in other_pihole_fqdns
+        ):
+            next_edges.append(
+                edge.model_copy(
+                    update={
+                        "data": DnsRecordEdgeData(
+                            fqdn="tavern.box",
+                            record_type="CNAME",
+                            target_ip=None,
+                            target_host="brain-1.home.arpa",
+                        )
+                    }
+                )
+            )
+            changes.append("dns-tavern -> CNAME tavern.box -> brain-1.home.arpa")
             continue
         if (
             edge.id == "auth-vault-bypass"
@@ -975,6 +1227,77 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             changes.append("auth-vault-bypass.justification -> Vaultwarden")
             continue
         next_edges.append(edge.model_copy(deep=True))
+
+    used_edge_ids = {edge.id for edge in next_edges}
+    if silly_migrated_to_brain and not has_brain_silly_host_edge:
+        host_edge_id = _allocate_edge_id("host-brain-sillytavern", used_edge_ids)
+        next_edges.append(
+            TopologyEdge(
+                id=host_edge_id,
+                source_node="brain-1",
+                source_socket="workloads",
+                target_node="sillytavern-app",
+                target_socket="hosted-on",
+                data=HostsWorkloadEdgeData(isolation="docker"),
+            )
+        )
+        changes.append(f"added Docker hosting edge {host_edge_id!r} (brain-1 -> sillytavern-app)")
+
+    if caddy_active and silly_on_brain_box and silly_cfg is not None:
+        has_silly_http = "http-sillytavern" in used_edge_ids or any(
+            edge.source_node == "caddy-1"
+            and isinstance(edge.data, HttpUpstreamEdgeData)
+            and edge.data.hostname.lower() == "sillytavern.box"
+            for edge in next_edges
+        )
+        if not has_silly_http:
+            used_edge_ids.add("http-sillytavern")
+            next_edges.append(
+                TopologyEdge(
+                    id="http-sillytavern",
+                    source_node="caddy-1",
+                    source_socket="upstreams",
+                    target_node="sillytavern-app",
+                    target_socket="http-in",
+                    data=HttpUpstreamEdgeData(
+                        hostname="sillytavern.box",
+                        entrypoint="lan_http",
+                        upstream_port=silly_cfg.port,
+                        auth_required=False,
+                    ),
+                )
+            )
+            changes.append("added Caddy LAN-HTTP route 'http-sillytavern' (sillytavern.box)")
+
+    if caddy_active and pihole_box_active:
+        existing_pihole_fqdns = {
+            edge.data.fqdn.lower()
+            for edge in next_edges
+            if edge.source_node == "pihole-1" and isinstance(edge.data, DnsRecordEdgeData)
+        }
+        desired_box_cnames: list[tuple[str, str]] = [("dns-fleet", "fleet.box")]
+        if silly_on_brain_box:
+            desired_box_cnames = [
+                ("dns-sillytavern", "sillytavern.box"),
+                ("dns-tavern", "tavern.box"),
+                *desired_box_cnames,
+            ]
+        for edge_id, fqdn in desired_box_cnames:
+            if edge_id in used_edge_ids or fqdn in existing_pihole_fqdns:
+                continue
+            used_edge_ids.add(edge_id)
+            existing_pihole_fqdns.add(fqdn)
+            next_edges.append(
+                TopologyEdge(
+                    id=edge_id,
+                    source_node="pihole-1",
+                    source_socket="records",
+                    target_node="caddy-1",
+                    target_socket="dns-target",
+                    data=DnsRecordEdgeData(fqdn=fqdn, record_type="CNAME", target_host="brain-1.home.arpa"),
+                )
+            )
+            changes.append(f"added Pi-hole CNAME {edge_id!r} ({fqdn} -> brain-1.home.arpa)")
 
     next_graph = TopologyGraph(
         schema_version=committed.schema_version,

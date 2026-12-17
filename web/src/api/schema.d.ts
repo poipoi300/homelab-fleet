@@ -1157,6 +1157,8 @@ export interface components {
              * @default Apps
              */
             category: string;
+            /** Compose Service */
+            compose_service?: string | null;
             /**
              * Controllable
              * @default true
@@ -1681,6 +1683,37 @@ export interface components {
              * @enum {string}
              */
             kind: "depends_on";
+        };
+        /**
+         * DeployedRevisionSummary
+         * @description Surfaced deployed-revision status for a Compose workload, reported independently of HTTP probe health.
+         */
+        DeployedRevisionSummary: {
+            /** Branch */
+            branch: string | null;
+            /** Built At */
+            built_at: number;
+            /** Commits Behind */
+            commits_behind: number | null;
+            /** Compose Service */
+            compose_service: string;
+            /** Deployed Sha */
+            deployed_sha: string;
+            /** Last Build Ok */
+            last_build_ok: boolean | null;
+            /** Last Checked At */
+            last_checked_at: number | null;
+            /** Node Id */
+            node_id: string | null;
+            /** Repo */
+            repo: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "current" | "stale" | "recorded";
+            /** Target Sha */
+            target_sha: string | null;
         };
         /**
          * DiscoveredService
@@ -2229,6 +2262,8 @@ export interface components {
         };
         /** InventoryConfig */
         InventoryConfig: {
+            /** Deployed Revisions Path */
+            deployed_revisions_path?: string | null;
             /**
              * Enable Background Polling
              * @default true
@@ -2254,6 +2289,8 @@ export interface components {
         };
         /** InventoryState */
         InventoryState: {
+            /** Deployed Revisions */
+            deployed_revisions: components["schemas"]["DeployedRevisionSummary"][];
             /** Discovered Services */
             discovered_services: components["schemas"]["DiscoveredService"][];
             /** Last Scanned At */
@@ -3144,6 +3181,8 @@ export interface components {
              * @default false
              */
             controllable: boolean;
+            /** @description Deployed git commit SHA and build metadata for git-backed Compose workloads, reported separately from HTTP health probe status. */
+            deployed_revision: components["schemas"]["DeployedRevisionSummary"] | null;
             /**
              * Drift
              * @default false

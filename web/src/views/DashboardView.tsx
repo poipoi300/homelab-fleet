@@ -1,6 +1,7 @@
 import { ExternalLink, Power, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
+  type DeployedRevisionSummary,
   type Draft,
   type ManagedServiceCapabilities,
   type MetricSeries,
@@ -46,6 +47,76 @@ const VERIFICATION_TONE = {
   missing: "bad",
   unimported: "info",
 } satisfies Record<ManagedServiceCapabilities["verification"], Tone>;
+
+function formatBuiltAtUtc(ts: number): { iso: string; display: string } | null {
+  if (!Number.isFinite(ts)) return null;
+  const dt = new Date(ts * 1000);
+  if (Number.isNaN(dt.getTime())) return null;
+  const iso = dt.toISOString();
+  return { iso, display: `${iso.slice(0, 16).replace("T", " ")} UTC` };
+}
+
+function DeployedRevisionRow({ revision }: { revision: DeployedRevisionSummary }) {
+  const shortDeployed = revision.deployed_sha.slice(0, 7);
+  const shortTarget = revision.target_sha ? revision.target_sha.slice(0, 7) : null;
+  const showLagArrow = revision.status === "stale" && shortTarget !== null;
+  const showBehind = typeof revision.commits_behind === "number" && revision.commits_behind > 0;
+  const built = formatBuiltAtUtc(revision.built_at);
+  const showMetaRow = Boolean(revision.branch || built);
+  const showBadges = revision.status === "stale" || revision.last_build_ok === false;
+  return (
+    <div
+      data-testid="deployed-revision"
+      className="flex flex-col gap-1 rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--fleet-muted)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <div className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="text-[var(--fleet-muted)]">Revision</span>
+          <span className="figures inline-flex min-w-0 items-center gap-1 font-mono font-medium text-[var(--fleet-text)]">
+            <code title={revision.deployed_sha}>{shortDeployed}</code>
+            {showLagArrow && revision.target_sha ? (
+              <>
+                <span aria-hidden className="text-[var(--fleet-text)]">
+                  →
+                </span>
+                <code title={revision.target_sha}>{shortTarget}</code>
+              </>
+            ) : null}
+          </span>
+          {showBehind ? (
+            <span className="figures font-medium text-[var(--fleet-warn-text)]">
+              ({revision.commits_behind} behind)
+            </span>
+          ) : null}
+        </div>
+        {showBadges ? (
+          <div className="inline-flex shrink-0 items-center gap-1">
+            {revision.status === "stale" ? <StatusBadge label="stale" tone="warn" /> : null}
+            {revision.last_build_ok === false ? (
+              <StatusBadge label="build failed" tone="bad" />
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      {showMetaRow ? (
+        <div className="flex items-center justify-between gap-2 text-[var(--fleet-muted)]">
+          {revision.branch ? (
+            <span className="min-w-0 truncate font-mono" title={revision.branch}>
+              {revision.branch}
+            </span>
+          ) : (
+            <span />
+          )}
+          {built ? (
+            <time dateTime={built.iso} className="figures shrink-0 font-mono">
+              {built.display}
+            </time>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function DashboardView({
   cards,
@@ -344,178 +415,192 @@ export function DashboardView({
                 key={card.node_id}
                 className="group flex flex-col justify-between gap-4 rounded-xl border border-[var(--fleet-border)] bg-[var(--fleet-surface)] p-4 transition-colors hover:border-slate-300 dark:hover:border-zinc-700"
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    {primaryHref ? (
-                      <a
-                        href={primaryHref}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)] hover:text-[var(--fleet-accent)]"
-                      >
-                        <span className="truncate">{card.title}</span>
-                        <ExternalLink aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                      </a>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)]">
-                        <span className="truncate">{card.title}</span>
-                      </span>
-                    )}
-                    <p className="mt-0.5 text-xs text-[var(--fleet-muted)]">
-                      {card.host_label}
-                      {card.port ? <span className="figures"> · :{card.port}</span> : null}
-                    </p>
-                    {!primaryHref && launchNote ? (
-                      <p className="mt-1 text-xs text-[var(--fleet-muted)]">{launchNote}</p>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-col items-end gap-1">
-                    <div className="flex items-center gap-1">
-                      <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
-                      {card.drift ? <StatusBadge label="drift" tone="warn" /> : null}
-                    </div>
-                    <span className="text-xs text-[var(--fleet-muted)]">{card.status_source}</span>
-                  </div>
-                </div>
-
-                {sparkline ? (
-                  <MetricSparkline series={sparkline} bucketSeconds={fetchedBucketSeconds} />
-                ) : null}
-
-                {isExpanded && cap ? (
-                  <div className="flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono font-medium text-[var(--fleet-text)]">
-                        {cap.contract_id}
-                      </span>
-                      <StatusBadge
-                        label={cap.verification}
-                        tone={VERIFICATION_TONE[cap.verification]}
-                      />
-                    </div>
-                    {cap.descriptor?.capabilities.lifecycle ? (
-                      <div className="text-[var(--fleet-muted)]">
-                        Supervisor:{" "}
-                        <code className="font-mono text-[var(--fleet-text)]">
-                          {cap.descriptor.capabilities.lifecycle.supervisor.unit}
-                        </code>{" "}
-                        ({cap.descriptor.capabilities.lifecycle.policy})
-                      </div>
-                    ) : null}
-                    {cap.pinned_sha256 ? (
-                      <div className="font-mono text-[var(--fleet-muted)]">
-                        Pin: {cap.pinned_sha256.slice(0, 12)}
-                      </div>
-                    ) : null}
-                    {(cap.verification === "unpinned" || cap.verification === "hash_mismatch") &&
-                    onStagePin ? (
-                      <button
-                        type="button"
-                        disabled={capBusy !== null}
-                        onClick={() => {
-                          setCapError(null);
-                          setCapStatus(null);
-                          setCapBusy(`pin-${card.node_id}`);
-                          void onStagePin(card.node_id, cap.contract_id)
-                            .then((draft) =>
-                              setCapStatus({
-                                message: `Staged contract pin draft ${draft.draft_id} for ${card.title}.`,
-                                hasDraft: true,
-                              }),
-                            )
-                            .catch((err: unknown) => setCapError(String(err)))
-                            .finally(() => setCapBusy(null));
-                        }}
-                        className="self-start rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:opacity-50 dark:hover:border-zinc-500"
-                      >
-                        {capBusy === `pin-${card.node_id}`
-                          ? "Staging pin..."
-                          : "Stage contract pin"}
-                      </button>
-                    ) : null}
-                    {cap.verification === "verified" && expSchema && onStageExposure ? (
-                      <form
-                        className="flex flex-col gap-2 border-t border-[var(--fleet-border)] pt-2"
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          setCapError(null);
-                          setCapStatus(null);
-                          setCapBusy(`exp-${card.node_id}`);
-                          const mode = String(expFormValue.mode ?? "loopback");
-                          const hostname =
-                            typeof expFormValue.hostname === "string" &&
-                            expFormValue.hostname.trim()
-                              ? expFormValue.hostname.trim()
-                              : undefined;
-                          const authRequired =
-                            typeof expFormValue.auth_required === "boolean"
-                              ? expFormValue.auth_required
-                              : undefined;
-                          void onStageExposure(card.node_id, {
-                            mode,
-                            ...(hostname ? { hostname } : {}),
-                            ...(authRequired !== undefined ? { auth_required: authRequired } : {}),
-                          })
-                            .then((draft) => {
-                              setExposureValues((prev) => {
-                                const next = { ...prev };
-                                delete next[expKey];
-                                return next;
-                              });
-                              setCapStatus({
-                                message: `Staged ${mode} exposure draft ${draft.draft_id} for ${card.title}.`,
-                                hasDraft: true,
-                              });
-                            })
-                            .catch((err: unknown) => setCapError(String(err)))
-                            .finally(() => setCapBusy(null));
-                        }}
-                      >
-                        <SchemaForm
-                          schema={expSchema}
-                          value={expFormValue}
-                          onChange={(next) =>
-                            setExposureValues((prev) => ({ ...prev, [expKey]: next }))
-                          }
-                        />
-                        <button
-                          type="submit"
-                          disabled={capBusy !== null}
-                          className="self-start rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      {primaryHref ? (
+                        <a
+                          href={primaryHref}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)] hover:text-[var(--fleet-accent)]"
                         >
-                          {capBusy === `exp-${card.node_id}`
-                            ? "Staging..."
-                            : "Stage exposure draft"}
-                        </button>
-                      </form>
-                    ) : null}
-                    {cap.verification === "verified" &&
-                    onInvokeServiceAction &&
-                    (cap.descriptor?.capabilities.actions.length ?? 0) > 0 ? (
-                      <div className="flex flex-wrap gap-1.5 border-t border-[var(--fleet-border)] pt-2">
-                        {cap.descriptor?.capabilities.actions.map((act) => (
-                          <button
-                            key={act.id}
-                            type="button"
-                            disabled={capBusy !== null}
-                            onClick={() => {
-                              setCapError(null);
-                              setCapStatus(null);
-                              setCapBusy(`act-${card.node_id}-${act.id}`);
-                              void onInvokeServiceAction(card.node_id, act.id)
-                                .then((out) => setCapStatus({ message: out.detail }))
-                                .catch((err: unknown) => setCapError(String(err)))
-                                .finally(() => setCapBusy(null));
-                            }}
-                            className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:opacity-50 dark:hover:border-zinc-500"
-                          >
-                            {act.title}
-                          </button>
-                        ))}
+                          <span className="truncate">{card.title}</span>
+                          <ExternalLink aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                        </a>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-base font-medium text-[var(--fleet-text)]">
+                          <span className="truncate">{card.title}</span>
+                        </span>
+                      )}
+                      <p className="mt-0.5 text-xs text-[var(--fleet-muted)]">
+                        {card.host_label}
+                        {card.port ? <span className="figures"> · :{card.port}</span> : null}
+                      </p>
+                      {!primaryHref && launchNote ? (
+                        <p className="mt-1 text-xs text-[var(--fleet-muted)]">{launchNote}</p>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-col items-end gap-1">
+                      <div className="flex items-center gap-1">
+                        <StatusBadge label={card.status} tone={STATUS_TONE[card.status]} />
+                        {card.drift ? <StatusBadge label="drift" tone="warn" /> : null}
                       </div>
-                    ) : null}
+                      <span className="text-xs text-[var(--fleet-muted)]">
+                        {card.status_source}
+                      </span>
+                    </div>
                   </div>
-                ) : null}
+
+                  {card.deployed_revision || sparkline ? (
+                    <div className="flex flex-col gap-2">
+                      {card.deployed_revision ? (
+                        <DeployedRevisionRow revision={card.deployed_revision} />
+                      ) : null}
+
+                      {sparkline ? (
+                        <MetricSparkline series={sparkline} bucketSeconds={fetchedBucketSeconds} />
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {isExpanded && cap ? (
+                    <div className="flex flex-col gap-3 rounded-lg border border-[var(--fleet-border)] bg-[var(--fleet-surface-subtle)] p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-medium text-[var(--fleet-text)]">
+                          {cap.contract_id}
+                        </span>
+                        <StatusBadge
+                          label={cap.verification}
+                          tone={VERIFICATION_TONE[cap.verification]}
+                        />
+                      </div>
+                      {cap.descriptor?.capabilities.lifecycle ? (
+                        <div className="text-[var(--fleet-muted)]">
+                          Supervisor:{" "}
+                          <code className="font-mono text-[var(--fleet-text)]">
+                            {cap.descriptor.capabilities.lifecycle.supervisor.unit}
+                          </code>{" "}
+                          ({cap.descriptor.capabilities.lifecycle.policy})
+                        </div>
+                      ) : null}
+                      {cap.pinned_sha256 ? (
+                        <div className="font-mono text-[var(--fleet-muted)]">
+                          Pin: {cap.pinned_sha256.slice(0, 12)}
+                        </div>
+                      ) : null}
+                      {(cap.verification === "unpinned" || cap.verification === "hash_mismatch") &&
+                      onStagePin ? (
+                        <button
+                          type="button"
+                          disabled={capBusy !== null}
+                          onClick={() => {
+                            setCapError(null);
+                            setCapStatus(null);
+                            setCapBusy(`pin-${card.node_id}`);
+                            void onStagePin(card.node_id, cap.contract_id)
+                              .then((draft) =>
+                                setCapStatus({
+                                  message: `Staged contract pin draft ${draft.draft_id} for ${card.title}.`,
+                                  hasDraft: true,
+                                }),
+                              )
+                              .catch((err: unknown) => setCapError(String(err)))
+                              .finally(() => setCapBusy(null));
+                          }}
+                          className="self-start rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2.5 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:opacity-50 dark:hover:border-zinc-500"
+                        >
+                          {capBusy === `pin-${card.node_id}`
+                            ? "Staging pin..."
+                            : "Stage contract pin"}
+                        </button>
+                      ) : null}
+                      {cap.verification === "verified" && expSchema && onStageExposure ? (
+                        <form
+                          className="flex flex-col gap-2 border-t border-[var(--fleet-border)] pt-2"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            setCapError(null);
+                            setCapStatus(null);
+                            setCapBusy(`exp-${card.node_id}`);
+                            const mode = String(expFormValue.mode ?? "loopback");
+                            const hostname =
+                              typeof expFormValue.hostname === "string" &&
+                              expFormValue.hostname.trim()
+                                ? expFormValue.hostname.trim()
+                                : undefined;
+                            const authRequired =
+                              typeof expFormValue.auth_required === "boolean"
+                                ? expFormValue.auth_required
+                                : undefined;
+                            void onStageExposure(card.node_id, {
+                              mode,
+                              ...(hostname ? { hostname } : {}),
+                              ...(authRequired !== undefined
+                                ? { auth_required: authRequired }
+                                : {}),
+                            })
+                              .then((draft) => {
+                                setExposureValues((prev) => {
+                                  const next = { ...prev };
+                                  delete next[expKey];
+                                  return next;
+                                });
+                                setCapStatus({
+                                  message: `Staged ${mode} exposure draft ${draft.draft_id} for ${card.title}.`,
+                                  hasDraft: true,
+                                });
+                              })
+                              .catch((err: unknown) => setCapError(String(err)))
+                              .finally(() => setCapBusy(null));
+                          }}
+                        >
+                          <SchemaForm
+                            schema={expSchema}
+                            value={expFormValue}
+                            onChange={(next) =>
+                              setExposureValues((prev) => ({ ...prev, [expKey]: next }))
+                            }
+                          />
+                          <button
+                            type="submit"
+                            disabled={capBusy !== null}
+                            className="self-start rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+                          >
+                            {capBusy === `exp-${card.node_id}`
+                              ? "Staging..."
+                              : "Stage exposure draft"}
+                          </button>
+                        </form>
+                      ) : null}
+                      {cap.verification === "verified" &&
+                      onInvokeServiceAction &&
+                      (cap.descriptor?.capabilities.actions.length ?? 0) > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 border-t border-[var(--fleet-border)] pt-2">
+                          {cap.descriptor?.capabilities.actions.map((act) => (
+                            <button
+                              key={act.id}
+                              type="button"
+                              disabled={capBusy !== null}
+                              onClick={() => {
+                                setCapError(null);
+                                setCapStatus(null);
+                                setCapBusy(`act-${card.node_id}-${act.id}`);
+                                void onInvokeServiceAction(card.node_id, act.id)
+                                  .then((out) => setCapStatus({ message: out.detail }))
+                                  .catch((err: unknown) => setCapError(String(err)))
+                                  .finally(() => setCapBusy(null));
+                              }}
+                              className="rounded-md border border-[var(--fleet-border)] bg-[var(--fleet-surface)] px-2 py-1 text-xs font-medium text-[var(--fleet-text)] hover:border-slate-400 disabled:opacity-50 dark:hover:border-zinc-500"
+                            >
+                              {act.title}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
 
                 <div className="flex items-center justify-between gap-2 border-t border-[var(--fleet-border)] pt-3">
                   <span className="text-xs text-[var(--fleet-muted)]">{card.category}</span>

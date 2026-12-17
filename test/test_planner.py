@@ -292,7 +292,7 @@ def test_underlay_reachability_strands_overlay_only_and_promoted_nodes() -> None
     no_silly_host_edge = TopologyGraph(
         racks=base.racks,
         nodes=base.nodes,
-        edges=[edge for edge in base.edges if edge.id != "host-pc-sillytavern"],
+        edges=[edge for edge in base.edges if edge.id != "host-brain-sillytavern"],
     )
     orphan_silly_plan = build_plan(
         base,
@@ -528,10 +528,10 @@ def test_planner_blocks_ip_vlan_switch_host_and_upstream_conflicts() -> None:
         id="clash-app",
         label="Clash App",
         config=AppServiceConfig(
-            host_node_id="workstation-1",
+            host_node_id="brain-1",
             category="Test",
             port=8000,
-            launch_url="http://192.168.2.50:8000",
+            launch_url="http://192.168.2.2:8000",
         ),
     )
     bad_docker_upstream = TopologyEdge(

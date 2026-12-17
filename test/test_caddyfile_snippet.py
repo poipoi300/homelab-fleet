@@ -600,7 +600,7 @@ async def test_apply_writes_only_the_snippet_and_loads_what_caddy_adapted(tmp_pa
     outcome = await driver.apply_step(_step(), default_topology(), graph, caddy.context())
 
     assert outcome.status == "ok" and outcome.changes == [f"file:{snippet}", "caddy:load"]
-    assert caddy.loads == [{"http-fleet-box", "http-vault"}]
+    assert caddy.loads == [{"http-fleet-box", "http-sillytavern", "http-vault"}]
     assert caddyfile.read_bytes() == hand_written
     assert sorted(p.name for p in snippet.parent.iterdir()) == ["homelab-fleet.caddy"]
     assert (snippet.stat().st_mode & 0o777) == 0o644 and read_owned_snippet(snippet) is not None
@@ -857,7 +857,11 @@ async def test_moving_the_snippet_removes_the_old_file_and_rollback_restores_bot
     outcome = await driver.apply_step(_step(), before, after, caddy.context())
 
     assert outcome.changes == [f"file:{snippet}", f"file:{moved}", "caddy:load"]
-    assert not snippet.exists() and moved.exists() and caddy.loads == [{"http-fleet-box", "http-vault"}]
+    assert (
+        not snippet.exists()
+        and moved.exists()
+        and caddy.loads == [{"http-fleet-box", "http-sillytavern", "http-vault"}]
+    )
     await driver.rollback_step(_step(), _NO_SNAPSHOT, before, caddy.context())
     assert snippet.read_text() == _OLD_SNIPPET and (snippet.stat().st_mode & 0o777) == 0o600
     assert not moved.exists() and caddy.config == running
@@ -879,7 +883,9 @@ async def test_a_move_that_leaves_nothing_behind_removes_nothing(tmp_path: Path,
     outcome = await CaddyDriver().apply_step(_step(), before, after, caddy.context())
 
     assert outcome.changes == [f"file:{snippet}", "caddy:load"]
-    assert snippet.read_text().startswith(SNIPPET_HEADER) and caddy.loads == [{"http-fleet-box", "http-vault"}]
+    assert snippet.read_text().startswith(SNIPPET_HEADER) and caddy.loads == [
+        {"http-fleet-box", "http-sillytavern", "http-vault"}
+    ]
 
 
 @POSIX_ONLY
@@ -1485,7 +1491,10 @@ async def test_live_planner_switches_to_snippet_mode_and_leaves_the_caddyfile_by
         confirmed = await planner.confirm_run(RunRef(run_id=await apply("snippet-keep")))
         assert confirmed.status == "completed"
         assert "vault.box" in snippet.read_text() and caddyfile.read_bytes() == hand_written
-        assert route_markers(caddy.config) == {"http-fleet-box", "http-vault"} and driver._applied == {}
+        assert (
+            route_markers(caddy.config) == {"http-fleet-box", "http-sillytavern", "http-vault"}
+            and driver._applied == {}
+        )
     finally:
         await rt.stop()
 
@@ -1519,7 +1528,7 @@ async def test_real_caddy_runs_what_caddy_adapt_makes_of_the_files_and_rolls_bac
 
         assert outcome.changes == [f"file:{snippet}", "caddy:load"] and caddyfile.read_bytes() == hand_written
         installed = real_caddy.config
-        assert route_markers(installed) == {"http-fleet-box", "http-vault"}
+        assert route_markers(installed) == {"http-fleet-box", "http-sillytavern", "http-vault"}
         assert installed == real_caddy.cli_adapt(caddyfile) and real_caddy.cli_validates(caddyfile)
         served = httpx.get(
             f"http://127.0.0.1:{real_caddy.http_port}/", headers={"Host": "vault.box", "Remote-User": "admin"}
@@ -2077,7 +2086,7 @@ async def test_failed_fence_keeps_record_so_later_rollback_restores_stray_that_l
     # Caddy recovers and the delayed stray POST /config/ finally arrives with the old Etag.
     caddy.write_status = 200
     assert caddy.deliver(caddy.held[0]).status_code == 200
-    assert route_markers(caddy.config) == {"http-fleet-box", "http-vault"}
+    assert route_markers(caddy.config) == {"http-fleet-box", "http-sillytavern", "http-vault"}
 
     # Later rollback_step uses the kept record to restore the previous running config and snippet.
     outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())

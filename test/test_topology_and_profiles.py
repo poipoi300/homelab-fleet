@@ -300,7 +300,7 @@ def test_topology_rejects_invalid_sockets_cycles_asymmetric_bmc_and_supports_bla
 
     wrong_host_edge = TopologyEdge(
         id="wrong-host-edge",
-        source_node="brain-1",
+        source_node="workstation-1",
         source_socket="workloads",
         target_node="sillytavern-app",
         target_socket="hosted-on",

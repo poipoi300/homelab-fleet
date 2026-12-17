@@ -368,26 +368,26 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
 
         # Dashboard toggle_service skips no-op toggles without bumping revision, and blocks HOST_PORT_CONFLICT
         rev_before_noop = topology.committed.revision
-        noop_card = await dashboard.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        noop_card = await dashboard.toggle_service(ToggleServiceInput(node_id="forge-dashboard-app", enabled=True))
         assert noop_card.enabled is True
         assert topology.committed.revision == rev_before_noop
 
-        await topology.create_draft(CreateDraftInput(draft_id="add-shadow-8000", title="Add disabled shadow :8000"))
+        await topology.create_draft(CreateDraftInput(draft_id="add-shadow-8760", title="Add disabled shadow :8760"))
         shadow = FleetNode(
             id="shadow-app",
             label="Shadow App",
             config=AppServiceConfig(
                 host_node_id="workstation-1",
-                port=8000,
-                launch_url="http://192.168.2.50:8000",
+                port=8760,
+                launch_url="http://192.168.2.10:8760",
                 enabled=False,
                 controllable=True,
             ),
         )
-        await topology.upsert_node(UpsertNodeInput(draft_id="add-shadow-8000", node=shadow))
+        await topology.upsert_node(UpsertNodeInput(draft_id="add-shadow-8760", node=shadow))
         await topology.upsert_edge(
             UpsertEdgeInput(
-                draft_id="add-shadow-8000",
+                draft_id="add-shadow-8760",
                 edge=TopologyEdge(
                     id="host-pc-shadow",
                     source_node="workstation-1",
@@ -398,7 +398,7 @@ async def test_topology_profiles_enrollment_dashboard_preflight_and_persistence(
                 ),
             )
         )
-        await topology.commit_draft("add-shadow-8000")
+        await topology.commit_draft("add-shadow-8760")
         with pytest.raises(ActionError) as conflict_toggle:
             await dashboard.toggle_service(ToggleServiceInput(node_id="shadow-app", enabled=True))
         assert conflict_toggle.value.status == 409
@@ -816,7 +816,7 @@ async def test_ipv6_forge_discovery_and_runtime_ops_regressions(
         # Restore local_host_node_id after earlier missing-host scan test so local workstation-1 quick-toggle succeeds
         await inv.update_config(InventoryConfig(local_host_node_id="workstation-1"))
         # Live toggle commits directly without leaving any temporary toggle-* drafts; stale commit_direct 409s
-        await dash1.toggle_service(ToggleServiceInput(node_id="sillytavern-app", enabled=True))
+        await dash1.toggle_service(ToggleServiceInput(node_id="forge-dashboard-app", enabled=True))
         assert not any(d.draft_id.startswith("toggle-") for d in topo1.state.drafts)
         with pytest.raises(ActionError) as direct_conflict:
             await topo1.commit_direct(expected_revision=0, next_graph=topo1.committed, label="stale-direct")

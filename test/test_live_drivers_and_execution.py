@@ -219,6 +219,16 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
             elif request.method == "DELETE" and decoded in pihole_hosts:
                 pihole_hosts.remove(decoded)
             return httpx.Response(200, json={"ok": True})
+        if path.startswith("/api/config/dns/cnameRecords/"):
+            entry = httpx.URL(str(request.url)).path.split("/api/config/dns/cnameRecords/", 1)[1]
+            from urllib.parse import unquote
+
+            decoded = unquote(entry)
+            if request.method == "PUT" and decoded not in pihole_cnames:
+                pihole_cnames.append(decoded)
+            elif request.method == "DELETE" and decoded in pihole_cnames:
+                pihole_cnames.remove(decoded)
+            return httpx.Response(200, json={"ok": True})
         return httpx.Response(404)
 
     pihole_node = nodes["pihole-1"].model_copy(
@@ -561,7 +571,13 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     st_node = st_orig.model_copy(
         update={
             "config": st_orig.config.model_copy(
-                update={"runtime": "systemd", "service_contract_id": None, "lifecycle_policy": "desired_state"}
+                update={
+                    "host_node_id": "workstation-1",
+                    "runtime": "systemd",
+                    "service_contract_id": None,
+                    "lifecycle_policy": "desired_state",
+                    "compose_service": None,
+                }
             ),
             "overrides": {"systemd_unit": "sillytavern.service"},
         }
@@ -570,16 +586,20 @@ async def test_pihole_unifi_caddy_authelia_ipmi_wireguard_and_app_drivers() -> N
     app_drv = AppServiceDriver()
     assert (await app_drv.observe(st_node, graph, app_ctx)).status == "online"
     app_snap = await app_drv.snapshot(st_node, graph, app_ctx)
+    st_edges = [
+        e.model_copy(update={"source_node": "workstation-1"}) if e.id == "host-brain-sillytavern" else e
+        for e in graph.edges
+    ]
     st_graph = TopologyGraph(
         racks=graph.racks,
         nodes=[st_node if n.id == st_node.id else n for n in graph.nodes],
-        edges=graph.edges,
+        edges=st_edges,
     )
     stopped_st = st_node.model_copy(update={"config": st_node.config.model_copy(update={"enabled": False})})
     stopped_graph = TopologyGraph(
         racks=graph.racks,
         nodes=[stopped_st if n.id == st_node.id else n for n in graph.nodes],
-        edges=graph.edges,
+        edges=st_edges,
     )
     step_app = _step("step-st", st_node.id, "app_service", "stop")
     assert (await app_drv.apply_step(step_app, st_graph, stopped_graph, app_ctx)).changes == [
@@ -1462,15 +1482,25 @@ async def test_phase2_driver_error_paths_and_edge_cases(
     sys_node = st_node.model_copy(
         update={
             "config": st_node.config.model_copy(
-                update={"runtime": "systemd", "service_contract_id": None, "lifecycle_policy": "desired_state"}
+                update={
+                    "host_node_id": "workstation-1",
+                    "runtime": "systemd",
+                    "service_contract_id": None,
+                    "lifecycle_policy": "desired_state",
+                    "compose_service": None,
+                }
             ),
             "overrides": {"systemd_unit": "bad.service"},
         }
     )
+    sys_edges = [
+        e.model_copy(update={"source_node": "workstation-1"}) if e.id == "host-brain-sillytavern" else e
+        for e in graph.edges
+    ]
     sys_graph = TopologyGraph(
         racks=graph.racks,
         nodes=[sys_node if n.id == sys_node.id else n for n in graph.nodes],
-        edges=graph.edges,
+        edges=sys_edges,
     )
     local_fail_cmd_ctx = DriverContext(
         cmd=fail_cmd_ctx.cmd,
@@ -1561,6 +1591,25 @@ async def test_live_apply_commit_conflict_rollback_and_mcp_approval_burn(tmp_pat
         topo = rt.services["topology"]
         assert isinstance(dash, DashboardService) and isinstance(planner, PlannerService)
         assert isinstance(topo, TopologyService)
+        # Use an on_demand app so offline maps to neutral 'stopped', while desired_state maps to 'offline'
+        st_cur = topo.committed.node_map()["sillytavern-app"]
+        assert isinstance(st_cur.config, AppServiceConfig)
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision,
+            next_graph=topo.committed.model_copy(
+                update={
+                    "nodes": [
+                        st_cur.model_copy(
+                            update={"config": st_cur.config.model_copy(update={"lifecycle_policy": "on_demand"})}
+                        )
+                        if n.id == "sillytavern-app"
+                        else n
+                        for n in topo.committed.nodes
+                    ]
+                }
+            ),
+            label="setup-ondemand-obs",
+        )
         dash._on_observation(
             NodeObservation(node_id="sillytavern-app", status="offline", observed_at=1.0, detail="down")
         )
@@ -2157,11 +2206,47 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         assert by_id["forge-dashboard-app"].title == "Forge Dashboard"
         assert by_id["comfyui-app"].status == "planned"
         # Local host observation: on-demand port 8000 NOT listening -> stopped; desired_state 8760 listening -> online
+        od_ws = FleetNode(
+            id="ws-ondemand-app",
+            label="Workstation On-Demand",
+            config=AppServiceConfig(
+                host_node_id="workstation-1",
+                category="AI & Creative",
+                runtime="systemd",
+                bind_host="127.0.0.1",
+                port=8000,
+                launch_url="http://127.0.0.1:8000",
+                lifecycle_policy="on_demand",
+                controllable=True,
+            ),
+        )
+        from homelab_fleet.domain.topology import HostsWorkloadEdgeData as _HostsData
+
+        await topo.commit_direct(
+            expected_revision=topo.committed.revision,
+            next_graph=topo.committed.model_copy(
+                update={
+                    "nodes": [*topo.committed.nodes, od_ws],
+                    "edges": [
+                        *topo.committed.edges,
+                        TopologyEdge(
+                            id="host-pc-ws-ondemand",
+                            source_node="workstation-1",
+                            source_socket="workloads",
+                            target_node="ws-ondemand-app",
+                            target_socket="hosted-on",
+                            data=_HostsData(isolation="native"),
+                        ),
+                    ],
+                }
+            ),
+            label="setup-ws-ondemand",
+        )
         dash._on_observation(
             NodeObservation(node_id="workstation-1", status="online", observed_at=2.0, listening_ports=[8760])
         )
         by_id2 = {c.node_id: c for c in dash.state.cards}
-        assert by_id2["sillytavern-app"].status == "stopped" and by_id2["sillytavern-app"].drift is False
+        assert by_id2["ws-ondemand-app"].status == "stopped" and by_id2["ws-ondemand-app"].drift is False
         assert by_id2["forge-dashboard-app"].status == "online" and by_id2["forge-dashboard-app"].drift is False
         # Disabled service whose port IS listening -> online + drift=True!
         await dash.toggle_service(ToggleServiceInput(node_id="forge-dashboard-app", enabled=False))
@@ -2172,12 +2257,12 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         dash._on_observation(
             NodeObservation(node_id="workstation-1", status="online", observed_at=3.0, listening_ports=[])
         )
-        dash._on_observation(NodeObservation(node_id="sillytavern-app", status="degraded", observed_at=3.0))
-        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
-        dash._on_observation(NodeObservation(node_id="sillytavern-app", status="offline", observed_at=3.1))
-        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "stopped"
+        dash._on_observation(NodeObservation(node_id="ws-ondemand-app", status="degraded", observed_at=3.0))
+        assert {c.node_id: c for c in dash.state.cards}["ws-ondemand-app"].status == "degraded"
+        dash._on_observation(NodeObservation(node_id="ws-ondemand-app", status="offline", observed_at=3.1))
+        assert {c.node_id: c for c in dash.state.cards}["ws-ondemand-app"].status == "stopped"
         dash._on_observation(NodeObservation(node_id="workstation-1", status="degraded", observed_at=3.2))
-        assert {c.node_id: c for c in dash.state.cards}["sillytavern-app"].status == "degraded"
+        assert {c.node_id: c for c in dash.state.cards}["ws-ondemand-app"].status == "degraded"
         dash._on_observation(NodeObservation(node_id="brain-1", status="degraded", observed_at=3.2))
         assert {c.node_id: c for c in dash.state.cards}["bitwarden-app"].status == "degraded"
         dash._on_observation(NodeObservation(node_id="bitwarden-app", status="offline", observed_at=3.3))
@@ -2291,9 +2376,9 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         id="http-loopback-bad",
         source_node="caddy-1",
         source_socket="upstreams",
-        target_node="sillytavern-app",
+        target_node="forge-dashboard-app",
         target_socket="http-in",
-        data=HttpUpstreamEdgeData(hostname="tavern.home.arpa", upstream_port=8000, auth_required=True),
+        data=HttpUpstreamEdgeData(hostname="forge.home.arpa", upstream_port=8760, auth_required=True),
     )
     dhcp_overlap_nodes = [
         n.model_copy(update={"config": n.config.model_copy(update={"management_ip": "192.168.2.50"})})
@@ -2317,7 +2402,7 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
     assert any(d.code == "IP_INSIDE_DHCP_POOL" and d.severity == "warning" for d in lb_plan.diagnostics)
 
     # 5. stage-seed-corrections updates a full legacy pre-2.4 committed DB cleanly while preserving custom nodes
-    from homelab_fleet.domain.topology import AuthPolicyEdgeData, DnsRecordEdgeData, LinuxHostConfig
+    from homelab_fleet.domain.topology import AuthPolicyEdgeData, DnsRecordEdgeData, DockerStackConfig, LinuxHostConfig
 
     legacy_nodes: list[FleetNode] = []
     for n in graph.nodes:
@@ -2339,7 +2424,17 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         elif n.id == "bitwarden-app":
             legacy_nodes.append(n.model_copy(update={"label": "Bitwarden / Vaultwarden"}))
         elif n.id == "pihole-1" and isinstance(n.config, PiholeDnsConfig):
-            legacy_nodes.append(n.model_copy(update={"config": n.config.model_copy(update={"web_port": 80})}))
+            legacy_nodes.append(
+                n.model_copy(
+                    update={"config": n.config.model_copy(update={"web_port": 80, "local_domain": "home.arpa"})}
+                )
+            )
+        elif n.id == "brain-docker" and isinstance(n.config, DockerStackConfig):
+            legacy_nodes.append(
+                n.model_copy(
+                    update={"config": n.config.model_copy(update={"compose_path": "/opt/homelab/docker-compose.yml"})}
+                )
+            )
         elif n.id == "truenas-r2-c2" and isinstance(n.config, TrueNasBladeConfig):
             legacy_nodes.append(
                 n.model_copy(
@@ -2368,9 +2463,16 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
             legacy_nodes.append(
                 n.model_copy(
                     update={
+                        "tags": ["ai", "workstation"],
                         "config": n.config.model_copy(
-                            update={"bind_host": "0.0.0.0", "launch_url": "http://192.168.2.50:8000"}
-                        )
+                            update={
+                                "host_node_id": "workstation-1",
+                                "runtime": "external",
+                                "bind_host": "0.0.0.0",
+                                "launch_url": "http://192.168.2.50:8000",
+                                "compose_service": None,
+                            }
+                        ),
                     }
                 )
             )
@@ -2418,6 +2520,9 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
             ),
         )
     )
+    from homelab_fleet.domain.topology import HostsWorkloadEdgeData as _LegacyHostsData
+
+    legacy_drop_ids = {"host-brain-sillytavern", "http-sillytavern", "dns-sillytavern", "dns-tavern", "dns-fleet"}
     legacy_edges = [
         e.model_copy(
             update={
@@ -2427,7 +2532,16 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
         if e.id == "auth-vault-bypass" and isinstance(e.data, AuthPolicyEdgeData)
         else e
         for e in graph.edges
+        if e.id not in legacy_drop_ids
     ] + [
+        TopologyEdge(
+            id="host-pc-sillytavern",
+            source_node="workstation-1",
+            source_socket="workloads",
+            target_node="sillytavern-app",
+            target_socket="hosted-on",
+            data=_LegacyHostsData(isolation="native"),
+        ),
         TopologyEdge(
             id="http-sillytavern",
             source_node="caddy-1",
@@ -2456,10 +2570,12 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
     assert "planned" in corrected.node_map()["comfyui-app"].tags
     sw_corr = corrected.node_map()["unifi-sw-1"].config
     assert isinstance(sw_corr, UniFiSwitchConfig) and sw_corr.management_ip == "192.168.2.19"
-    assert "http-sillytavern" not in corrected.edge_map()
-    assert "dns-tavern" not in corrected.edge_map()
+    http_st_corr = corrected.edge_map()["http-sillytavern"]
+    assert isinstance(http_st_corr.data, HttpUpstreamEdgeData) and http_st_corr.data.hostname == "sillytavern.box"
+    dns_tavern_corr = corrected.edge_map()["dns-tavern"]
+    assert isinstance(dns_tavern_corr.data, DnsRecordEdgeData) and dns_tavern_corr.data.fqdn == "tavern.box"
     ph_corr = corrected.node_map()["pihole-1"].config
-    assert isinstance(ph_corr, PiholeDnsConfig) and ph_corr.web_port == 8080
+    assert isinstance(ph_corr, PiholeDnsConfig) and ph_corr.web_port == 8080 and ph_corr.local_domain == "box"
 
     # End-to-end service + CLI stage-seed-corrections
     seed_dir = tmp_path / "seed-corr"
@@ -2533,11 +2649,18 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
     assert toggle_plan.highest_risk == "low"
 
     b3_mutations = [
-        ("runtime", st_node.model_copy(update={"config": st_node.config.model_copy(update={"runtime": "docker"})})),
-        ("host", st_node.model_copy(update={"config": st_node.config.model_copy(update={"host_node_id": "brain-1"})})),
+        ("runtime", st_node.model_copy(update={"config": st_node.config.model_copy(update={"runtime": "systemd"})})),
+        (
+            "host",
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"host_node_id": "workstation-1"})}),
+        ),
         (
             "forge-id",
             st_node.model_copy(update={"config": st_node.config.model_copy(update={"forge_project_id": "evil"})}),
+        ),
+        (
+            "compose-service",
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"compose_service": "evil-svc"})}),
         ),
         (
             "contract-id",
@@ -2549,9 +2672,7 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
         ),
         (
             "policy",
-            st_node.model_copy(
-                update={"config": st_node.config.model_copy(update={"lifecycle_policy": "desired_state"})}
-            ),
+            st_node.model_copy(update={"config": st_node.config.model_copy(update={"lifecycle_policy": "on_demand"})}),
         ),
         ("systemd-unit", st_node.model_copy(update={"overrides": {"systemd_unit": "evil.service"}})),
         ("compose-file", st_node.model_copy(update={"overrides": {"compose_file": "/tmp/evil.yml"}})),
@@ -2561,7 +2682,9 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
     ]
     for slug, mutated in b3_mutations:
         mut_edges = [
-            e.model_copy(update={"source_node": "brain-1"}) if slug == "host" and e.id == "host-pc-sillytavern" else e
+            e.model_copy(update={"source_node": "workstation-1"})
+            if slug == "host" and e.id == "host-brain-sillytavern"
+            else e
             for e in graph.edges
         ]
         mut_graph = TopologyGraph(
@@ -2883,7 +3006,13 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
             n.model_copy(
                 update={
                     "config": n.config.model_copy(
-                        update={"runtime": "systemd", "service_contract_id": None, "lifecycle_policy": "desired_state"}
+                        update={
+                            "host_node_id": "workstation-1",
+                            "runtime": "systemd",
+                            "service_contract_id": None,
+                            "lifecycle_policy": "desired_state",
+                            "compose_service": None,
+                        }
                     ),
                     "overrides": {"systemd_unit": "sillytavern.service"},
                 }
@@ -2902,9 +3031,13 @@ async def test_milestone_24_step2_execution_hardening_b3_b4_b6_s5(tmp_path: Path
             target_socket="hosted-on",
             data=HostsWorkloadEdgeData(isolation="native"),
         )
+        wired_edges = [
+            e.model_copy(update={"source_node": "workstation-1"}) if e.id == "host-brain-sillytavern" else e
+            for e in base_g.edges
+        ] + [remote_edge]
         await topo.commit_direct(
             expected_revision=base_g.revision,
-            next_graph=TopologyGraph(racks=base_g.racks, nodes=wired_nodes, edges=[*base_g.edges, remote_edge]),
+            next_graph=TopologyGraph(racks=base_g.racks, nodes=wired_nodes, edges=wired_edges),
             label="setup-s5",
         )
         # B4 on DashboardService: remote-brain-app is NOT controllable on workstation-1, and toggle_service rejects 403!

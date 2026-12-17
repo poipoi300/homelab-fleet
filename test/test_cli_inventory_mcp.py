@@ -414,7 +414,7 @@ async def test_inventory_disambiguates_colliding_host_edges_and_authelia_uses_li
         proj_dir.mkdir(parents=True)
         (proj_dir / "forge.project.toml").write_text(
             'schema = 1\n[project]\nid = "pc"\nname = "PC ghp_1234567890abcdefghijklmnop"\n\n'
-            '[[services]]\nid = "sillytavern"\nlabel = "Extra Silly"\n'
+            '[[services]]\nid = "forge"\nlabel = "Extra Forge"\n'
             'open = "/?token=supersecret"\n[services.port]\npolicy = "pinned"\nport = 9199\n'
             '[services.ready]\nkind = "http"\npath = "/health?auth=secret123"\n',
             encoding="utf-8",
@@ -429,9 +429,9 @@ async def test_inventory_disambiguates_colliding_host_edges_and_authelia_uses_li
 
         imp_draft = await inv.import_to_draft(ImportDiscoveredInput(draft_id="imp-collide"))
         host_edges = [
-            e for e in imp_draft.graph.edges if e.target_node == "pc-sillytavern" and e.data.kind == "hosts_workload"
+            e for e in imp_draft.graph.edges if e.target_node == "pc-forge" and e.data.kind == "hosts_workload"
         ]
-        assert len(host_edges) == 1 and host_edges[0].id != "host-pc-sillytavern"
+        assert len(host_edges) == 1 and host_edges[0].id != "host-pc-forge"
         imp_plan = await planner.simulate(SimulateInput(draft_id="imp-collide"))
         assert not any(d.code == "CONTROL_PLANE_STRANDED" for d in imp_plan.diagnostics)
         await topo.delete_draft(DraftRef(draft_id="imp-collide"))
