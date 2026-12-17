@@ -202,7 +202,8 @@ class Database:
 
     async def data_version(self) -> int:
         """Return SQLite `PRAGMA data_version`, which increments whenever another process commits."""
-        async with self._writing, self._connection.execute("PRAGMA data_version") as cursor:
+        async with self._writing, self._connection.cursor() as cursor:  # See `fetch_all`.
+            await cursor.execute("PRAGMA data_version")
             row = await cursor.fetchone()
         return int(row[0]) if row is not None else 0
 
@@ -221,11 +222,16 @@ class Database:
             await self._connection.executemany(sql, rows)
 
     async def fetch_all(self, sql: str, params: SqlParams = ()) -> list[sqlite3.Row]:
-        async with self._reading, self._read_connection.execute(sql, params) as cursor:
+        # Open the cursor before the query runs, so it is closed even when the caller is cancelled or a row fails to
+        # convert. aiosqlite still runs a cancelled caller's query, and an unclosed query pins the snapshot it read for
+        # the connection's next one. The close queues behind it on the same first-in, first-out worker.
+        async with self._reading, self._read_connection.cursor() as cursor:
+            await cursor.execute(sql, params)
             return list(await cursor.fetchall())
 
     async def fetch_one(self, sql: str, params: SqlParams = ()) -> sqlite3.Row | None:
-        async with self._reading, self._read_connection.execute(sql, params) as cursor:
+        async with self._reading, self._read_connection.cursor() as cursor:  # See `fetch_all`.
+            await cursor.execute(sql, params)
             row: sqlite3.Row | None = await cursor.fetchone()
             return row
 

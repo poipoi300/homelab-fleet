@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,92 @@ def _cancel_caller_on(mp: pytest.MonkeyPatch, connection: aiosqlite.Connection, 
         return original(sql, *args, **kwargs)
 
     mp.setattr(connection, "execute", execute)
+
+
+def _cancel_caller_at_the_next_statement(mp: pytest.MonkeyPatch, connection: aiosqlite.Connection) -> threading.Event:
+    """Cancel the task that queues the next SQL statement on `connection`; the returned event is set once it ran.
+
+    This wraps aiosqlite's private `_execute`, the queue every call goes through (opening a cursor, running a
+    statement, fetching, closing), because nothing public tells when the worker thread has run a call whose caller
+    was already cancelled. Only a statement's call carries its SQL as the first argument.
+    """
+    original: Callable[..., Any] = connection._execute  # aiosqlite leaves it unannotated
+    ran = threading.Event()
+    fired = False
+
+    def queue(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        nonlocal fired
+        if fired or not (args and isinstance(args[0], str)):
+            return original(function, *args, **kwargs)
+        fired = True
+
+        def run(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return function(*args, **kwargs)
+            finally:
+                ran.set()
+
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        return original(run, *args, **kwargs)
+
+    mp.setattr(connection, "_execute", queue)
+    return ran
+
+
+@pytest.mark.parametrize("read", ["kv_get", "kv_all", "data_version"])
+async def test_a_cancelled_read_does_not_pin_a_stale_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    path = tmp_path / "fleet.sqlite"
+    db = await Database.open(path)
+    other_process = await Database.open(path)
+    reads: dict[str, Callable[[], Coroutine[Any, Any, object]]] = {
+        "kv_get": lambda: db.kv_get("ns", "key"),
+        "kv_all": lambda: db.kv_all("ns"),
+        "data_version": db.data_version,
+    }
+    try:
+        await db.kv_put("ns", "key", 1)
+        before = await reads[read]()
+        with monkeypatch.context() as mp:
+            ran = _cancel_caller_at_the_next_statement(
+                mp, db._connection if read == "data_version" else db._read_connection
+            )
+            # Keep the task: like any task whose result nobody retrieved, it keeps the cancelled read's frames alive.
+            cancelled_read = asyncio.create_task(reads[read]())
+            await asyncio.wait({cancelled_read})
+            assert cancelled_read.cancelled()
+            assert await asyncio.to_thread(ran.wait, 10)
+
+        await other_process.kv_put("ns", "key", 2)
+        assert await reads[read]() != before
+        assert cancelled_read.done()
+    finally:
+        await other_process.close()
+        await db.close()
+
+
+async def test_a_read_that_fails_on_a_row_does_not_pin_a_stale_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "fleet.sqlite"
+    db = await Database.open(path)
+    other_process = await Database.open(path)
+    try:
+        await db.kv_put("ns", "key", 1)
+        await db.execute(
+            "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('ns', 'undecodable', CAST(X'FF' AS TEXT), 0)"
+        )
+        # Keep the error, as a task does until someone retrieves it: its traceback must not keep the query open.
+        with pytest.raises(sqlite3.OperationalError, match="decode") as failed:
+            await db.kv_all("ns")
+
+        await other_process.kv_put("ns", "key", 2)
+        assert await db.kv_get("ns", "key") == 2
+        assert failed.value.__traceback__ is not None
+    finally:
+        await other_process.close()
+        await db.close()
 
 
 @pytest.mark.parametrize("statement", ["BEGIN", "COMMIT"])
