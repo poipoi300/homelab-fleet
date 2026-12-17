@@ -1,0 +1,171 @@
+"""Cancelling a task mid-statement propagates and leaves SQLite clean and current, so `Runtime.stop()` finishes."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+import pytest
+
+from homelab_fleet.core.db import Database
+from homelab_fleet.core.paths import DataPaths
+from homelab_fleet.server import build_runtime
+from homelab_fleet.services.topology import CreateDraftInput, TopologyService
+
+
+def _cancel_caller_on(mp: pytest.MonkeyPatch, connection: aiosqlite.Connection, statement: str) -> None:
+    """Cancel the awaiting task as `statement` is queued, the way `Task.cancel()` reaches a pending aiosqlite call.
+
+    aiosqlite still runs the queued statement on its worker thread; only the awaiting coroutine sees the cancellation.
+    """
+    original = connection.execute
+    fired = False
+
+    def execute(sql: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fired
+        if sql == statement and not fired:
+            fired = True
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+        return original(sql, *args, **kwargs)
+
+    mp.setattr(connection, "execute", execute)
+
+
+@pytest.mark.parametrize("statement", ["BEGIN", "COMMIT"])
+async def test_cancelled_planning_snapshot_propagates_and_leaves_reader_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    db = await Database.open(tmp_path / "fleet.sqlite")
+    try:
+        await db.kv_put("topology", "committed", {"revision": 1})
+        with monkeypatch.context() as mp:
+            _cancel_caller_on(mp, db._read_connection, statement)
+            snapshot = asyncio.create_task(db.read_planning_snapshot())
+            with pytest.raises(asyncio.CancelledError):
+                await snapshot
+
+        await db.kv_put("topology", "committed", {"revision": 2})
+        committed, _drafts, _profiles, _mixins, _version = await db.read_planning_snapshot()
+        assert committed == {"revision": 2}
+        assert not db._read_connection.in_transaction
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("statement", ["BEGIN IMMEDIATE", "COMMIT"])
+async def test_cancelled_write_transaction_propagates_and_releases_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    path = tmp_path / "fleet.sqlite"
+    db = await Database.open(path)
+    other_process = await Database.open(path)
+    try:
+        with monkeypatch.context() as mp:
+            _cancel_caller_on(mp, db._connection, statement)
+            write = asyncio.create_task(
+                db.execute_many(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                    [("cancel", "row", '"written"', 1.0)],
+                )
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await write
+
+        # One round trip on the writer runs everything still queued behind the cancelled statement.
+        await db.data_version()
+        assert not db._connection.in_transaction
+        await other_process.kv_put("cancel", "other-process", "still writable")
+        # A cancelled COMMIT still ran on aiosqlite's worker thread; a cancelled BEGIN never got to write.
+        assert await db.kv_get("cancel", "row") == ("written" if statement == "COMMIT" else None)
+    finally:
+        await other_process.close()
+        await db.close()
+
+
+async def test_begin_that_fails_on_a_locked_database_keeps_its_own_error(tmp_path: Path) -> None:
+    path = tmp_path / "fleet.sqlite"
+    db = await Database.open(path)
+    other_process = await aiosqlite.connect(path, isolation_level=None)
+    try:
+        await db._connection.execute("PRAGMA busy_timeout=0")
+        await other_process.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            await db.execute_many(
+                "INSERT INTO kv (namespace, key, value, updated_at) VALUES ('a', 'b', '1', 1.0)", [()]
+            )
+        await other_process.rollback()
+
+        assert not db._connection.in_transaction
+        await db.kv_put("after", "lock", "released")
+        assert await db.kv_get("after", "lock") == "released"
+    finally:
+        await other_process.close()
+        await db.close()
+
+
+async def test_a_failed_rollback_is_noted_on_the_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = await Database.open(tmp_path / "fleet.sqlite")
+    try:
+        rollback = db._connection.rollback
+
+        async def failing_rollback() -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(db._connection, "rollback", failing_rollback)
+            with pytest.raises(sqlite3.IntegrityError) as caught:
+                await db.execute_many(
+                    "INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                    [("dup", "row", "1", 1.0), ("dup", "row", "2", 1.0)],
+                )
+        assert caught.value.__notes__ == [
+            "rolling back after IntegrityError also failed: OperationalError('disk I/O error')"
+        ]
+        await rollback()
+    finally:
+        await db.close()
+
+
+async def test_runtime_stop_during_watcher_snapshot_commit_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for #7: `stop()` cancelling the watcher while it awaits the snapshot COMMIT used to hang forever."""
+    paths = DataPaths(tmp_path / "shared")
+    rt = build_runtime(paths)
+    other = build_runtime(paths)
+    await rt.start()
+    await other.start()
+    stopping: asyncio.Task[None] | None = None
+    stop_started = asyncio.Event()
+    try:
+        reader = rt.db._read_connection
+        original = reader.execute
+
+        def execute(sql: str, *args: Any, **kwargs: Any) -> Any:
+            nonlocal stopping
+            if sql == "COMMIT" and stopping is None and asyncio.current_task() is rt._watch_task:
+                stopping = asyncio.create_task(rt.stop())
+                stop_started.set()
+            return original(sql, *args, **kwargs)
+
+        monkeypatch.setattr(reader, "execute", execute)
+        other_topology = other.services["topology"]
+        assert isinstance(other_topology, TopologyService)
+        await other_topology.create_draft(CreateDraftInput(draft_id="external", title="External"))
+
+        await asyncio.wait_for(stop_started.wait(), timeout=10)
+        assert stopping is not None
+        done, _pending = await asyncio.wait({stopping}, timeout=10)
+        assert stopping in done, "Runtime.stop() must finish when it cancels the watcher mid-COMMIT"
+        stopping.result()
+    finally:
+        await other.stop()
+        if stopping is None:
+            await rt.stop()
