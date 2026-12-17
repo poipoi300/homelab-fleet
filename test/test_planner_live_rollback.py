@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import contextlib
+import sqlite3
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1662,3 +1664,493 @@ async def test_non_exception_base_exception_in_apply_step_is_not_converted_to_ac
         assert len(audits) == 1 and audits[0][2] == "rolled_back"
     finally:
         await rt.stop()
+
+
+# ---------------------------------------------------------------------------
+# Issue #28: confirm_run database/non-ActionError rollback and cancellation shielding
+# ---------------------------------------------------------------------------
+
+
+class _ConfirmFatalSignal(BaseException):
+    pass
+
+
+@contextlib.asynccontextmanager
+async def _confirm_task[T](
+    confirmation: Coroutine[Any, Any, T], *gates: asyncio.Event
+) -> AsyncIterator[asyncio.Task[T]]:
+    task = asyncio.create_task(confirmation)
+    try:
+        yield task
+    finally:
+        for gate in gates:
+            gate.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _action_audits(rt: Runtime, action: str) -> list[tuple[str, str, str, str]]:
+    return [
+        (entry.actor, entry.channel, entry.outcome, entry.summary)
+        for entry in await rt.db.list_audit()
+        if entry.action == action
+    ]
+
+
+@contextlib.asynccontextmanager
+async def _armed_confirm_env(
+    tmp_path: Path,
+    draft_id: str,
+    *,
+    app: _BarrierDriver,
+    dns: _BarrierDriver,
+) -> AsyncIterator[tuple[Runtime, TopologyService, PlannerService, str, asyncio.Task[None]]]:
+    rt = build_runtime(DataPaths(tmp_path / "data"), driver_registry=LiveDriverRegistry((app, dns)))
+    await rt.start()
+    try:
+        topo, planner = rt.services["topology"], rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+        await _stage(topo, draft_id)
+        armed = await _apply(planner, draft_id)
+        assert armed.status == "awaiting_dead_man_confirm" and armed.run_id is not None
+        pending = planner._pending_dead_man
+        assert pending is not None and pending.timer_task is not None
+        yield rt, topo, planner, armed.run_id, pending.timer_task
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize(
+    ("inject_at", "error", "expected_reason_fragment", "secret_fragment"),
+    [
+        (
+            "db",
+            sqlite3.OperationalError("database is locked (Bearer secret-db-token-999)"),
+            "database is locked",
+            "secret-db-token-999",
+        ),
+        ("topo", OSError("No space left on device"), "No space left on device", None),
+        ("topo", _ConfirmFatalSignal("fatal confirm interrupt"), "fatal confirm interrupt", None),
+    ],
+    ids=["sqlite-operational-error", "os-error", "base-exception"],
+)
+async def test_confirm_run_non_action_error_rolls_back_disarms_and_reraises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inject_at: str,
+    error: BaseException,
+    expected_reason_fragment: str,
+    secret_fragment: str | None,
+) -> None:
+    rb_attempts: list[str] = []
+    rb_log: list[str] = []
+    release_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_attempts=rb_attempts, rollback_log=rb_log, release_log=release_log)
+    dns = _BarrierDriver(("pihole_dns",), rollback_attempts=rb_attempts, rollback_log=rb_log, release_log=release_log)
+    async with _armed_confirm_env(tmp_path, "confirm-db-err", app=app, dns=dns) as (
+        rt,
+        topo,
+        planner,
+        run_id,
+        timer_task,
+    ):
+        before_rev = topo.committed.revision
+
+        async def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise error
+
+        async with rt.bus.subscribe() as events:
+            with monkeypatch.context() as mp:
+                if inject_at == "db":
+                    mp.setattr(rt.db, "commit_topology_atomic", _boom)
+                else:
+                    mp.setattr(topo, "commit_draft", _boom)
+                with pytest.raises(type(error)) as raised:
+                    await planner.confirm_run(RunRef(run_id=run_id))
+
+            assert raised.value is error
+            assert rb_attempts == [DNS, APP]
+            assert rb_log == [DNS, APP]
+            assert release_log == []
+            assert planner._pending_dead_man is None
+            assert planner.state.active_run is None
+            assert timer_task.done()
+
+            run = planner.state.recent_runs[-1]
+            assert run.run_id == run_id
+            assert run.status == "rolled_back"
+            assert run.finished_at is not None
+            assert run.rollback_reason is not None
+            assert run.rollback_reason.startswith("commit failed during confirmation: ")
+            assert expected_reason_fragment in run.rollback_reason
+
+            rolled_back_events: list[EventEnvelope] = []
+            while not events.empty():
+                ev = events.get_nowait()
+                if ev.type == "planner.rolled_back":
+                    rolled_back_events.append(ev)
+            assert len(rolled_back_events) == 1
+
+            audits = await _action_audits(rt, "planner.rollback-run")
+            assert len(audits) == 1 and audits[0][:3] == ("dead-man-daemon", "system", "rolled_back")
+            if secret_fragment is not None:
+                assert secret_fragment not in run.rollback_reason
+                assert secret_fragment not in str(rolled_back_events[0].data)
+                assert secret_fragment not in audits[0][3]
+
+            committed_row = await rt.db.kv_get("topology", "committed")
+            assert isinstance(committed_row, dict) and committed_row["revision"] == before_rev
+            assert await rt.db.kv_get("drafts", "confirm-db-err") is not None
+
+            with pytest.raises(ActionError) as missing:
+                await planner.confirm_run(RunRef(run_id=run_id))
+            assert missing.value.status == 404
+
+            # Armed state is truly cleared: a follow-up apply is not blocked with 409.
+            follow_up = await _apply(planner, "confirm-db-err")
+            assert follow_up.status == "awaiting_dead_man_confirm"
+
+
+@pytest.mark.parametrize("break_audit", [False, True], ids=["healthy-audit", "broken-audit"])
+async def test_confirm_run_db_error_with_partial_rollback_failure_and_broken_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    break_audit: bool,
+) -> None:
+    rb_attempts: list[str] = []
+    rb_log: list[str] = []
+    release_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_attempts=rb_attempts, rollback_log=rb_log, release_log=release_log)
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_attempts=rb_attempts,
+        rollback_log=rb_log,
+        release_log=release_log,
+        fail_rollback={DNS},
+    )
+    async with _armed_confirm_env(tmp_path, "confirm-partial-rb", app=app, dns=dns) as (
+        rt,
+        topo,
+        planner,
+        run_id,
+        timer_task,
+    ):
+        before_rev = topo.committed.revision
+        db_error = sqlite3.OperationalError("database is locked")
+
+        async def _fail_commit(*_args: Any, **_kwargs: Any) -> Any:
+            raise db_error
+
+        async def _fail_audit(*_args: Any, **_kwargs: Any) -> Any:
+            raise sqlite3.OperationalError("audit table locked")
+
+        monkeypatch.setattr(rt.db, "commit_topology_atomic", _fail_commit)
+        if break_audit:
+            monkeypatch.setattr(rt.db, "record_audit", _fail_audit)
+
+        async with rt.bus.subscribe() as events:
+            with pytest.raises(sqlite3.OperationalError) as raised:
+                await rt.invoke("planner", "confirm-run", {"run_id": run_id})
+
+            assert raised.value is db_error
+            assert topo.committed.revision == before_rev
+            assert rb_attempts == [DNS, APP]
+            assert rb_log == [APP]
+            assert release_log == []
+            assert planner._pending_dead_man is None
+            assert planner.state.active_run is None
+            assert timer_task.done()
+
+            run = planner.state.recent_runs[-1]
+            assert run.run_id == run_id
+            assert run.status == "failed"
+            assert run.rollback_reason == (
+                "commit failed during confirmation: database is locked; compensating rollback FAILED for pihole-1"
+            )
+            assert _drain_events(events, "planner.rolled_back") == 0
+
+            if not break_audit:
+                audits = await _action_audits(rt, "planner.rollback-run")
+                assert len(audits) == 1 and audits[0][:3] == ("dead-man-daemon", "system", "error:rollback_failed")
+                assert "compensating rollback FAILED for pihole-1" in audits[0][3]
+
+
+@pytest.mark.parametrize(
+    ("mode", "fail_dns_rb"),
+    [("raw", False), ("raw", True), ("anyio", False)],
+    ids=["raw-clean", "raw-failed-rb", "anyio-clean"],
+)
+async def test_confirm_run_cancellation_during_rollback_completes_undo_and_records_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    fail_dns_rb: bool,
+) -> None:
+    rb_attempts: list[str] = []
+    rb_log: list[str] = []
+    release_log: list[str] = []
+    timeline: list[str] = []
+    dns_entered = asyncio.Event()
+    dns_gate = asyncio.Event()
+    app = _BarrierDriver(
+        ("app_service",),
+        rollback_attempts=rb_attempts,
+        rollback_log=rb_log,
+        release_log=release_log,
+        timeline=timeline,
+    )
+    dns = _BarrierDriver(
+        ("pihole_dns",),
+        rollback_attempts=rb_attempts,
+        rollback_log=rb_log,
+        release_log=release_log,
+        fail_rollback={DNS} if fail_dns_rb else set(),
+        rollback_entered={DNS: dns_entered},
+        rollback_gate={DNS: dns_gate},
+        timeline=timeline,
+    )
+    async with _armed_confirm_env(tmp_path, "confirm-cancel-rb", app=app, dns=dns) as (
+        rt,
+        topo,
+        planner,
+        run_id,
+        timer_task,
+    ):
+
+        async def _db_boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(topo, "commit_draft", _db_boom)
+        real_record_audit = rt.record_audit
+
+        async def _tracked_audit(*args: Any, **kwargs: Any) -> Any:
+            result = await real_record_audit(*args, **kwargs)
+            timeline.append("audit")
+            return result
+
+        monkeypatch.setattr(rt, "record_audit", _tracked_audit)
+
+        scope = anyio.CancelScope()
+
+        async def _confirm() -> None:
+            with scope:
+                await planner.confirm_run(RunRef(run_id=run_id))
+
+        async with rt.bus.subscribe() as events:
+            async with _confirm_task(_confirm(), dns_gate) as task:
+                task.add_done_callback(lambda _t: timeline.append("outer_done"))
+                await asyncio.wait_for(dns_entered.wait(), timeout=5)
+                if mode == "raw":
+                    for _ in range(2):
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        assert not task.done()
+                    dns_gate.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(task), timeout=5)
+                else:
+                    scope.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+                    dns_gate.set()
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+                    assert scope.cancelled_caught
+
+            assert rb_attempts == [DNS, APP]
+            assert rb_log == ([APP] if fail_dns_rb else [DNS, APP])
+            assert release_log == []
+            assert planner._pending_dead_man is None
+            assert planner.state.active_run is None
+            assert timer_task.done()
+
+            run = planner.state.recent_runs[-1]
+            assert run.run_id == run_id
+            assert run.status == ("failed" if fail_dns_rb else "rolled_back")
+            assert [(step.node_id, step.status) for step in run.step_results[-2:]] == [
+                (DNS, "failed" if fail_dns_rb else "rolled_back"),
+                (APP, "rolled_back"),
+            ]
+            assert _drain_events(events, "planner.rolled_back") == (0 if fail_dns_rb else 1)
+            audits = await _action_audits(rt, "planner.rollback-run")
+            assert len(audits) == 1 and audits[0][2] == ("error:rollback_failed" if fail_dns_rb else "rolled_back")
+            assert timeline == [*(f"rb:{node_id}" for node_id in rb_log), "audit", "outer_done"]
+
+
+@pytest.mark.parametrize(
+    "phase",
+    ["commit-succeeds", "commit-db-error", "release-rollbacks"],
+)
+async def test_confirm_run_cancellation_during_commit_and_release_preserves_consistency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    rb_attempts: list[str] = []
+    rb_log: list[str] = []
+    release_log: list[str] = []
+    release_entered = asyncio.Event()
+    release_gate = asyncio.Event()
+    app = _BarrierDriver(
+        ("app_service",),
+        rollback_attempts=rb_attempts,
+        rollback_log=rb_log,
+        release_log=release_log,
+        release_entered={APP: release_entered} if phase == "release-rollbacks" else {},
+        release_gate={APP: release_gate} if phase == "release-rollbacks" else {},
+    )
+    dns = _BarrierDriver(("pihole_dns",), rollback_attempts=rb_attempts, rollback_log=rb_log, release_log=release_log)
+    async with _armed_confirm_env(tmp_path, f"confirm-cancel-{phase}", app=app, dns=dns) as (
+        rt,
+        topo,
+        planner,
+        run_id,
+        timer_task,
+    ):
+        before_rev = topo.committed.revision
+        commit_entered = asyncio.Event()
+        commit_gate = asyncio.Event()
+        real_commit = topo.commit_draft
+
+        if phase in {"commit-succeeds", "commit-db-error"}:
+
+            async def _gated_commit(*args: Any, **kwargs: Any) -> TopologyGraph:
+                commit_entered.set()
+                await commit_gate.wait()
+                if phase == "commit-db-error":
+                    raise sqlite3.OperationalError("database is locked")
+                return await real_commit(*args, **kwargs)
+
+            monkeypatch.setattr(topo, "commit_draft", _gated_commit)
+
+        async with rt.bus.subscribe() as events:
+            confirmation = rt.invoke("planner", "confirm-run", {"run_id": run_id}, actor="alice", channel="api")
+            async with _confirm_task(confirmation, commit_gate, release_gate) as task:
+                gate_entered = release_entered if phase == "release-rollbacks" else commit_entered
+                gate_open = release_gate if phase == "release-rollbacks" else commit_gate
+                await asyncio.wait_for(gate_entered.wait(), timeout=5)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                gate_open.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+            assert planner._pending_dead_man is None
+            assert planner.state.active_run is None
+            assert timer_task.done()
+            run = planner.state.recent_runs[-1]
+            assert run.run_id == run_id
+
+            if phase == "commit-db-error":
+                assert topo.committed.revision == before_rev
+                assert rb_attempts == [DNS, APP]
+                assert rb_log == [DNS, APP]
+                assert release_log == []
+                assert run.status == "rolled_back"
+                assert _drain_events(events, "planner.rolled_back") == 1
+                assert len(await _action_audits(rt, "planner.rollback-run")) == 1
+                assert await _action_audits(rt, "planner.confirm-run") == []
+            else:
+                assert topo.committed.revision == before_rev + 1
+                assert rb_attempts == []
+                assert release_log == [APP, DNS]
+                assert planner.state.applied_count == 1
+                assert planner.state.last_plan is None
+                assert run.status == "completed"
+                assert run.dead_man_confirmed_at is not None
+                assert _drain_events(events, "planner.applied") == 1
+                confirm_audits = await _action_audits(rt, "planner.confirm-run")
+                assert len(confirm_audits) == 1 and confirm_audits[0][:3] == ("alice", "api", "ok")
+
+
+async def test_confirm_run_pre_cancelled_anyio_scope_keeps_dead_man_armed(tmp_path: Path) -> None:
+    rb_attempts: list[str] = []
+    release_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_attempts=rb_attempts, release_log=release_log)
+    dns = _BarrierDriver(("pihole_dns",), rollback_attempts=rb_attempts, release_log=release_log)
+    async with _armed_confirm_env(tmp_path, "confirm-pre-cancel", app=app, dns=dns) as (
+        rt,
+        topo,
+        planner,
+        run_id,
+        timer_task,
+    ):
+        before_rev = topo.committed.revision
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await planner.confirm_run(RunRef(run_id=run_id))
+
+        assert scope.cancelled_caught is True
+        assert planner._pending_dead_man is not None
+        assert not timer_task.done()
+        assert rb_attempts == []
+        assert topo.committed.revision == before_rev
+
+        # A subsequent uncancelled confirm through Runtime.invoke commits cleanly with one ok audit.
+        confirmed = await rt.invoke("planner", "confirm-run", {"run_id": run_id}, actor="op", channel="api")
+        assert isinstance(confirmed, ApplyResult) and confirmed.status == "completed"
+        assert topo.committed.revision == before_rev + 1
+        assert planner._pending_dead_man is None
+        assert timer_task.done()
+        confirm_audits = await _action_audits(rt, "planner.confirm-run")
+        assert len(confirm_audits) == 1 and confirm_audits[0][:3] == ("op", "api", "ok")
+
+
+async def test_confirm_run_post_commit_base_exception_in_release_still_clears_armed_run(tmp_path: Path) -> None:
+    rb_attempts: list[str] = []
+
+    class _ReleaseAbortDriver(_BarrierDriver):
+        async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
+            raise _ConfirmFatalSignal(f"release interrupted on {step.node_id}")
+
+    app = _ReleaseAbortDriver(("app_service",), rollback_attempts=rb_attempts)
+    dns = _BarrierDriver(("pihole_dns",), rollback_attempts=rb_attempts)
+    async with _armed_confirm_env(tmp_path, "confirm-release-base-exc", app=app, dns=dns) as (
+        _rt,
+        topo,
+        planner,
+        run_id,
+        timer_task,
+    ):
+        before_rev = topo.committed.revision
+        with pytest.raises(_ConfirmFatalSignal, match="release interrupted"):
+            await planner.confirm_run(RunRef(run_id=run_id))
+
+        assert topo.committed.revision == before_rev + 1
+        assert rb_attempts == []
+        assert planner._pending_dead_man is None
+        assert planner.state.active_run is None
+        assert planner.state.applied_count == 1
+        assert timer_task.done()
+        run = planner.state.recent_runs[-1]
+        assert run.run_id == run_id and run.status == "completed" and run.dead_man_confirmed_at is not None
+
+
+async def test_confirm_run_listener_error_keeps_committed_live_changes(tmp_path: Path) -> None:
+    rb_attempts: list[str] = []
+    release_log: list[str] = []
+    app = _BarrierDriver(("app_service",), rollback_attempts=rb_attempts, release_log=release_log)
+    dns = _BarrierDriver(("pihole_dns",), rollback_attempts=rb_attempts, release_log=release_log)
+    draft_id = "confirm-listener-error"
+    async with _armed_confirm_env(tmp_path, draft_id, app=app, dns=dns) as (rt, topo, planner, run_id, timer_task):
+        expected_revision = topo.committed.revision + 1
+        notification_error = OSError("listener failed after commit")
+
+        def _fail_new_revision(graph: TopologyGraph) -> None:
+            if graph.revision == expected_revision:
+                raise notification_error
+
+        topo.listen(_fail_new_revision)
+        with pytest.raises(OSError) as raised:
+            await planner.confirm_run(RunRef(run_id=run_id))
+
+        assert raised.value is notification_error
+        committed_row = await rt.db.kv_get("topology", "committed")
+        assert isinstance(committed_row, dict) and committed_row["revision"] == expected_revision
+        assert await rt.db.kv_get("drafts", draft_id) is None
+        assert rb_attempts == []
+        assert release_log == [APP, DNS]
+        assert planner._pending_dead_man is None and planner.state.active_run is None
+        assert timer_task.done()
+        run = planner.state.recent_runs[-1]
+        assert run.run_id == run_id and run.status == "completed" and run.dead_man_confirmed_at is not None
