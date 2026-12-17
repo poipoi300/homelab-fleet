@@ -660,12 +660,14 @@ def test_seed_corrections_migrates_legacy_sillytavern_and_loader_edge_cases(
     root.mkdir(mode=0o755)
     bad_json_dir = root / "bad-json"
     bad_json_dir.mkdir(mode=0o755)
-    (bad_json_dir / "fleet.service.json").write_text("{not json", encoding="utf-8")
+    bad_json_file = bad_json_dir / "fleet.service.json"
+    bad_json_file.write_text("{not json", encoding="utf-8")
+    bad_json_file.chmod(0o644)
     bad_schema_dir = root / "bad-schema"
     bad_schema_dir.mkdir(mode=0o755)
-    (bad_schema_dir / "fleet.service.json").write_text(
-        json.dumps({"schema_version": 1, "id": "BAD ID!"}), encoding="utf-8"
-    )
+    bad_schema_file = bad_schema_dir / "fleet.service.json"
+    bad_schema_file.write_text(json.dumps({"schema_version": 1, "id": "BAD ID!"}), encoding="utf-8")
+    bad_schema_file.chmod(0o644)
     ancestor_gw = root / "gw-ancestor"
     ancestor_gw.mkdir()
     descriptor_chmod(ancestor_gw, 0o775)

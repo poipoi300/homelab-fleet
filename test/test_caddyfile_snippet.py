@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from pydantic import JsonValue, ValidationError
@@ -28,14 +29,25 @@ from homelab_fleet.core.paths import DataPaths
 from homelab_fleet.domain.planner import PlanStep, VerificationSpec
 from homelab_fleet.domain.seed import default_topology
 from homelab_fleet.domain.topology import (
+    AppServiceConfig,
     AutheliaAuthConfig,
     CaddyProxyConfig,
     FleetNode,
     HttpUpstreamEdgeData,
+    NodeKind,
     TopologyEdge,
     TopologyGraph,
 )
-from homelab_fleet.drivers.brain import CaddyDriver, collect_caddy_routes
+from homelab_fleet.drivers.brain import (
+    CaddyDriver,
+    _carry_fence,
+    _fence_id,
+    _fenced,
+    _same_ignoring_fence,
+    _strip_fence,
+    collect_caddy_routes,
+    partition_caddy_config,
+)
 from homelab_fleet.drivers.caddyfile import (
     SNIPPET_HEADER,
     CaddyRoute,
@@ -54,6 +66,7 @@ from homelab_fleet.drivers.protocol import (
     DriverError,
     DriverRecoveryError,
     LiveDriverRegistry,
+    StepOutcome,
 )
 from homelab_fleet.server import build_runtime
 from homelab_fleet.services.inventory import InventoryConfig, InventoryService
@@ -108,8 +121,15 @@ class _FakeCaddyHost:
         self.on_write: Callable[[httpx.Request], None] | None = None
         self.on_adapt: Callable[[httpx.Request], None] | None = None
         self.before_write: Callable[[httpx.Request], None] | None = None
+        self.on_read: Callable[[httpx.Request], None] | None = None
+        self.hold_writes = 0
+        self.held: list[httpx.Request] = []
         self.adapts = 0
         self.loads: list[set[str]] = []
+
+    def deliver(self, request: httpx.Request) -> httpx.Response:
+        """Deliver a previously held `POST /config/` through the same Etag-checked handler."""
+        return self.handler(request)
 
     @property
     def etag(self) -> str:
@@ -178,7 +198,13 @@ class _FakeCaddyHost:
         if request.url.path != "/config/":
             return httpx.Response(404)
         if request.method == "GET":
+            if self.on_read is not None:
+                self.on_read(request)
             return httpx.Response(200, content=json.dumps(self.config), headers={"Etag": self.etag})
+        if self.hold_writes > 0:
+            self.hold_writes -= 1
+            self.held.append(request)
+            raise httpx.ReadTimeout("request held in flight", request=request)
         if self.before_write is not None:
             self.before_write(request)
         if request.headers.get("If-Match") != self.etag:
@@ -186,7 +212,7 @@ class _FakeCaddyHost:
         if self.write_status >= 400:
             return httpx.Response(self.write_status, json={"error": "loading new config: provision http: boom"})
         loaded = json.loads(request.content)
-        if loaded == self.config:
+        if json.dumps(loaded, sort_keys=True) == json.dumps(self.config, sort_keys=True):
             return httpx.Response(200)  # Caddy skips a config identical to the running one.
         self.config = loaded
         self.loads.append(route_markers(self.config))
@@ -1389,7 +1415,10 @@ async def test_a_gateway_answer_after_caddy_loaded_is_recovered_like_a_cut_off(
         arm()
         with pytest.raises(DriverError, match="HTTPStatusError") as failed:
             await driver.apply_step(_step(), graph, graph, ctx)
-        assert not isinstance(failed.value, DriverRecoveryError) and driver._applied == {}
+        assert not isinstance(failed.value, DriverRecoveryError) and driver.holds_rollback(_step())
+        assert caddy.config == running and not snippet.exists()
+        outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, ctx)
+        assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
     assert caddy.config == running and not snippet.exists()
 
 
@@ -1779,7 +1808,10 @@ async def test_a_cut_off_apply_that_never_reached_caddy_recovers_cleanly(tmp_pat
 
 
 @POSIX_ONLY
-async def test_a_cut_off_rollback_that_never_reached_caddy_fails_and_keeps_its_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("error_cls", [httpx.ReadTimeout, httpx.ConnectError], ids=["post-send", "never-sent"])
+async def test_a_cut_off_rollback_that_never_reached_caddy_fails_and_keeps_its_record(
+    tmp_path: Path, error_cls: type[httpx.RequestError]
+) -> None:
     snippet, _caddyfile, graph = _host(tmp_path)
     caddy = _FakeCaddyHost()
     driver = CaddyDriver()
@@ -1789,14 +1821,19 @@ async def test_a_cut_off_rollback_that_never_reached_caddy_fails_and_keeps_its_r
 
     def fail_before_load(request: httpx.Request) -> None:
         caddy.before_write = None
-        raise httpx.ReadTimeout("dropped before Caddy saw rollback", request=request)
+        raise error_cls("dropped before Caddy saw rollback", request=request)
 
     caddy.before_write = fail_before_load
-    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+    with pytest.raises(DriverError, match=error_cls.__name__) as failed:
         await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
 
     assert not isinstance(failed.value, DriverRecoveryError)
-    assert caddy.config == installed and snippet.read_text() == written and "step-caddy" in driver._applied
+    assert snippet.read_text() == written and driver.holds_rollback(_step())
+    if error_cls is httpx.ReadTimeout:
+        # Post-send cut-off fences `installed` so a late rollback cannot flip Caddy behind the snippet files' back.
+        assert _same_ignoring_fence(caddy.config, installed) and _fence_id(caddy.config) is not None
+    else:
+        assert caddy.config == installed and _fence_id(caddy.config) is None
 
 
 @POSIX_ONLY
@@ -1948,3 +1985,863 @@ async def test_moving_snippet_from_symlink_loop_raises_driver_error(tmp_path: Pa
         await CaddyDriver().apply_step(_step(), before, after, _FakeCaddyHost().context())
 
     assert not snippet.exists()
+
+
+# ---------------------------------------------------------------------------
+# Issue #25 Phase 2: CaddyDriver record retention, delayed-write fencing, and
+# interrupted rollbacks (caddyfile_snippet and admin_api modes)
+# ---------------------------------------------------------------------------
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("deliver_before_rollback", [True, False], ids=["stray-before-rb", "stray-after-rb"])
+async def test_cut_off_snippet_apply_keeps_record_and_fence_blocks_stray_even_after_rollback(
+    tmp_path: Path, deliver_before_rollback: bool
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    caddy.hold_writes = 1
+    driver = CaddyDriver()
+
+    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert driver.holds_rollback(_step()) and not snippet.exists()
+    fence_marker = _fence_id(caddy.config)
+    assert fence_marker is not None and _same_ignoring_fence(caddy.config, running)
+    assert len(caddy.held) == 1
+
+    if deliver_before_rollback:
+        assert caddy.deliver(caddy.held[0]).status_code == 412
+
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    # Rollback must carry the fence marker forward rather than reopening the pre-fence Etag.
+    assert _fence_id(caddy.config) == fence_marker and _same_ignoring_fence(caddy.config, running)
+    assert not snippet.exists()
+
+    if not deliver_before_rollback:
+        assert caddy.deliver(caddy.held[0]).status_code == 412
+        assert _same_ignoring_fence(caddy.config, running)
+
+
+@POSIX_ONLY
+async def test_stray_delivered_between_recovery_read_and_fence_triggers_412_retry_and_restores(
+    tmp_path: Path,
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    caddy.hold_writes = 1
+    driver = CaddyDriver()
+    delivered = False
+
+    def deliver_stray_before_fence(_request: httpx.Request) -> None:
+        nonlocal delivered
+        if caddy.held and not delivered:
+            delivered = True
+            caddy.before_write = None
+            assert caddy.deliver(caddy.held[0]).status_code == 200
+
+    caddy.before_write = deliver_stray_before_fence
+    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert delivered and caddy.config == running and not snippet.exists()
+    assert driver.holds_rollback(_step())
+
+
+@POSIX_ONLY
+async def test_failed_fence_keeps_record_so_later_rollback_restores_stray_that_landed_after_recovery(
+    tmp_path: Path,
+) -> None:
+    """Issue #25 done-when #3: cut-off apply keeps its record; later rollback loads prior config after late stray."""
+    snippet, _caddyfile, graph = _host(tmp_path)
+    snippet.parent.mkdir(parents=True, exist_ok=True)
+    snippet.write_text(_OLD_SNIPPET, encoding="utf-8")
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    driver = CaddyDriver()
+
+    with pytest.raises(DriverRecoveryError, match="HTTP 500"):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+
+    assert driver.holds_rollback(_step()) and snippet.read_text(encoding="utf-8") == _OLD_SNIPPET
+    assert caddy.config == running
+
+    # Caddy recovers and the delayed stray POST /config/ finally arrives with the old Etag.
+    caddy.write_status = 200
+    assert caddy.deliver(caddy.held[0]).status_code == 200
+    assert route_markers(caddy.config) == {"http-fleet-box", "http-vault"}
+
+    # Later rollback_step uses the kept record to restore the previous running config and snippet.
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert caddy.config == running and snippet.read_text(encoding="utf-8") == _OLD_SNIPPET
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("stray_races_rollback", [False, True], ids=["stray-after-rb", "stray-races-rb-412"])
+async def test_rollback_after_failed_fence_fences_still_held_stray_or_retries_on_412(
+    tmp_path: Path, stray_races_rollback: bool
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    driver = CaddyDriver()
+
+    with pytest.raises(DriverRecoveryError, match="HTTP 500"):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step()) and caddy.config == running
+
+    caddy.write_status = 200
+    race_fired = False
+    if stray_races_rollback:
+
+        def land_stray_before_rb_fence(_request: httpx.Request) -> None:
+            nonlocal race_fired
+            race_fired = True
+            caddy.before_write = None
+            assert caddy.deliver(caddy.held[0]).status_code == 200
+
+        caddy.before_write = land_stray_before_rb_fence
+
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert _same_ignoring_fence(caddy.config, running) and not snippet.exists()
+    if stray_races_rollback:
+        assert race_fired
+    else:
+        assert _fence_id(caddy.config) is not None
+        assert caddy.deliver(caddy.held[0]).status_code == 412
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("stray_landed", [False, True], ids=["stray-held-refuses", "stray-landed-restores"])
+async def test_operator_root_id_is_never_overwritten_and_preserved_on_restore(
+    tmp_path: Path, stray_landed: bool
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    caddy.config = {"@id": "operator-root", "apps": {"http": {"servers": {"booted": {"listen": [":443"]}}}}}
+    running = copy.deepcopy(caddy.config)
+    assert not _same_ignoring_fence(running, {"apps": {"http": {"servers": {"booted": {"listen": [":443"]}}}}})
+    caddy.hold_writes = 1
+    driver = CaddyDriver()
+
+    with pytest.raises(DriverRecoveryError, match="already has an @id homelab-fleet did not set"):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step()) and caddy.config == running
+
+    if stray_landed:
+        assert caddy.deliver(caddy.held[0]).status_code == 200
+        outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+        assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+        assert caddy.config == running and not snippet.exists()
+    else:
+        # While the stray is still armed and cannot be fenced, rollback must refuse rather than falsely succeed.
+        with pytest.raises(DriverError, match="already has an @id homelab-fleet did not set"):
+            await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+        assert driver.holds_rollback(_step()) and caddy.config == running
+
+
+async def test_null_running_config_fences_cleanly_and_never_equates_third_party_empty_dict() -> None:
+    graph = _admin_graph()
+    caddy = _FakeCaddyHost()
+    caddy.config = None
+    caddy.hold_writes = 1
+    driver = CaddyDriver()
+
+    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert not isinstance(failed.value, DriverRecoveryError) and driver.holds_rollback(_step())
+    marker = _fence_id(caddy.config)
+    assert marker is not None and marker.startswith("homelab-fleet-fence-null-")
+    assert _same_ignoring_fence(caddy.config, None)
+    assert not _same_ignoring_fence({}, None)
+    assert caddy.deliver(caddy.held[0]).status_code == 412
+
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and _fence_id(caddy.config) == marker
+    assert caddy.deliver(caddy.held[0]).status_code == 412
+
+
+@POSIX_ONLY
+async def test_repeated_cut_offs_rotate_fence_nonce_and_next_apply_drops_marker_and_reports_load(
+    tmp_path: Path,
+) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.apply_step(_step("s1"), graph, graph, caddy.context())
+    first_fence = _fence_id(caddy.config)
+    assert first_fence is not None
+
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.apply_step(_step("s2"), graph, graph, caddy.context())
+    second_fence = _fence_id(caddy.config)
+    assert second_fence is not None and second_fence != first_fence
+    assert _same_ignoring_fence(caddy.config, running)
+    # Rolling back s2 keeps the newer fence nonce (never reopening first_fence's Etag).
+    rb2 = await driver.rollback_step(_step("s2"), _NO_SNAPSHOT, graph, caddy.context())
+    assert rb2.status == "rolled_back" and not driver.holds_rollback(_step("s2"))
+    assert _fence_id(caddy.config) == second_fence and _same_ignoring_fence(caddy.config, running)
+    assert caddy.deliver(caddy.held[0]).status_code == 412
+    assert caddy.deliver(caddy.held[1]).status_code == 412
+
+    # Next successful snippet apply clears the fence marker and reports `caddy:load`.
+    applied = await driver.apply_step(_step("s3"), graph, graph, caddy.context())
+    assert applied.status == "ok" and "caddy:load" in applied.changes
+    assert _fence_id(caddy.config) is None and snippet.exists()
+
+
+async def test_admin_api_cut_off_fence_rollback_and_marker_cleanup() -> None:
+    graph = _admin_graph()
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    driver = CaddyDriver()
+
+    # Cut-off apply fences `{}` and keeps the record; rollback keeps the fence so stray stays blocked.
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.apply_step(_step("a1"), graph, graph, caddy.context())
+    marker = _fence_id(caddy.config)
+    assert marker is not None and driver.holds_rollback(_step("a1"))
+    outcome = await driver.rollback_step(_step("a1"), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and _fence_id(caddy.config) == marker
+    assert caddy.deliver(caddy.held[0]).status_code == 412
+
+    # Next successful admin_api apply strips the leftover fence marker.
+    ok = await driver.apply_step(_step("a2"), graph, graph, caddy.context())
+    assert ok.status == "ok" and _fence_id(caddy.config) is None
+
+    # Interrupted admin_api rollback: held rollback load fences installed config and keeps record for retry.
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.rollback_step(_step("a2"), _NO_SNAPSHOT, graph, caddy.context())
+    rb_fence = _fence_id(caddy.config)
+    assert driver.holds_rollback(_step("a2")) and rb_fence is not None
+    assert caddy.deliver(caddy.held[-1]).status_code == 412
+    retried = await driver.rollback_step(_step("a2"), _NO_SNAPSHOT, graph, caddy.context())
+    assert retried.status == "rolled_back" and not driver.holds_rollback(_step("a2"))
+    assert partition_caddy_config(caddy.config)[0] == {} and _fence_id(caddy.config) == rb_fence
+
+    # Third-party edit to a managed server is refused by _rollback_admin rather than clobbered.
+    await driver.apply_step(_step("a3"), graph, graph, caddy.context())
+    caddy.config = {"apps": {"http": {"servers": {"homelab_fleet_https": {"listen": [":443"], "routes": []}}}}}
+    with pytest.raises(DriverError, match="changed after homelab-fleet's load"):
+        await driver.rollback_step(_step("a3"), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step("a3"))
+
+
+async def test_admin_api_cut_off_rollback_that_landed_succeeds_and_drops_record() -> None:
+    graph = _admin_graph()
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    driver = CaddyDriver()
+    await driver.apply_step(_step("a-land"), graph, graph, caddy.context())
+
+    def drop_after_load(request: httpx.Request) -> None:
+        caddy.on_write = None
+        raise httpx.ReadTimeout("answer lost", request=request)
+
+    caddy.on_write = drop_after_load
+    outcome = await driver.rollback_step(_step("a-land"), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step("a-land"))
+    assert caddy.config == {"apps": {"http": {"servers": {}}}}
+
+
+@POSIX_ONLY
+async def test_interrupted_snippet_rollback_fences_stray_and_retry_succeeds(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    installed = copy.deepcopy(caddy.config)
+    written = snippet.read_text()
+
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step()) and snippet.read_text() == written
+    assert _same_ignoring_fence(caddy.config, installed) and _fence_id(caddy.config) is not None
+    assert caddy.deliver(caddy.held[0]).status_code == 412
+
+    retried = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert retried.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert _same_ignoring_fence(caddy.config, running) and not snippet.exists()
+
+
+@POSIX_ONLY
+async def test_fence_load_cut_off_and_repeated_412_exhaustion_keep_record_as_recovery_error(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+
+    # Both the apply POST and its recovery fence POST time out -> DriverRecoveryError, record kept with needs_fence.
+    caddy.hold_writes = 2
+    with pytest.raises(DriverRecoveryError, match="request held in flight"):
+        await driver.apply_step(_step("f-timeout"), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step("f-timeout")) and not snippet.exists()
+
+    # Repeated 412s across all settle rounds exhaust the loop cleanly.
+    caddy3 = _FakeCaddyHost()
+    caddy3.hold_writes = 1
+    base_cfg = copy.deepcopy(caddy3.config)
+
+    def flip_etag_on_write(request: httpx.Request) -> None:
+        if caddy3.held:
+            assert isinstance(caddy3.config, dict)
+            caddy3.config = {**caddy3.config, "@id": "homelab-fleet-fence-race"}
+
+    def restore_base_on_read(_request: httpx.Request) -> None:
+        if caddy3.held:
+            caddy3.config = copy.deepcopy(base_cfg)
+
+    caddy3.before_write = flip_etag_on_write
+    caddy3.on_read = restore_base_on_read
+    with pytest.raises(DriverRecoveryError, match="kept changing"):
+        await driver.apply_step(_step("f-412"), graph, graph, caddy3.context())
+    assert driver.holds_rollback(_step("f-412"))
+
+
+@POSIX_ONLY
+async def test_stale_record_cleared_before_first_await_and_never_sent_or_refused_drops_record(
+    tmp_path: Path,
+) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+
+    # Seed a retained record from an earlier failed rollback.
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    caddy.write_status = 500
+    with pytest.raises(DriverError):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+    # Synchronous host-identity validation failure on a new apply of the same step_id clears the stale record.
+    with pytest.raises(DriverError, match="remote host"):
+        await driver.apply_step(_step(), graph, graph, caddy.context(local="other-host"))
+    assert not driver.holds_rollback(_step())
+
+    # Refused load (Caddy 500) drops the record.
+    caddy.write_status = 500
+    with pytest.raises(DriverError, match="HTTP 500"):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert not driver.holds_rollback(_step())
+
+    # Never-sent ConnectError drops the record and skips recovery GET even when Caddy is completely unreachable.
+    caddy.write_status = 200
+    down = False
+
+    def drop_connect(request: httpx.Request) -> None:
+        nonlocal down
+        down = True
+        raise httpx.ConnectError("caddy down", request=request)
+
+    def fail_if_read(request: httpx.Request) -> None:
+        if down:
+            raise httpx.ConnectError("still down", request=request)
+
+    caddy.before_write = drop_connect
+    caddy.on_read = fail_if_read
+    with pytest.raises(DriverError, match="ConnectError") as failed:
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert not isinstance(failed.value, DriverRecoveryError) and not driver.holds_rollback(_step())
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("fence_fails", [False, True], ids=["fence-ok", "fence-500"])
+async def test_finish_does_not_busy_spin_under_anyio_cancel_scope_during_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fence_fails: bool
+) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    fence_entered = asyncio.Event()
+    fence_gate = asyncio.Event()
+    wait_calls = 0
+    real_wait = asyncio.wait
+
+    async def counting_wait(*args: Any, **kwargs: Any) -> Any:
+        nonlocal wait_calls
+        wait_calls += 1
+        return await real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", counting_wait)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/config/" and caddy.held:
+            fence_entered.set()
+            await fence_gate.wait()
+            if fence_fails:
+                return httpx.Response(500, json={"error": "fence failed"})
+        return caddy.routed(request)
+
+    caddy.hold_writes = 1
+    ctx = caddy.context()
+    transport = httpx.MockTransport(handler)
+    ctx.http_client_factory = lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+    driver = CaddyDriver()
+
+    async def releaser() -> None:
+        await fence_entered.wait()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        fence_gate.set()
+
+    rel = asyncio.create_task(releaser())
+    raised_recovery: DriverRecoveryError | None = None
+    async with anyio.create_task_group() as tg:
+
+        async def run_apply() -> None:
+            nonlocal raised_recovery
+            try:
+                await driver.apply_step(_step(), graph, graph, ctx)
+            except DriverRecoveryError as err:
+                raised_recovery = err
+
+        tg.start_soon(run_apply)
+        await fence_entered.wait()
+        tg.cancel_scope.cancel()
+    await rel
+
+    assert wait_calls == 1
+    if fence_fails:
+        assert raised_recovery is not None and "HTTP 500" in str(raised_recovery)
+    else:
+        assert raised_recovery is None
+        assert _fence_id(caddy.config) is not None and _same_ignoring_fence(caddy.config, running)
+
+
+@POSIX_ONLY
+async def test_live_planner_cancelling_caddy_apply_rolls_back_in_flight_and_prior_step_and_fences_stray(
+    tmp_path: Path,
+) -> None:
+    """End-to-end #25 integration: planner + real CaddyDriver cancelled while POST /config/ is held."""
+    snippet, caddyfile, _graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    post_entered = asyncio.Event()
+    post_gate = asyncio.Event()
+    app_rolled_back: list[str] = []
+
+    class _AppStub:
+        node_kinds: tuple[NodeKind, ...] = ("app_service",)
+        supports_apply = True
+
+        async def observe(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> Any:
+            raise DriverError("unused")
+
+        async def snapshot(self, node: FleetNode, _graph: TopologyGraph, _ctx: DriverContext) -> ApplySnapshot:
+            return ApplySnapshot(node_id=node.id, driver_kind="app_service")
+
+        async def apply_step(
+            self, step: PlanStep, _before: TopologyGraph, _after: TopologyGraph, _ctx: DriverContext
+        ) -> StepOutcome:
+            return StepOutcome(step_id=step.step_id, node_id=step.node_id, status="ok", detail="applied")
+
+        async def rollback_step(
+            self, step: PlanStep, snapshot: ApplySnapshot, _before: TopologyGraph, _ctx: DriverContext
+        ) -> StepOutcome:
+            app_rolled_back.append(snapshot.node_id)
+            return StepOutcome(step_id=step.step_id, node_id=snapshot.node_id, status="rolled_back", detail="restored")
+
+    async def holding_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/config/" and not caddy.held:
+            caddy.held.append(request)
+            post_entered.set()
+            await post_gate.wait()
+        return caddy.routed(request)
+
+    ctx = caddy.context()
+    transport = httpx.MockTransport(holding_handler)
+    ctx.http_client_factory = lambda timeout_s, _verify: httpx.AsyncClient(transport=transport, timeout=timeout_s)
+    driver = CaddyDriver()
+    rt = build_runtime(
+        DataPaths(tmp_path / "data"),
+        driver_registry=LiveDriverRegistry((_AppStub(), driver)),
+        driver_context=ctx,
+    )
+    await rt.start()
+    try:
+        topo, planner, inv = rt.services["topology"], rt.services["planner"], rt.services["inventory"]
+        assert isinstance(topo, TopologyService) and isinstance(planner, PlannerService)
+        assert isinstance(inv, InventoryService)
+        await inv.update_config(InventoryConfig(local_host_node_id="brain-1"))
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+
+        await topo.create_draft(CreateDraftInput(draft_id="cancel-caddy", title="Cancel Caddy"))
+        app_node = topo.committed.node_map()["forge-dashboard-app"]
+        assert isinstance(app_node.config, AppServiceConfig)
+        await topo.upsert_node(
+            UpsertNodeInput(
+                draft_id="cancel-caddy",
+                node=app_node.model_copy(update={"config": app_node.config.model_copy(update={"enabled": False})}),
+            )
+        )
+        await topo.upsert_node(UpsertNodeInput(draft_id="cancel-caddy", node=_snippet_node(snippet, caddyfile)))
+        await topo.upsert_edge(UpsertEdgeInput(draft_id="cancel-caddy", edge=_box_edge()))
+        plan = await planner.simulate(SimulateInput(draft_id="cancel-caddy"))
+        assert not plan.blocked, plan.diagnostics
+        receipt = await planner.mint_approval(
+            MintApprovalInput(draft_id="cancel-caddy", expected_topology_hash=plan.topology_hash)
+        )
+        apply_input = ApplyPlanInput(
+            draft_id="cancel-caddy", expected_topology_hash=plan.topology_hash, approval_token=receipt.approval_token
+        )
+
+        task = asyncio.create_task(planner.apply(apply_input))
+        await post_entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        caddy_step = next(s for phase in plan.phases for s in phase.steps if s.node_id == "caddy-1")
+        assert app_rolled_back == ["forge-dashboard-app"]
+        assert not driver.holds_rollback(caddy_step)
+        assert not snippet.exists()
+        assert _fence_id(caddy.config) is not None and _same_ignoring_fence(caddy.config, running)
+        assert planner.state.active_run is None
+        run = planner.state.recent_runs[-1]
+        assert run.status == "rolled_back"
+        assert [r.node_id for r in run.step_results if r.status == "rolled_back"] == ["caddy-1", "forge-dashboard-app"]
+        # Delivering the held stray POST /config/ after cancellation gets 412.
+        assert caddy.deliver(caddy.held[0]).status_code == 412
+    finally:
+        await rt.stop()
+
+
+def test_fence_helpers_reject_non_object_and_preserve_existing_root_id() -> None:
+    with pytest.raises(DriverError, match="expected a JSON object or null"):
+        _fenced([1, 2])
+    # Re-fencing a null-fenced singleton preserves the null-fence prefix with a rotated nonce.
+    first_null = _fenced(None)
+    second_null = _fenced(first_null)
+    assert first_null["@id"] != second_null["@id"]
+    assert isinstance(second_null["@id"], str) and second_null["@id"].startswith("homelab-fleet-fence-null-")
+    # _carry_fence preserves operator @id, replaces old homelab-fleet fences, and distinguishes {} from None.
+    assert _carry_fence({"@id": "op-root", "a": 1}, {"@id": "homelab-fleet-fence-abc"}) == {"@id": "op-root", "a": 1}
+    assert _carry_fence([1], {"@id": "homelab-fleet-fence-abc"}) == [1]
+    assert _carry_fence({"@id": "homelab-fleet-fence-old", "a": 1}, {"@id": "homelab-fleet-fence-new"}) == {
+        "@id": "homelab-fleet-fence-new",
+        "a": 1,
+    }
+    upgraded_null = _carry_fence(None, {"@id": "homelab-fleet-fence-abc"})
+    assert isinstance(upgraded_null, dict) and _strip_fence(upgraded_null) is None
+    assert str(upgraded_null["@id"]).startswith("homelab-fleet-fence-null-")
+    carried_empty = _carry_fence({}, {"@id": "homelab-fleet-fence-null-aaaa1111"})
+    assert isinstance(carried_empty, dict) and _strip_fence(carried_empty) == {}
+    assert str(carried_empty["@id"]).startswith("homelab-fleet-fence-")
+    assert not str(carried_empty["@id"]).startswith("homelab-fleet-fence-null-")
+
+
+@POSIX_ONLY
+async def test_cut_off_rollback_fence_racing_held_stray_keeps_record_and_retries(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    running = copy.deepcopy(caddy.config)
+    driver = CaddyDriver()
+
+    # Apply cut off, apply fence fails -> needs_fence=True, stray held.
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step()) and len(caddy.held) == 1
+    stray = caddy.held.pop(0)
+
+    # Rollback tries to fence `running`, is cut off, and the held stray lands before settlement reads Caddy.
+    caddy.write_status = 200
+    cut = False
+
+    def cut_rollback_and_land_stray(request: httpx.Request) -> None:
+        nonlocal cut
+        if not cut:
+            cut = True
+            assert caddy.deliver(stray).status_code == 200
+            raise httpx.ReadTimeout("cut off during rollback fence", request=request)
+
+    caddy.before_write = cut_rollback_and_land_stray
+    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert not isinstance(failed.value, DriverRecoveryError)
+    assert driver.holds_rollback(_step())
+    assert snippet.exists() and "vault.box" in snippet.read_text(encoding="utf-8")
+
+    # Retrying rollback now sees the landed apply and restores the prior config + files.
+    caddy.before_write = None
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert not snippet.exists() and caddy.config == running
+
+
+@POSIX_ONLY
+async def test_snippet_rollback_412_exhaustion_fails_and_keeps_record(tmp_path: Path) -> None:
+    _snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+    caddy.write_status = 412
+    with pytest.raises(DriverError, match="kept changing"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+
+async def test_admin_api_apply_never_sent_and_rollback_fence_412_and_errors() -> None:
+    graph = _admin_graph()
+    driver = CaddyDriver()
+
+    # 1. Never-sent ConnectError on admin_api apply drops the record and skips recovery GET.
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    down = False
+
+    def drop_connect(request: httpx.Request) -> None:
+        nonlocal down
+        down = True
+        raise httpx.ConnectError("caddy down", request=request)
+
+    def fail_if_read(request: httpx.Request) -> None:
+        if down:
+            raise httpx.ConnectError("still down", request=request)
+
+    caddy.before_write = drop_connect
+    caddy.on_read = fail_if_read
+    with pytest.raises(DriverError, match="ConnectError") as failed:
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert not isinstance(failed.value, DriverRecoveryError) and not driver.holds_rollback(_step())
+
+    # 2. admin_api apply cut off + fence fails (needs_fence=True): rollback fences running and blocks stray.
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    running = copy.deepcopy(caddy.config)
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step()) and len(caddy.held) == 1
+
+    caddy.write_status = 200
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert _fence_id(caddy.config) is not None and _same_ignoring_fence(caddy.config, running)
+    assert caddy.deliver(caddy.held[0]).status_code == 412
+
+    # 3. admin_api rollback (needs_fence=True) retries 412 when stray lands mid-rollback and fails on 412 exhaustion.
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    stray = caddy.held.pop(0)
+
+    caddy.write_status = 412
+    with pytest.raises(DriverError, match="kept changing"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+    caddy.write_status = 200
+    delivered = False
+
+    def race_stray(request: httpx.Request) -> None:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            assert caddy.deliver(stray).status_code == 200
+
+    caddy.before_write = race_stray
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert caddy.config == {"apps": {"http": {"servers": {}}}}
+
+    # 4. Settled admin_api rollback errors: 412 (no retry), 500 refusal, ConnectError, and cut-off recovery failure.
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+
+    caddy.write_status = 412
+    with pytest.raises(DriverError, match="HTTP 412"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+    caddy.write_status = 500
+    with pytest.raises(DriverError, match="HTTP 500"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+    caddy.write_status = 200
+    caddy.before_write = lambda req: (_ for _ in ()).throw(httpx.ConnectError("down", request=req))
+    with pytest.raises(DriverError, match="ConnectError") as conn_err:
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert not isinstance(conn_err.value, DriverRecoveryError) and driver.holds_rollback(_step())
+
+    # Cut-off rollback whose recovery fails raises DriverRecoveryError and keeps the record.
+    caddy.before_write = None
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError, match="could not settle Caddy rollback"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+
+
+@pytest.mark.parametrize("initial", [{}, None], ids=["empty-dict", "null-config"])
+async def test_admin_api_repeated_cut_off_rollback_preserves_newer_fence_and_prior_fence_on_rollback(
+    initial: JsonValue,
+) -> None:
+    graph = _admin_graph()
+    driver = CaddyDriver()
+    caddy = _FakeCaddyHost()
+    caddy.config = copy.deepcopy(initial)
+
+    # First cut-off fences initial config -> fence_1.
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.apply_step(_step("r1"), graph, graph, caddy.context())
+    fence_1 = _fence_id(caddy.config)
+    assert fence_1 is not None
+    stray_1 = caddy.held.pop(0)
+
+    # Second cut-off over fence_1 rotates to fence_2; rollback_step MUST keep fence_2 so stray_2 stays blocked.
+    caddy.hold_writes = 1
+    with pytest.raises(DriverError, match="ReadTimeout"):
+        await driver.apply_step(_step("r2"), graph, graph, caddy.context())
+    fence_2 = _fence_id(caddy.config)
+    assert fence_2 is not None and fence_2 != fence_1
+    stray_2 = caddy.held.pop(0)
+
+    rb2 = await driver.rollback_step(_step("r2"), _NO_SNAPSHOT, graph, caddy.context())
+    assert rb2.status == "rolled_back" and not driver.holds_rollback(_step("r2"))
+    assert _fence_id(caddy.config) == fence_2
+    assert caddy.deliver(stray_1).status_code == 412 and caddy.deliver(stray_2).status_code == 412
+
+    # Next successful apply strips fence_2, then rolling it back re-carries fence_2 so stray_1/stray_2 stay blocked.
+    ok = await driver.apply_step(_step("r3"), graph, graph, caddy.context())
+    assert ok.status == "ok" and _fence_id(caddy.config) is None
+    rb3 = await driver.rollback_step(_step("r3"), _NO_SNAPSHOT, graph, caddy.context())
+    assert rb3.status == "rolled_back" and not driver.holds_rollback(_step("r3"))
+    assert _fence_id(caddy.config) == fence_2
+    assert caddy.deliver(stray_1).status_code == 412 and caddy.deliver(stray_2).status_code == 412
+
+
+async def test_admin_api_cut_off_rollback_fence_racing_held_stray_keeps_record_and_retries() -> None:
+    graph = _admin_graph()
+    driver = CaddyDriver()
+    caddy = _FakeCaddyHost()
+    caddy.config = {}
+
+    # Apply cut off, apply fence fails -> needs_fence=True, stray held.
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError):
+        await driver.apply_step(_step(), graph, graph, caddy.context())
+    assert driver.holds_rollback(_step()) and len(caddy.held) == 1
+    stray = caddy.held.pop(0)
+
+    # Rollback tries to fence `{}`, is cut off, and held stray lands before _settle_admin_rollback reads Caddy.
+    caddy.write_status = 200
+    cut = False
+
+    def cut_and_land_stray(request: httpx.Request) -> None:
+        nonlocal cut
+        if not cut:
+            cut = True
+            assert caddy.deliver(stray).status_code == 200
+            raise httpx.ReadTimeout("cut off during admin rollback fence", request=request)
+
+    caddy.before_write = cut_and_land_stray
+    with pytest.raises(DriverError, match="ReadTimeout") as failed:
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert not isinstance(failed.value, DriverRecoveryError) and driver.holds_rollback(_step())
+
+    # Retry now restores prior managed servers and drops the record.
+    caddy.before_write = None
+    outcome = await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert outcome.status == "rolled_back" and not driver.holds_rollback(_step())
+    assert partition_caddy_config(caddy.config)[0] == {}
+
+
+@POSIX_ONLY
+async def test_snippet_cut_off_rollback_recovery_failure_raises_recovery_error_and_keeps_record(tmp_path: Path) -> None:
+    snippet, _caddyfile, graph = _host(tmp_path)
+    caddy = _FakeCaddyHost()
+    driver = CaddyDriver()
+    await driver.apply_step(_step(), graph, graph, caddy.context())
+    written = snippet.read_text(encoding="utf-8")
+
+    caddy.hold_writes = 1
+    caddy.write_status = 500
+    with pytest.raises(DriverRecoveryError, match="could not read which config Caddy runs"):
+        await driver.rollback_step(_step(), _NO_SNAPSHOT, graph, caddy.context())
+    assert driver.holds_rollback(_step())
+    assert snippet.read_text(encoding="utf-8") == written
+
+
+@REAL_CADDY
+async def test_real_caddy_root_id_fence_changes_etag_blocks_stale_if_match_and_keeps_serving(
+    real_caddy: _RealCaddy, tmp_path: Path
+) -> None:
+    """Confirm against a real loopback Caddy binary that root `@id` changes Etag, blocks stale If-Match, and serves."""
+    upstream = _LoopbackServer()
+    try:
+        _snippet, caddyfile, graph = _host(tmp_path / "host", real=real_caddy, upstream_port=upstream.port)
+        real_caddy.start(caddyfile)
+        driver = CaddyDriver()
+        await driver.apply_step(_step(), default_topology(), graph, real_caddy.context())
+
+        before_served = httpx.get(f"http://127.0.0.1:{real_caddy.http_port}/", headers={"Host": "vault.box"})
+        assert before_served.status_code == 200 and before_served.text == "ok" and len(upstream.seen) == 1
+
+        async with httpx.AsyncClient(timeout=5) as client:
+            before_resp = await client.get(f"{real_caddy.base}/config/")
+            before_resp.raise_for_status()
+            old_etag = before_resp.headers["Etag"]
+            before_doc = before_resp.json()
+            assert isinstance(before_doc, dict)
+
+            fenced = {**before_doc, "@id": "homelab-fleet-fence-realtest1"}
+            fence_resp = await client.post(
+                f"{real_caddy.base}/config/",
+                content=json.dumps(fenced),
+                headers={"Content-Type": "application/json", "If-Match": old_etag},
+            )
+            assert fence_resp.status_code == 200
+
+            after_resp = await client.get(f"{real_caddy.base}/config/")
+            after_resp.raise_for_status()
+            assert after_resp.headers["Etag"] != old_etag
+            assert after_resp.json().get("@id") == "homelab-fleet-fence-realtest1"
+
+            stale_resp = await client.post(
+                f"{real_caddy.base}/config/",
+                content=json.dumps(before_doc),
+                headers={"Content-Type": "application/json", "If-Match": old_etag},
+            )
+            assert stale_resp.status_code == 412
+
+        after_served = httpx.get(f"http://127.0.0.1:{real_caddy.http_port}/", headers={"Host": "vault.box"})
+        assert after_served.status_code == 200 and after_served.text == "ok" and len(upstream.seen) == 2
+    finally:
+        upstream.shutdown()
+        upstream.server_close()

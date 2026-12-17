@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import secrets
 import time
 from collections.abc import Coroutine, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import yaml
 from pydantic import JsonValue
@@ -324,7 +326,7 @@ async def _write_caddy_config(client: httpx.AsyncClient, base: str, doc: JsonVal
         headers={"Content-Type": "application/json", "If-Match": etag},
     )
     if resp.status_code == 412:
-        raise DriverError("Caddy config changed during the write (HTTP 412); re-run the plan", retryable=True)
+        raise _PreconditionFailed("Caddy config changed during the write (HTTP 412); re-run the plan", retryable=True)
     if resp.status_code in _GATEWAY_STATUSES:
         # A proxy answered, not Caddy, which may have loaded the config anyway: as uncertain as a cut-off request.
         raise httpx.HTTPStatusError(
@@ -335,27 +337,141 @@ async def _write_caddy_config(client: httpx.AsyncClient, base: str, doc: JsonVal
         raise DriverError(f"Caddy POST /config/ failed (HTTP {resp.status_code}): {detail}")
 
 
+class _PreconditionFailed(DriverError):
+    """Caddy answered 412: its config changed since the read whose `Etag` guarded the write, which it refused."""
+
+
+# Root `@id` prefixes homelab-fleet sets to change Caddy's `Etag` without changing what Caddy serves (see `_fenced`).
+_FENCE_PREFIX = "homelab-fleet-fence-"
+# Distinct prefix when fencing Caddy's empty (`null`) config so `_strip_fence` never conflates `{}` with `None`.
+_NULL_FENCE_PREFIX = "homelab-fleet-fence-null-"
+# Errors raised before any request bytes left the client: Caddy never saw the write, so nothing can arrive late.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+# Bounded retries for read + guarded write when a late stray write triggers HTTP 412 mid-settle or mid-rollback.
+_SETTLE_ROUNDS = 3
+
+
+def _fence_id(doc: JsonValue) -> str | None:
+    marker = doc.get("@id") if isinstance(doc, dict) else None
+    return marker if isinstance(marker, str) and marker.startswith(_FENCE_PREFIX) else None
+
+
+def _strip_fence(doc: JsonValue) -> JsonValue:
+    """Return `doc` without homelab-fleet's root fence `@id`; leaves user `@id`s and empty `{}` intact."""
+    if not isinstance(doc, dict):
+        return doc
+    marker = _fence_id(doc)
+    if marker is None:
+        return doc
+    if marker.startswith(_NULL_FENCE_PREFIX) and len(doc) == 1:
+        return None
+    return {key: value for key, value in doc.items() if key != "@id"}
+
+
 def _same_config(left: JsonValue, right: JsonValue) -> bool:
-    """Type-sensitive JSON equality: Python's `==` takes `1` for `true`, Caddy does not."""
+    """Exact type-sensitive JSON equality: Python's `==` takes `1` for `true`, Caddy does not."""
     return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _same_ignoring_fence(left: JsonValue, right: JsonValue) -> bool:
+    """Type-sensitive JSON equality ignoring homelab-fleet's root fence `@id` marker."""
+    return _same_config(_strip_fence(left), _strip_fence(right))
+
+
+def _fenced(doc: JsonValue) -> dict[str, JsonValue]:
+    """Return `doc` with a fresh root fence `@id`, changing Caddy's `Etag` so a stray `If-Match` request gets 412.
+
+    Caddy hashes the raw config it was given (`@id` included) for its `Etag` and strips `@id` before running it.
+    A guarded load still in flight carries the old `Etag`, so once the fence loads, Caddy refuses it with 412.
+
+    Raises:
+        DriverError: `doc` is not a JSON object/`null`, or its root already carries an `@id` homelab-fleet did not set.
+    """
+    if doc is None:
+        return {"@id": f"{_NULL_FENCE_PREFIX}{secrets.token_hex(8)}"}
+    if not isinstance(doc, dict):
+        raise DriverError("cannot fence Caddy's config: expected a JSON object or null")
+    existing = _fence_id(doc)
+    if "@id" in doc and existing is None:
+        raise DriverError("cannot fence Caddy's config: its root already has an @id homelab-fleet did not set")
+    prefix = (
+        _NULL_FENCE_PREFIX
+        if (existing is not None and existing.startswith(_NULL_FENCE_PREFIX) and len(doc) == 1)
+        else _FENCE_PREFIX
+    )
+    return {**doc, "@id": f"{prefix}{secrets.token_hex(8)}"}
+
+
+def _carry_fence(target: JsonValue, live: JsonValue) -> JsonValue:
+    """Attach `live`'s fence marker to `target` so restoring `target` never reopens an older pre-fence `Etag`."""
+    marker = _fence_id(live)
+    if marker is None:
+        return target
+    stripped = _strip_fence(target)
+    if stripped is None:
+        return {
+            "@id": marker if marker.startswith(_NULL_FENCE_PREFIX) else f"{_NULL_FENCE_PREFIX}{secrets.token_hex(8)}"
+        }
+    if isinstance(stripped, dict) and "@id" not in stripped:
+        if not stripped and marker.startswith(_NULL_FENCE_PREFIX):
+            return {"@id": f"{_FENCE_PREFIX}{secrets.token_hex(8)}"}
+        return {**stripped, "@id": marker}
+    return target
 
 
 def _admin_settings(doc: JsonValue) -> JsonValue:
     return doc.get("admin") if isinstance(doc, dict) else None
 
 
-async def _put_back_running(client: httpx.AsyncClient, base: str, running: JsonValue, installed: JsonValue) -> None:
-    """Load `running` back if Caddy runs `installed`; refuse to overwrite any third config someone else loaded.
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
+async def _settle_cut_off_load(
+    client: httpx.AsyncClient,
+    base: str,
+    before: JsonValue,
+    after: JsonValue,
+    *,
+    undo: bool,
+    known_stray: JsonValue | _Unset = _UNSET,
+) -> JsonValue:
+    """After a guarded load of `after` over `before` was cut off post-send, ensure it cannot land later.
+
+    Uses exact `_same_config` to distinguish `before` from `after` (even when only a fence marker differs). When
+    Caddy still runs `before` (same `Etag` the stray carries), loads `_fenced(live)` so the stray gets 412; if that
+    load itself gets 412, re-reads in a bounded loop to handle the stray landing in between. When `known_stray` is
+    supplied (a cut-off rollback fence racing a held apply), seeing `known_stray` returns it so the caller treats
+    the rollback as not yet restored rather than misclassifying its own apply as a third-party edit.
+
+    Returns:
+        The config Caddy runs afterwards.
 
     Raises:
-        DriverError: Caddy runs a config this apply did not load, or the read or load failed.
+        DriverError: Caddy runs a third config, the config kept changing, fencing failed, or a read/load failed.
+        httpx.HTTPError: A read or load was cut off.
     """
-    live, etag = await _read_caddy_config(client, base)
-    if _same_config(live, running):
-        return
-    if not _same_config(live, installed):
-        raise _changed_since_load()
-    await _write_caddy_config(client, base, running, etag)
+    for _round in range(_SETTLE_ROUNDS):
+        live, etag = await _read_caddy_config(client, base)
+        if _same_config(live, after):
+            if not undo or _same_config(after, before):
+                return live
+            target: JsonValue = before
+        elif _same_config(live, before):
+            target = _fenced(live)
+        elif not isinstance(known_stray, _Unset) and _same_config(live, known_stray):
+            return live
+        else:
+            raise _changed_since_load()
+        try:
+            await _write_caddy_config(client, base, target, etag)
+        except _PreconditionFailed:
+            continue
+        return target
+    raise DriverError("Caddy's config kept changing while homelab-fleet settled a cut-off load; check it by hand")
 
 
 def _changed_since_load() -> DriverError:
@@ -367,37 +483,38 @@ def _changed_since_load() -> DriverError:
 
 async def _recover_cut_off_load(
     ctx: DriverContext, base: str, running: JsonValue, installed: JsonValue, error: BaseException
-) -> None:
-    """After a load cut off mid-request, make sure Caddy runs `running` again, on a client of its own.
+) -> JsonValue:
+    """After a load cut off mid-request, restore or fence `running` on a client of its own.
 
     Raises:
-        DriverRecoveryError: The previous config could not be confirmed or loaded back.
+        DriverRecoveryError: The previous config could not be confirmed, loaded back, or fenced.
     """
     try:
         async with ctx.http_client() as client:
-            await _put_back_running(client, base, running, installed)
+            return await _settle_cut_off_load(client, base, running, installed, undo=True)
     except (DriverError, httpx.HTTPError, ValueError) as recovery_error:
         raise DriverRecoveryError(f"{error}; restoring Caddy's previous config failed: {recovery_error}") from error
 
 
 async def _finish[T](recovery: Coroutine[Any, Any, T]) -> T:
-    """Await `recovery` to its end even if this task is cancelled meanwhile, so a failed recovery is never lost.
+    """Await `recovery` to its end even if cancelled (asyncio or AnyIO), without hiding recovery failures.
 
-    `asyncio.shield` alone would let the caller see only `CancelledError` while the recovery's error went unseen.
-    The cancellation is re-raised once the recovery succeeded; a recovery error takes its place.
+    `anyio.CancelScope(shield=True)` with `asyncio.wait` prevents busy-spinning under FastAPI/Starlette/MCP cancel
+    scopes while keeping `_finish`'s contract: any recovery error from `task.result()` takes precedence over
+    cancellation, and the caller's cancellation (args included) propagates once recovery succeeds.
     """
-    task = asyncio.ensure_future(recovery)
+    task = asyncio.create_task(recovery)
     cancellation: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            if task.cancelled():
-                raise
-            cancellation = error
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as error:
+                cancellation = error
     result = task.result()
     if cancellation is not None:
         raise cancellation
+    await anyio.lowlevel.checkpoint_if_cancelled()
     return result
 
 
@@ -456,9 +573,9 @@ def _match_files(live: JsonValue, change: _SnippetChange, error: BaseException) 
     Raises:
         DriverRecoveryError: Caddy runs a third config, or the files could not be put back.
     """
-    if not _same_config(live, change.running) and not _same_config(live, change.installed):
+    if not _same_ignoring_fence(live, change.running) and not _same_ignoring_fence(live, change.installed):
         raise DriverRecoveryError(f"{error}; {_changed_since_load()}") from error
-    restored = _same_config(live, change.running)
+    restored = _same_ignoring_fence(live, change.running)
     try:
         _restore_files(change, change.priors if restored else change.written)
     except DriverError as recovery_error:
@@ -466,22 +583,39 @@ def _match_files(live: JsonValue, change: _SnippetChange, error: BaseException) 
     return restored
 
 
-async def _match_files_to_running(ctx: DriverContext, change: _SnippetChange, error: BaseException) -> bool:
-    """After a rollback load was cut off, re-read Caddy and leave on disk the snippet files of the config it runs.
+async def _match_files_to_running(
+    ctx: DriverContext, change: _SnippetChange, before: JsonValue, after: JsonValue, error: BaseException
+) -> bool:
+    """After a rollback load of `after` over `before` was cut off, fence it and match files to what Caddy runs.
 
     Returns:
         Whether Caddy runs the config from before the apply, so the files are the previous ones too.
 
     Raises:
-        DriverRecoveryError: Caddy's config could not be read, it runs a third config, or the files could not be put
-            back.
+        DriverRecoveryError: Caddy's config could not be read or fenced, it runs a third config, or the files could
+            not be put back.
     """
+    known_stray: JsonValue | _Unset = change.installed if change.needs_fence else _UNSET
     try:
         async with ctx.http_client() as client:
-            live, _etag = await _read_caddy_config(client, change.base)
+            live = await _settle_cut_off_load(client, change.base, before, after, undo=False, known_stray=known_stray)
     except (DriverError, httpx.HTTPError, ValueError) as read_error:
+        if isinstance(read_error, DriverError) and "changed after homelab-fleet's load" in read_error.message:
+            raise DriverRecoveryError(f"{error}; {read_error}") from error
         raise DriverRecoveryError(f"{error}; could not read which config Caddy runs: {read_error}") from error
     return _match_files(live, change, error)
+
+
+async def _settle_admin_rollback(
+    ctx: DriverContext, change: _AdminChange, before: JsonValue, after: JsonValue, error: BaseException
+) -> JsonValue:
+    """After an admin_api rollback load of `after` over `before` was cut off, settle/fence on a fresh client."""
+    known_stray: JsonValue | _Unset = change.installed if change.needs_fence else _UNSET
+    try:
+        async with ctx.http_client() as client:
+            return await _settle_cut_off_load(client, change.base, before, after, undo=False, known_stray=known_stray)
+    except (DriverError, httpx.HTTPError, ValueError) as settle_error:
+        raise DriverRecoveryError(f"{error}; could not settle Caddy rollback: {settle_error}") from error
 
 
 def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str:
@@ -513,10 +647,14 @@ def render_authelia_access_control(node: FleetNode, graph: TopologyGraph) -> str
 
 @dataclass(frozen=True)
 class _AdminChange:
-    """The homelab-fleet servers an admin_api apply replaced, read by the same GET its guarded write used."""
+    """What an admin_api apply replaced, captured from the same GET its guarded write used."""
 
     base: str
     prior_managed: dict[str, JsonValue]
+    installed_managed: dict[str, JsonValue]
+    running: JsonValue
+    installed: JsonValue
+    needs_fence: bool = False
 
 
 @dataclass(frozen=True)
@@ -528,6 +666,7 @@ class _SnippetChange:
     written: dict[Path, SnippetFile | None]
     running: JsonValue
     installed: JsonValue
+    needs_fence: bool = False
 
 
 def _require_caddy_host(node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> None:
@@ -563,6 +702,24 @@ class CaddyDriver:
     def __init__(self) -> None:
         # step_id -> what that step's apply replaced; dropped once its run commits or the rollback succeeds.
         self._applied: dict[str, _AdminChange | _SnippetChange] = {}
+
+    def holds_rollback(self, step: PlanStep) -> bool:
+        """Report whether the current `apply_step` holds a rollback record for `step` (`InFlightRollbackDriver`)."""
+        return step.step_id in self._applied
+
+    async def _recover_and_settle(
+        self,
+        step_id: str,
+        pending: _AdminChange | _SnippetChange,
+        ctx: DriverContext,
+        base: str,
+        running: JsonValue,
+        installed: JsonValue,
+        error: BaseException,
+    ) -> None:
+        """Settle/fence a cut-off load and mark the kept rollback record settled once recovery succeeds."""
+        await _recover_cut_off_load(ctx, base, running, installed, error)
+        self._applied[step_id] = replace(pending, needs_fence=False)
 
     async def observe(self, node: FleetNode, graph: TopologyGraph, ctx: DriverContext) -> NodeObservation:
         if not isinstance(node.config, CaddyProxyConfig):
@@ -638,6 +795,8 @@ class CaddyDriver:
         after_graph: TopologyGraph,
         ctx: DriverContext,
     ) -> StepOutcome:
+        # Clear any stale record from a previous run before validation or early return (`InFlightRollbackDriver`).
+        self._applied.pop(step.step_id, None)
         started = time.perf_counter()
         node = after_graph.node_map().get(step.node_id)
         if node is None or not isinstance(node.config, CaddyProxyConfig):
@@ -667,9 +826,9 @@ class CaddyDriver:
                         "or model every site as an http_upstream edge and run Caddy from its Admin API config (no "
                         "Caddyfile) before applying."
                     )
-                desired = merge_managed_caddy_servers(live, rendered)
+                desired = _strip_fence(merge_managed_caddy_servers(live, rendered))
                 if _same_config(desired, live):
-                    self._applied[step.step_id] = _AdminChange(base, managed)
+                    self._applied[step.step_id] = _AdminChange(base, managed, managed, live, live)
                     return StepOutcome(
                         step_id=step.step_id,
                         node_id=node.id,
@@ -677,16 +836,24 @@ class CaddyDriver:
                         detail="Caddy managed servers already match the desired config",
                         duration_ms=int((time.perf_counter() - started) * 1000),
                     )
+                pending = _AdminChange(base, managed, rendered, live, desired, needs_fence=True)
+                self._applied[step.step_id] = pending
                 try:
                     await _write_caddy_config(client, base, desired, etag)
                 except DriverError:
-                    raise  # Caddy answered, and a refused load leaves its previous config running.
-                except BaseException as error:
-                    # Cut off mid-request (a lost response, or a cancelled apply): Caddy may run either config.
-                    await _finish(_recover_cut_off_load(ctx, base, live, desired, error))
+                    # Caddy answered, and a refused load leaves its previous config running.
+                    self._applied.pop(step.step_id, None)
                     raise
-                # Recorded before the client closes, so a cancellation during the close cannot lose it.
-                self._applied[step.step_id] = _AdminChange(base, managed)
+                except BaseException as error:
+                    if isinstance(error, _NOT_SENT):
+                        self._applied.pop(step.step_id, None)
+                        raise
+
+                    # Cut off post-send (lost response, gateway 502-504, or cancel): restore/fence and keep record.
+                    await _finish(self._recover_and_settle(step.step_id, pending, ctx, base, live, desired, error))
+                    raise
+                # Mark settled before the client closes, so a cancellation during close keeps the record intact.
+                self._applied[step.step_id] = replace(pending, needs_fence=False)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
@@ -755,8 +922,48 @@ class CaddyDriver:
             base = _caddy_admin_url(node, before_graph)
         try:
             async with ctx.http_client() as client:
-                live, etag = await _read_caddy_config(client, base)
-                await _write_caddy_config(client, base, merge_managed_caddy_servers(live, prior), etag)
+                if change is None:
+                    live, etag = await _read_caddy_config(client, base)
+                    await _write_caddy_config(client, base, merge_managed_caddy_servers(live, prior), etag)
+                else:
+                    for _round in range(_SETTLE_ROUNDS):
+                        live, etag = await _read_caddy_config(client, base)
+                        live_managed, _ = partition_caddy_config(live)
+                        if not _same_config(live_managed, change.prior_managed) and not _same_config(
+                            live_managed, change.installed_managed
+                        ):
+                            raise _changed_since_load()
+                        if change.needs_fence and _same_config(live, change.running):
+                            target: JsonValue = _fenced(live)
+                        elif _same_ignoring_fence(live, change.running):
+                            target = _carry_fence(change.running, live)
+                        else:
+                            merged = merge_managed_caddy_servers(live, prior)
+                            target = _carry_fence(merged, live if _fence_id(live) is not None else change.running)
+                        try:
+                            await _write_caddy_config(client, base, target, etag)
+                        except _PreconditionFailed:
+                            if change.needs_fence:
+                                continue
+                            raise
+                        except DriverError:
+                            raise
+                        except BaseException as error:
+                            if isinstance(error, _NOT_SENT):
+                                raise
+                            settled = await _finish(_settle_admin_rollback(ctx, change, live, target, error))
+                            settled_managed, _ = partition_caddy_config(settled)
+                            restored = _same_config(settled_managed, change.prior_managed) and (
+                                not (change.needs_fence and _same_config(live, change.running))
+                                or not _same_config(settled, change.running)
+                            )
+                            if not restored or not isinstance(error, httpx.HTTPError):
+                                raise
+                        break
+                    else:
+                        raise DriverError(
+                            "Caddy's config kept changing while homelab-fleet rolled it back; check it by hand"
+                        )
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy rollback failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
@@ -768,7 +975,7 @@ class CaddyDriver:
         )
 
     async def release_rollback(self, step: PlanStep, _ctx: DriverContext) -> None:
-        """Forget a committed step's snippet record; the files on disk are already the desired ones."""
+        """Forget a committed step's rollback record; Caddy and any managed snippet files are at the desired state."""
         self._applied.pop(step.step_id, None)
 
     async def _apply_snippet(
@@ -809,10 +1016,8 @@ class CaddyDriver:
                 running, etag = await _read_caddy_config(client, base)
                 route_ids = {route.edge_id for route in routes}
                 installed = await self._write_and_load(
-                    ctx, client, base, cfg, written, priors, running, etag, route_ids, rendered.render_id
+                    step.step_id, ctx, client, base, cfg, written, priors, running, etag, route_ids, rendered.render_id
                 )
-                # Recorded before the client closes, so a cancellation during the close cannot lose it.
-                self._applied[step.step_id] = _SnippetChange(base, priors, written, running, installed)
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy apply failed: {type(error).__name__}", retryable=True) from error
         loaded = not _same_config(installed, running)
@@ -829,8 +1034,9 @@ class CaddyDriver:
             changes=[*(f"file:{path}" for path in changed), *(["caddy:load"] if loaded else [])],
         )
 
-    @staticmethod
     async def _write_and_load(
+        self,
+        step_id: str,
         ctx: DriverContext,
         client: httpx.AsyncClient,
         base: str,
@@ -845,8 +1051,9 @@ class CaddyDriver:
         """Write the snippet files, adapt and check the Caddyfile, and load the result guarded by `etag`.
 
         The load always goes out with the `etag` read with `running`, even when nothing changed: Caddy skips an
-        identical config, and a config changed meanwhile is refused instead of reported as current. Every failure
-        puts the previous files back, and a load cut off mid-request also loads `running` back.
+        identical config, and a config changed meanwhile is refused instead of reported as current. A rollback record
+        is stored before the load and dropped only when Caddy refused it or the request never left the client; any
+        post-send cut-off keeps the record, restores the previous files, and restores or fences `running`.
 
         Returns:
             The adapted config Caddy now runs.
@@ -873,22 +1080,30 @@ class CaddyDriver:
             if touched:
                 restore_snippets(touched, error)
             raise
+        pending = _SnippetChange(base, dict(priors), dict(written), running, adapted, needs_fence=True)
+        self._applied[step_id] = pending
         try:
             await _write_caddy_config(client, base, adapted, etag)
         except DriverError as error:
             # Caddy answered, and a refused load leaves its previous config running.
+            self._applied.pop(step_id, None)
             restore_snippets(priors, error)
             raise
         except BaseException as error:
-            # Cut off mid-request (a dropped connection, or a cancelled apply): Caddy may run either config, and
-            # `running` goes back even when the files cannot.
+            if isinstance(error, _NOT_SENT):
+                self._applied.pop(step_id, None)
+                restore_snippets(priors, error)
+                raise
+            # Cut off post-send (lost response, gateway 502-504, or cancel): keep record, restore files, and settle.
             try:
                 restore_snippets(priors, error)
             except DriverRecoveryError as files_error:
-                await _finish(_recover_cut_off_load(ctx, base, running, adapted, files_error))
+                await _finish(self._recover_and_settle(step_id, pending, ctx, base, running, adapted, files_error))
                 raise
-            await _finish(_recover_cut_off_load(ctx, base, running, adapted, error))
+            await _finish(self._recover_and_settle(step_id, pending, ctx, base, running, adapted, error))
             raise
+        # Mark settled before the client closes, so a cancellation during close keeps the record intact.
+        self._applied[step_id] = replace(pending, needs_fence=False)
         return adapted
 
     @staticmethod
@@ -897,34 +1112,53 @@ class CaddyDriver:
     ) -> StepOutcome:
         """Load back the config Caddy ran before the apply, if it still runs ours, then put the snippet files back.
 
-        One read decides, and the load always goes out guarded by its `Etag` before any file changes (Caddy skips an
-        identical config), so a config someone else loaded meanwhile is refused with the files untouched. So is a
-        snippet file changed since the apply wrote it. When the load is cut off or restoring the files fails, the files
-        are matched back to whatever Caddy then runs, so a restart loads the same config.
+        One read decides, and the load always goes out guarded by its `Etag` before any file changes. If the apply's
+        cut-off fence never succeeded (`change.needs_fence`) and Caddy still runs the exact pre-apply config, loads a
+        fresh fence marker (retrying on 412 if the stray landed in between) so the stray cannot land afterwards.
+        Otherwise carries any existing fence marker forward so rollback never reopens an older `Etag`.
         """
         try:
             async with ctx.http_client() as client:
-                live, etag = await _read_caddy_config(client, change.base)
-                if not _same_config(live, change.running) and not _same_config(live, change.installed):
-                    raise _changed_since_load()
-                for path in change.written:
-                    # Checked before the load too, so a refusal leaves Caddy as it is.
-                    _require_unchanged_since_apply(change, path)
-                try:
-                    await _write_caddy_config(client, change.base, change.running, etag)
-                except DriverError:
-                    raise  # Caddy answered: it still runs what it ran, and no file changed.
-                except BaseException as error:
-                    # Cut off mid-request: a lost response is no failure once Caddy is confirmed restored.
-                    restored = await _finish(_match_files_to_running(ctx, change, error))
-                    if not restored or not isinstance(error, httpx.HTTPError):
-                        raise
-                else:
+                for _round in range(_SETTLE_ROUNDS):
+                    live, etag = await _read_caddy_config(client, change.base)
+                    if not _same_ignoring_fence(live, change.running) and not _same_ignoring_fence(
+                        live, change.installed
+                    ):
+                        raise _changed_since_load()
+                    for path in change.written:
+                        # Checked before the load too, so a refusal leaves Caddy as it is.
+                        _require_unchanged_since_apply(change, path)
+                    target: JsonValue = (
+                        _fenced(live)
+                        if change.needs_fence and _same_config(live, change.running)
+                        else _carry_fence(change.running, live)
+                    )
                     try:
-                        _restore_files(change, change.priors)
-                    except DriverError as error:
-                        _match_files(change.running, change, error)
+                        await _write_caddy_config(client, change.base, target, etag)
+                    except _PreconditionFailed:
+                        if change.needs_fence:
+                            continue
                         raise
+                    except DriverError:
+                        raise  # Caddy answered: it still runs what it ran, and no file changed.
+                    except BaseException as error:
+                        if isinstance(error, _NOT_SENT):
+                            raise
+                        # Cut off post-send: settle/fence and match files to what Caddy then runs.
+                        restored = await _finish(_match_files_to_running(ctx, change, live, target, error))
+                        if not restored or not isinstance(error, httpx.HTTPError):
+                            raise
+                    else:
+                        try:
+                            _restore_files(change, change.priors)
+                        except DriverError as error:
+                            _match_files(target, change, error)
+                            raise
+                    break
+                else:
+                    raise DriverError(
+                        "Caddy's config kept changing while homelab-fleet rolled it back; check it by hand"
+                    )
         except (httpx.HTTPError, ValueError) as error:
             raise DriverError(f"Caddy rollback failed: {type(error).__name__}", retryable=True) from error
         return StepOutcome(
