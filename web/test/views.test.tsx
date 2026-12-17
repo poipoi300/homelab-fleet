@@ -10,7 +10,7 @@ import type { JsonSchema } from "@/schema/schema";
 import { AuditView } from "@/views/AuditView";
 import { DashboardView } from "@/views/DashboardView";
 import { computeDomain, formatMetricValue, formatSpecDate, MetricsView } from "@/views/MetricsView";
-import { NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
+import { clearStaleDnsTarget, NodeCanvasView, syncProfileBackedNode } from "@/views/NodeCanvasView";
 import { lineDiff, PlanView } from "@/views/PlanView";
 import { ProfilesView } from "@/views/ProfilesView";
 import { RackMapView } from "@/views/RackMapView";
@@ -2056,6 +2056,156 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     await waitFor(() =>
       expect(calledPaths.some((p) => p.includes("/profiles/actions/reset-enrollment"))).toBe(true),
     );
+  });
+
+  test("clearStaleDnsTarget drops the target field the new dns_record type rejects", () => {
+    const cname = {
+      kind: "dns_record",
+      fqdn: "sillytavern.box",
+      record_type: "CNAME",
+      target_ip: null,
+      target_host: "brain-1.home.arpa",
+    };
+    expect(clearStaleDnsTarget(cname, { ...cname, record_type: "A" })).toEqual({
+      ...cname,
+      record_type: "A",
+      target_host: null,
+    });
+    const aRecord = { ...cname, record_type: "AAAA", target_ip: "fd00::2", target_host: null };
+    expect(clearStaleDnsTarget(aRecord, { ...aRecord, record_type: "CNAME" })).toEqual({
+      ...aRecord,
+      record_type: "CNAME",
+      target_ip: null,
+    });
+    const typing = { ...cname, target_host: "brain-1.home" };
+    expect(clearStaleDnsTarget(cname, typing)).toBe(typing);
+    const other = { kind: "depends_on", hard: false };
+    expect(clearStaleDnsTarget({ kind: "depends_on", hard: true }, other)).toBe(other);
+  });
+
+  test("NodeCanvasView hides target_ip for CNAME dns_record edges and restores it for A/AAAA", async () => {
+    const draft = {
+      draft_id: "cname15-dom-draft",
+      title: "CNAME DOM Draft",
+      base_revision: 1,
+      source: "ui",
+      created_at: 10,
+      graph: { schema_version: 1, revision: 1, racks: [], nodes: SAMPLE_NODES, edges: [] },
+    };
+    const submitted: Array<{ id: string; data: Record<string, unknown> }> = [];
+    const { container } = render(
+      <NodeCanvasView
+        nodes={SAMPLE_NODES as never}
+        edges={[]}
+        drafts={[draft] as never}
+        drivers={[]}
+        onSaveEdgeToDraft={async (_draftId, edge) => {
+          submitted.push({
+            id: edge.id,
+            data: edge.data as unknown as Record<string, unknown>,
+          });
+        }}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Active graph source"), {
+      target: { value: "cname15-dom-draft" },
+    });
+    fireEvent.change(screen.getByLabelText("Edge kind"), { target: { value: "dns_record" } });
+
+    // Default record_type is A: target_ip shown, target_host hidden
+    expect(container.querySelectorAll('[data-field="target_ip"] input').length).toBe(1);
+    expect(container.querySelectorAll('[data-field="target_host"] input').length).toBe(0);
+    fireEvent.change(
+      container.querySelector('[data-field="target_ip"] input') as HTMLInputElement,
+      { target: { value: "192.168.2.50" } },
+    );
+
+    // Switching to CNAME omits target_ip, shows target_host, and clears stale target_ip
+    fireEvent.change(screen.getByLabelText("Record type"), { target: { value: "CNAME" } });
+    expect(container.querySelectorAll('[data-field="target_ip"] input').length).toBe(0);
+    expect(container.querySelectorAll('[data-field="target_host"] input').length).toBe(1);
+    fireEvent.change(container.querySelector('[data-field="fqdn"] input') as HTMLInputElement, {
+      target: { value: "sillytavern.box" },
+    });
+    fireEvent.change(
+      container.querySelector('[data-field="target_host"] input') as HTMLInputElement,
+      { target: { value: "brain-1.home.arpa" } },
+    );
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "cname15-edge" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge cname15-edge"),
+    );
+    expect(submitted[0]).toEqual({
+      id: "cname15-edge",
+      data: {
+        kind: "dns_record",
+        fqdn: "sillytavern.box",
+        record_type: "CNAME",
+        target_ip: null,
+        target_host: "brain-1.home.arpa",
+      },
+    });
+
+    // Switching back to A restores target_ip (cleared) and hides target_host (cleared on submit)
+    fireEvent.change(screen.getByLabelText("Record type"), { target: { value: "A" } });
+    expect(container.querySelectorAll('[data-field="target_ip"] input').length).toBe(1);
+    expect(container.querySelectorAll('[data-field="target_host"] input').length).toBe(0);
+    const restoredIpInput = container.querySelector(
+      '[data-field="target_ip"] input',
+    ) as HTMLInputElement;
+    expect(restoredIpInput.value).toBe("");
+    fireEvent.change(restoredIpInput, { target: { value: "192.168.2.60" } });
+    fireEvent.change(screen.getByLabelText("New edge ID"), { target: { value: "cname15-a-edge" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge cname15-a-edge"),
+    );
+    expect(submitted[1]).toEqual({
+      id: "cname15-a-edge",
+      data: {
+        kind: "dns_record",
+        fqdn: "sillytavern.box",
+        record_type: "A",
+        target_ip: "192.168.2.60",
+        target_host: null,
+      },
+    });
+
+    // Switching to AAAA keeps target_ip visible without target_host and submits cleanly
+    fireEvent.change(screen.getByLabelText("Record type"), { target: { value: "AAAA" } });
+    expect(container.querySelectorAll('[data-field="target_ip"] input').length).toBe(1);
+    expect(container.querySelectorAll('[data-field="target_host"] input').length).toBe(0);
+    fireEvent.change(
+      container.querySelector('[data-field="target_ip"] input') as HTMLInputElement,
+      { target: { value: "fd00::15" } },
+    );
+    fireEvent.change(screen.getByLabelText("New edge ID"), {
+      target: { value: "cname15-aaaa-edge" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add edge to draft" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain("Added edge cname15-aaaa-edge"),
+    );
+    expect(submitted[2]).toEqual({
+      id: "cname15-aaaa-edge",
+      data: {
+        kind: "dns_record",
+        fqdn: "sillytavern.box",
+        record_type: "AAAA",
+        target_ip: "fd00::15",
+        target_host: null,
+      },
+    });
+
+    // Switching from AAAA back to CNAME hides target_ip and clears target_host to empty
+    fireEvent.change(screen.getByLabelText("Record type"), { target: { value: "CNAME" } });
+    expect(container.querySelectorAll('[data-field="target_ip"] input').length).toBe(0);
+    expect(container.querySelectorAll('[data-field="target_host"] input').length).toBe(1);
+    expect(
+      (container.querySelector('[data-field="target_host"] input') as HTMLInputElement).value,
+    ).toBe("");
   });
 
   test("syncProfileBackedNode keeps profile overrides and templated mgmt_ip params consistent", () => {
