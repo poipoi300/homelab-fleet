@@ -43,7 +43,13 @@ from homelab_fleet.domain.topology import (
 from homelab_fleet.domain.ui import ui
 from homelab_fleet.drivers.base import DiscoveredService, NodeObservation
 from homelab_fleet.drivers.catalog import discover_forge_projects, observe_local_host
-from homelab_fleet.drivers.protocol import DriverContext, LiveDriverRegistry, host_identity_matches
+from homelab_fleet.drivers.protocol import (
+    DriverContext,
+    LiveDriverRegistry,
+    host_identity_matches,
+    resolve_local_host_node_id,
+    resolve_observed_hostname,
+)
 from homelab_fleet.services.topology import TopologyService
 
 if TYPE_CHECKING:
@@ -317,11 +323,19 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         self._cache_static_samples(obs_list, valid_ids=valid_ids, target_fingerprints=target_fingerprints)
         return True
 
+    def _local_host_node_id(self) -> str | None:
+        return resolve_local_host_node_id(self.config.local_host_node_id, self._driver_ctx)
+
+    def _observed_local_hostname(self, local_obs: NodeObservation | None = None) -> str | None:
+        obs = local_obs if local_obs is not None else self.state.local_observation
+        return resolve_observed_hostname(obs, self._driver_ctx)
+
     async def _probe_live_nodes(
         self,
         *,
         due_only: bool = False,
         mono_now: float | None = None,
+        local_obs: NodeObservation | None = None,
     ) -> tuple[dict[str, NodeObservation], list[str], set[str] | None, dict[str, str]]:
         if self._drivers is None:
             return {}, [], None, {}
@@ -331,14 +345,15 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         current_mono = time.monotonic() if mono_now is None else mono_now
         targets: list[tuple[str, asyncio.Task[NodeObservation]]] = []
         probed_fingerprints: dict[str, str] = {}
-        # Drivers probing loopback-bound services need to know which host this control plane runs on.
-        probe_ctx = (
-            self._driver_ctx
-            if self._driver_ctx.local_host_node_id is not None
-            else dataclasses.replace(self._driver_ctx, local_host_node_id=self.config.local_host_node_id)
+        # Drivers probing loopback-bound services resolve local host identity with the same precedence as apply.
+        local_host_id = self._local_host_node_id()
+        probe_ctx = dataclasses.replace(
+            self._driver_ctx,
+            local_host_node_id=local_host_id,
+            observed_hostname=self._observed_local_hostname(local_obs),
         )
         for node in graph.nodes:
-            if node.lifecycle != "live" or node.id == self.config.local_host_node_id:
+            if node.lifecycle != "live" or node.id == local_host_id:
                 continue
             driver = self._drivers.get(node.kind)
             if driver is None:
@@ -488,7 +503,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         probed_remote = False
         if self.config.enable_remote_probes and self._drivers is not None:
             remote_obs, _warnings, valid_ids, probed_fps = await self._probe_live_nodes(
-                due_only=True, mono_now=mono_now
+                due_only=True, mono_now=mono_now, local_obs=obs
             )
             probed_remote = valid_ids is not None
         await self._commit_probe_results(
@@ -684,7 +699,7 @@ class InventoryService(Service[InventoryConfig, InventoryState]):
         remote_obs: dict[str, NodeObservation] = {}
         probed_fps: dict[str, str] = {}
         if self.config.enable_remote_probes:
-            remote_obs, probe_warnings, valid_ids, probed_fps = await self._probe_live_nodes()
+            remote_obs, probe_warnings, valid_ids, probed_fps = await self._probe_live_nodes(local_obs=obs)
             probed_remote = valid_ids is not None
             scan_warnings.extend(probe_warnings)
         return await self._commit_probe_results(

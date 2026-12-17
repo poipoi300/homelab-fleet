@@ -72,6 +72,8 @@ from homelab_fleet.drivers.protocol import (
     LiveDriverRegistry,
     LiveNodeDriver,
     StepOutcome,
+    resolve_local_host_node_id,
+    resolve_observed_hostname,
 )
 from homelab_fleet.drivers.secret_resolver import DictSecretResolver
 from homelab_fleet.server import build_runtime
@@ -1144,7 +1146,13 @@ async def test_resolved_secret_never_leaks_through_live_apply(
 
 async def test_dashboard_card_and_monitoring_api_report_ready_probe_and_targets(tmp_path: Path) -> None:
     local_id = InventoryConfig().local_host_node_id
-    ctx = DriverContext(cmd=_Runner(), http_client_factory=_mock_prometheus())
+    local_host = default_topology().node_map()[local_id]
+    assert isinstance(local_host.config, LinuxHostConfig)
+    ctx = DriverContext(
+        cmd=_Runner(),
+        observed_hostname=local_host.config.hostname,
+        http_client_factory=_mock_prometheus(),
+    )
     rt = build_runtime(DataPaths(tmp_path / "data"), driver_context=ctx)
     node = _prometheus(host_node_id=local_id, control_plane_credentials=None)
     await rt.start()
@@ -1740,5 +1748,224 @@ async def test_promtool_rejection_blocks_only_drafts_that_edit_prometheus(
         edit_plan = await planner.simulate(SimulateInput(draft_id="edit"))
         assert "PROMETHEUS_PROMTOOL_FAILED" in _codes(edit_plan, "error")
         assert edit_plan.blocked
+    finally:
+        await rt.stop()
+
+
+class _ContextRecordingDriver(_StubDriver):
+    """In-memory stub driver that records the DriverContext passed to observe and apply_step."""
+
+    def __init__(self, *kinds: NodeKind) -> None:
+        super().__init__(*kinds)
+        self.observe_ctxs: list[DriverContext] = []
+        self.apply_ctxs: list[DriverContext] = []
+
+    async def observe(self, node: FleetNode, _graph: TopologyGraph, ctx: DriverContext) -> Any:
+        from homelab_fleet.drivers.base import NodeObservation
+
+        self.observe_ctxs.append(ctx)
+        return NodeObservation(node_id=node.id, status="online", observed_at=1.0, detail="recorded")
+
+    async def apply_step(
+        self, step: PlanStep, before: TopologyGraph, after: TopologyGraph, ctx: DriverContext
+    ) -> StepOutcome:
+        self.apply_ctxs.append(ctx)
+        return await super().apply_step(step, before, after, ctx)
+
+
+async def test_inventory_and_planner_agree_on_local_host_when_driver_context_and_config_conflict(
+    tmp_path: Path,
+) -> None:
+    """Conflicting DriverContext and InventoryConfig local_host_node_id resolve identically for probe and apply."""
+    prom_recorder = _ContextRecordingDriver("prometheus_server")
+    spine = _StubDriver("gateway", "unifi_switch", "linux_host")
+    base_ctx = DriverContext(cmd=_Runner(), local_host_node_id="host-b", observed_hostname="host-a")
+    rt = build_runtime(
+        DataPaths(tmp_path / "data"),
+        driver_registry=LiveDriverRegistry((spine, prom_recorder)),
+        driver_context=base_ctx,
+    )
+    await rt.start()
+    try:
+        topo = rt.services["topology"]
+        inventory = rt.services["inventory"]
+        planner = rt.services["planner"]
+        assert isinstance(topo, TopologyService) and isinstance(inventory, InventoryService)
+        assert isinstance(planner, PlannerService)
+        await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=_graph(), label="seed")
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
+        await planner.update_config(PlannerConfig(execution_mode="live_driver_apply", dead_man_grace_s=30))
+
+        # Both services resolve the conflicting inputs identically (InventoryConfig wins over DriverContext).
+        await inventory.probe_fleet(NoInput())
+        assert prom_recorder.observe_ctxs
+        probe_ctx = prom_recorder.observe_ctxs[-1]
+
+        await _stage(topo, "bump", _replace_node(topo.committed, _prometheus(retention_days=30)))
+        assert (await _approved_apply(planner, "bump")).status == "completed"
+        assert prom_recorder.apply_ctxs
+        apply_ctx = prom_recorder.apply_ctxs[-1]
+
+        assert probe_ctx.local_host_node_id == apply_ctx.local_host_node_id == "host-a"
+        assert probe_ctx.observed_hostname == apply_ctx.observed_hostname == "host-a"
+
+        # Runtime config switch updates both probes and apply together while still conflicting with DriverContext.
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-c"))
+        await inventory.probe_fleet(NoInput())
+        switched_probe_ctx = prom_recorder.observe_ctxs[-1]
+        switched_apply_ctx = await planner._build_driver_context()
+        assert switched_probe_ctx.local_host_node_id == switched_apply_ctx.local_host_node_id == "host-c"
+
+        # When DriverContext.observed_hostname is unset, probes also inherit the observed local hostname.
+        from homelab_fleet.drivers.base import NodeObservation
+
+        inventory._driver_ctx = dataclasses.replace(inventory._driver_ctx, observed_hostname=None)
+        planner._base_driver_ctx = dataclasses.replace(planner._base_driver_ctx, observed_hostname=None)
+        synthetic_obs = NodeObservation(
+            node_id="host-c",
+            status="online",
+            observed_at=1.0,
+            metrics={"hostname": "host-c.home.arpa"},
+        )
+        inventory.set_state(inventory.state.model_copy(update={"local_observation": synthetic_obs}))
+        await inventory.probe_fleet(NoInput())
+        inherited_probe_ctx = prom_recorder.observe_ctxs[-1]
+        inherited_apply_ctx = await planner._build_driver_context()
+        assert inherited_probe_ctx.observed_hostname == inherited_apply_ctx.observed_hostname == "host-c.home.arpa"
+
+        # scan() and _sample_once() also forward the freshly observed local hostname to live probes.
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-c", enable_remote_probes=True))
+        with pytest.MonkeyPatch.context() as mp:
+            from homelab_fleet.services import inventory as inventory_module
+
+            fresh_hostname = "fresh-scan.home.arpa"
+            mp.setattr(
+                inventory_module,
+                "observe_local_host",
+                lambda node_id: NodeObservation(
+                    node_id=node_id,
+                    status="online",
+                    observed_at=2.0,
+                    metrics={"hostname": fresh_hostname},
+                ),
+            )
+            await inventory.scan(NoInput())
+            assert prom_recorder.observe_ctxs[-1].observed_hostname == "fresh-scan.home.arpa"
+
+            fresh_hostname = "fresh-sample.home.arpa"
+            inventory._last_node_poll.clear()
+            await inventory._sample_once()
+            assert prom_recorder.observe_ctxs[-1].observed_hostname == "fresh-sample.home.arpa"
+
+        # Without an attached InventoryService, PlannerService falls back to DriverContext.local_host_node_id.
+        standalone_planner = PlannerService(
+            rt,
+            topo,
+            inventory=None,
+            driver_context=DriverContext(local_host_node_id="host-b", observed_hostname="host-b"),
+        )
+        assert (await standalone_planner._build_driver_context()).local_host_node_id == "host-b"
+    finally:
+        await rt.stop()
+
+
+@pytest.mark.parametrize("bind_host", ["127.0.0.1", "::1", "127.0.0.2", "::ffff:127.0.0.1"])
+@pytest.mark.parametrize("observed_hostname", ["other-host", "host-b.home.arpa", None, "", "   "])
+async def test_loopback_prometheus_reports_unknown_when_observed_hostname_does_not_match(
+    bind_host: str,
+    observed_hostname: str | None,
+) -> None:
+    """Loopback Prometheus refuses to probe loopback when observed_hostname fails to match host_node_id."""
+    graph = _replace_node(_graph(), _prometheus(bind_host=bind_host))
+    node = graph.node_map()["prometheus-1"]
+    driver = PrometheusDriver()
+    requests: list[str] = []
+
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200)
+
+    ctx = _driver_ctx(
+        _Runner(),
+        local_host_node_id="host-a",
+        observed_hostname=observed_hostname,
+        http_client_factory=lambda t, v: httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called)),
+    )
+    assert prometheus_probe_url(node, graph, ctx) is None
+    obs = await driver.observe(node, graph, ctx)
+    assert obs.status == "unknown"
+    assert "observed host" in obs.detail
+    assert requests == []
+
+
+async def test_wildcard_and_inventory_probe_require_matching_observed_hostname(tmp_path: Path) -> None:
+    """Wildcard binds avoid loopback on hostname mismatch, and InventoryService probes fail closed end to end."""
+    graph = _graph()
+    mismatch_ctx = _driver_ctx(_Runner(), local_host_node_id="host-a", observed_hostname="other-host")
+    for wildcard_bind in ("0.0.0.0", "::", "::ffff:0.0.0.0"):
+        wildcard = _prometheus(bind_host=wildcard_bind)
+        assert prometheus_probe_url(wildcard, graph, mismatch_ctx) == "http://192.0.2.10:9090"
+
+    # An unverified wildcard bind whose host management_ip is itself loopback or unspecified never probes loopback.
+    for bad_mgmt_ip in ("127.0.0.1", "0.0.0.0"):
+        bad_host_graph = _replace_node(graph, _host("host-a", bad_mgmt_ip))
+        assert prometheus_probe_url(_prometheus(bind_host="0.0.0.0"), bad_host_graph, mismatch_ctx) is None
+
+    ghost_wildcard = _prometheus(bind_host="::", host_node_id="ghost-host")
+    ghost_ctx = _driver_ctx(_Runner(), local_host_node_id="ghost-host")
+    assert prometheus_probe_url(ghost_wildcard, graph, ghost_ctx) is None
+    ghost_obs = await PrometheusDriver().observe(ghost_wildcard, graph, ghost_ctx)
+    assert ghost_obs.status == "unknown" and "no reachable management IP" in ghost_obs.detail
+
+    # Shared helper edge cases: empty/None fallbacks and fail-closed explicit blank observed_hostname.
+    from homelab_fleet.drivers.base import NodeObservation
+
+    assert resolve_local_host_node_id(None, DriverContext()) is None
+    assert resolve_local_host_node_id("   ", DriverContext(local_host_node_id="host-b")) == "host-b"
+    assert resolve_observed_hostname(None, DriverContext()) is None
+    obs_with_host = NodeObservation(node_id="host-a", status="online", observed_at=1.0, metrics={"hostname": "host-a"})
+    assert resolve_observed_hostname(obs_with_host, DriverContext(observed_hostname="  ")) is None
+    obs_blank = NodeObservation(node_id="host-a", status="online", observed_at=1.0, metrics={"hostname": "  "})
+    assert resolve_observed_hostname(obs_blank, DriverContext()) is None
+
+    # End-to-end through InventoryService.probe_fleet: conflicting DriverContext + mismatched hostname never probes.
+    requests: list[str] = []
+
+    def counting_prom(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        if request.url.path == "/-/ready":
+            return httpx.Response(200, text="Prometheus Server is Ready.\n")
+        if request.url.path == "/api/v1/targets":
+            return httpx.Response(200, json={"status": "success", "data": {"activeTargets": []}})
+        return httpx.Response(404)
+
+    ctx = DriverContext(
+        cmd=_Runner(),
+        local_host_node_id="host-b",
+        observed_hostname="wrong-host",
+        http_client_factory=lambda t, v: httpx.AsyncClient(transport=httpx.MockTransport(counting_prom)),
+    )
+    rt = build_runtime(
+        DataPaths(tmp_path / "data"),
+        driver_registry=LiveDriverRegistry((PrometheusDriver(),)),
+        driver_context=ctx,
+    )
+    await rt.start()
+    try:
+        topo = rt.services["topology"]
+        inventory = rt.services["inventory"]
+        assert isinstance(topo, TopologyService) and isinstance(inventory, InventoryService)
+        await topo.commit_direct(expected_revision=topo.committed.revision, next_graph=graph, label="seed")
+        await inventory.update_config(InventoryConfig(local_host_node_id="host-a"))
+
+        state = await inventory.probe_fleet(NoInput())
+        assert state.node_observations["prometheus-1"].status == "unknown"
+        assert requests == []
+
+        # Once the observed hostname matches host-a, probe_fleet probes loopback even with conflicting DriverContext.
+        inventory._driver_ctx = dataclasses.replace(inventory._driver_ctx, observed_hostname="host-a.home.arpa")
+        state = await inventory.probe_fleet(NoInput())
+        assert state.node_observations["prometheus-1"].status == "online"
+        assert any(url.startswith("http://127.0.0.1:9090/") for url in requests)
     finally:
         await rt.stop()
