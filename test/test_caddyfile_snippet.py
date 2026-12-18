@@ -955,6 +955,34 @@ async def test_snippet_mode_applies_only_on_the_caddy_host(tmp_path: Path, local
     assert not snippet.exists() and caddy.adapts == 0
 
 
+async def test_snippet_mode_refuses_a_non_posix_control_plane(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows, the snippet's POSIX path would name a file on the current drive that Caddy never reads."""
+    graph = _with_node(
+        default_topology(),
+        _snippet_node(
+            PurePosixPath("/srv/homelab/Caddy/fleet.d/homelab-fleet.caddy"), PurePosixPath("/etc/caddy/Caddyfile")
+        ),
+    )
+    caddy = _FakeCaddyHost()
+    reads: list[httpx.Request] = []
+    caddy.on_read = reads.append
+
+    def no_snippet_io(*_args: object) -> None:
+        raise AssertionError("a refused apply must not touch any snippet file")
+
+    monkeypatch.setattr("homelab_fleet.drivers.brain._POSIX_CONTROL_PLANE", False)
+    monkeypatch.setattr("homelab_fleet.drivers.brain.read_owned_snippet", no_snippet_io)
+    monkeypatch.setattr("homelab_fleet.drivers.brain.replace_snippet", no_snippet_io)
+    monkeypatch.setattr("homelab_fleet.drivers.brain._moved_snippet", no_snippet_io)
+
+    # The context names brain-1 on brain-1, so only the platform check can refuse.
+    with pytest.raises(DriverError, match="needs a POSIX control plane") as refused:
+        await CaddyDriver().apply_step(_step(), graph, graph, caddy.context())
+
+    assert "/srv/homelab/Caddy/fleet.d/homelab-fleet.caddy" in str(refused.value)
+    assert reads == [] and caddy.adapts == 0 and caddy.loads == []
+
+
 @POSIX_ONLY
 async def test_moving_the_snippet_removes_the_old_file_and_rollback_restores_both(tmp_path: Path) -> None:
     snippet, caddyfile, before = _host(tmp_path)
