@@ -19,7 +19,10 @@ RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.12-slim-bookworm AS runtime
 WORKDIR /app
-RUN groupadd --gid 1000 fleet \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 fleet \
     && useradd --uid 1000 --gid 1000 --home-dir /data --no-create-home --shell /usr/sbin/nologin fleet \
     && mkdir -p /data \
     && chown 1000:1000 /data \
