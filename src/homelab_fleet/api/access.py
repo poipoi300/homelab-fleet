@@ -187,6 +187,16 @@ def _is_trusted_proxy_peer(peer: str | None, trusted_proxies: frozenset[str]) ->
     return is_loopback_peer(peer) and any(is_loopback_peer(proxy) for proxy in normalized_proxies)
 
 
+def secure_operator_id(scope: Scope, trusted_proxies: frozenset[str], actor: str) -> str | None:
+    """Device approval codes require HTTPS beyond the local operator's own machine."""
+    peer = _scope_peer_ip(scope)
+    if is_loopback_peer(peer) and not _is_trusted_proxy_peer(peer, trusted_proxies):
+        return "local"
+    scheme, _ = _request_effective_scheme_and_port(scope, Headers(scope=scope), trusted_proxies)
+    # A trusted proxy can legitimately have an SSO account called "local".
+    return f"proxy:{actor}" if scheme == "https" else None
+
+
 def _rate_limit_key(ip_text: str) -> str:
     """Normalize IPv6 addresses to their /64 prefix so /64 cycling cannot exhaust the rate-limit table."""
     literal = _ip_literal(ip_text)

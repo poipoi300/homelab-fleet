@@ -227,6 +227,10 @@ The operator sidebar starts hidden (`sidebarOpen = false`), opens as an off-canv
 
 Drivers invoke typed APIs or strict `argv` lists with validated inputs, never `shell=True`. Node URL fields restrict schemes to `http://` and `https://` on the backend and in the React UI (`safeHttpUrl`), blocking `javascript:` and `data:` URIs. Every model string field, registered service configuration model, observation record, plan step summary, audit action/summary, and USB bundle file is scanned for raw secret material so no `SecretRef` resolution ever enters API payloads, WebSocket patches, audit logs, or USB bundles.
 
+### Interactive worker sign-in
+
+`GET /api/services/monitoring/worker-access` returns authenticated viewers a status per live worker. The server reuses checks for 30 seconds. An explicit `?refresh=true` requests a fresh check. Only a full operator over HTTPS or direct local loopback can start or cancel a GitHub CLI device sign-in with `POST` or `DELETE` on `/api/services/monitoring/worker-access/{node_id}/github` and the `X-Fleet-Action: github-login` header. Only the initiating operator sees the pending attempt ID and can cancel by passing that ID in the `X-Fleet-Attempt` header. The start response carries a short-lived user code and expiry once, with caching disabled. These browser operations are outside the service state, event stream, MCP actions and infrastructure plan. Fleet audits the actor, worker and outcome. The worker owns its login and the operator approves it directly with GitHub. See [worker setup](DEPLOYMENT.md#github-access-on-t3-workers).
+
 ## 10. Delivery phases
 
 Phase 1 delivered the specification, architecture doc, `PRODUCT.md` for `impeccable` Operate-mode UI work, `forge`-linked CI and gates (`poipoi300/forge@a47512d`), pure domain core, schema-driven FastAPI + WebSocket runtime with `PRAGMA data_version` cross-process live sync, dedicated `POST /api/enroll`, local host and `forge.project.toml` observers, tier-enforced MCP server with live audit log, CLI (`serve`, `plan --format text|json`, `approve`, `apply`, `mcp`), and React 19 / Bun / Tailwind v4 WebUI.

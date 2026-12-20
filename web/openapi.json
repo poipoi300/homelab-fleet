@@ -3455,6 +3455,30 @@
         "title": "GatewayConfig",
         "type": "object"
       },
+      "GitHubDevicePrompt": {
+        "properties": {
+          "attempt_id": {
+            "title": "Attempt Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "number"
+          },
+          "user_code": {
+            "pattern": "^[A-Z0-9]{4}-[A-Z0-9]{4}$",
+            "title": "User Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "user_code",
+          "expires_at"
+        ],
+        "title": "GitHubDevicePrompt",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -7005,6 +7029,18 @@
         "title": "StateSnapshot",
         "type": "object"
       },
+      "Status": {
+        "enum": [
+          "ready",
+          "sign_in_required",
+          "unavailable",
+          "missing_cli",
+          "not_configured",
+          "pending",
+          "failed"
+        ],
+        "type": "string"
+      },
       "StepOutcome": {
         "additionalProperties": false,
         "description": "Result of executing or rolling back one planned step through a live driver.",
@@ -7984,6 +8020,61 @@
           "host_node_id"
         ],
         "title": "WireGuardVpnConfig",
+        "type": "object"
+      },
+      "WorkerAccess": {
+        "properties": {
+          "attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt Id"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          }
+        },
+        "required": [
+          "node_id",
+          "label",
+          "status",
+          "attempt_id"
+        ],
+        "title": "WorkerAccess",
+        "type": "object"
+      },
+      "WorkerAccessReport": {
+        "properties": {
+          "can_login": {
+            "title": "Can Login",
+            "type": "boolean"
+          },
+          "workers": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerAccess"
+            },
+            "title": "Workers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "can_login",
+          "workers"
+        ],
+        "title": "WorkerAccessReport",
         "type": "object"
       },
       "_Identifier": {
@@ -9115,6 +9206,172 @@
           }
         },
         "summary": "Endpoint",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/services/monitoring/worker-access": {
+      "get": {
+        "operationId": "worker_access",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerAccessReport"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Report",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/services/monitoring/worker-access/{node_id}/github": {
+      "delete": {
+        "operationId": "cancel_github_login",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-fleet-action",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Fleet-Action"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-fleet-attempt",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Fleet-Attempt"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel",
+        "tags": [
+          "monitoring"
+        ]
+      },
+      "post": {
+        "operationId": "start_github_login",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "title": "Node Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-fleet-action",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Fleet-Action"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubDevicePrompt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start",
         "tags": [
           "monitoring"
         ]
