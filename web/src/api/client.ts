@@ -45,6 +45,9 @@ export type MetricsQueryResult = components["schemas"]["MetricsQueryResult"];
 export type MetricWindow = MetricsQueryResult["window"];
 export type AuditEntry = components["schemas"]["AuditEntry"];
 export type AuditState = components["schemas"]["AuditState"];
+export type WorkerAccess = components["schemas"]["WorkerAccess"];
+export type WorkerAccessReport = components["schemas"]["WorkerAccessReport"];
+export type GitHubDevicePrompt = components["schemas"]["GitHubDevicePrompt"];
 
 export type StreamMessage = HelloMessage | StateMessage | EventMessage;
 export type FleetStates = Record<string, { rev: number; state: Record<string, unknown> }>;
@@ -227,4 +230,45 @@ export async function callServiceAction<T = unknown>(
     throw new ApiError(response.status, formatApiErrorDetail(body.detail, response.statusText));
   }
   return (await response.json()) as T;
+}
+
+const WORKER_ACCESS_PATH = "/api/services/monitoring/worker-access";
+
+export async function fetchWorkerAccess(
+  signal: AbortSignal,
+  fresh: boolean,
+): Promise<WorkerAccessReport> {
+  const response = await fetch(fresh ? `${WORKER_ACCESS_PATH}?refresh=true` : WORKER_ACCESS_PATH, {
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) throw new ApiError(response.status, "Cannot check worker access.");
+  const report = (await response.json()) as WorkerAccessReport;
+  if (!Array.isArray(report.workers)) throw new Error("Invalid worker access report.");
+  return report;
+}
+
+async function githubLoginRequest(
+  nodeId: string,
+  action: { method: "POST" } | { method: "DELETE"; attemptId: string },
+) {
+  const response = await fetch(`${WORKER_ACCESS_PATH}/${encodeURIComponent(nodeId)}/github`, {
+    method: action.method,
+    cache: "no-store",
+    headers: {
+      "X-Fleet-Action": "github-login",
+      ...(action.method === "DELETE" ? { "X-Fleet-Attempt": action.attemptId } : {}),
+    },
+  });
+  if (!response.ok) throw new ApiError(response.status, "GitHub sign-in request failed.");
+  return response;
+}
+
+export async function startGitHubLogin(nodeId: string): Promise<GitHubDevicePrompt> {
+  const response = await githubLoginRequest(nodeId, { method: "POST" });
+  return (await response.json()) as GitHubDevicePrompt;
+}
+
+export async function cancelGitHubLogin(nodeId: string, attemptId: string): Promise<void> {
+  await githubLoginRequest(nodeId, { method: "DELETE", attemptId });
 }
