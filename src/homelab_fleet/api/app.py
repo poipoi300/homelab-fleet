@@ -28,6 +28,7 @@ from homelab_fleet.api.access import (
     resolve_http_identity,
     restrict_access,
 )
+from homelab_fleet.api.worker_access import WorkerAccessManager, mount_worker_access
 from homelab_fleet.core.descriptors import ServiceDescriptor, describe
 from homelab_fleet.core.events import EventEnvelope
 from homelab_fleet.core.metrics_db import (
@@ -440,6 +441,7 @@ def create_app(
 ) -> FastAPI:
     """Create the FastAPI application from a registered Runtime."""
     ready = asyncio.Event()
+    worker_access = WorkerAccessManager(runtime)
     proxy_set = frozenset(parse_host_name(ip) for ip in trusted_proxies)
     enroll_limiter = _SlidingWindowRateLimiter(max_requests=enroll_rate_limit, window_s=60.0)
 
@@ -451,6 +453,7 @@ def create_app(
             yield
         finally:
             ready.clear()
+            await worker_access.close()
             await runtime.stop()
 
     # Disable unauthenticated /docs, /redoc, and /openapi.json routes; CLI exports OpenAPI offline.
@@ -491,7 +494,7 @@ def create_app(
         if path in {"/api/services", "/metrics"} or path.startswith("/api/services/"):
             client_host = request.client.host if request.client else None
             try:
-                resolve_http_identity(
+                request.state.identity = resolve_http_identity(
                     request.headers, client_host, proxy_set, allow_local_operator=allow_local_operator
                 )
             except ActionError as error:
@@ -606,6 +609,7 @@ def create_app(
             del disconnected
 
     router = APIRouter()
+    mount_worker_access(router, worker_access, proxy_set)
     for service in runtime.services.values():
         _mount_service(router, service, proxy_set, allow_local_operator=allow_local_operator)
     app.include_router(router)

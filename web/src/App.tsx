@@ -1,6 +1,7 @@
 import {
   Activity,
   GitBranch,
+  KeyRound,
   Layers,
   LayoutGrid,
   Menu,
@@ -55,9 +56,11 @@ import { PlanView } from "./views/PlanView";
 import { ProfilesView } from "./views/ProfilesView";
 import { RackMapView } from "./views/RackMapView";
 import { SettingsView } from "./views/SettingsView";
+import { useWorkerAccess, WorkerAccessView, WorkerAccessWarning } from "./views/WorkerAccess";
 
 export type ViewId =
   | "dashboard"
+  | "worker-access"
   | "metrics"
   | "rack"
   | "canvas"
@@ -69,6 +72,7 @@ export type ViewId =
 const NAV_ITEMS: { id: ViewId; label: string; icon: typeof LayoutGrid }[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutGrid },
   { id: "metrics", label: "Metrics", icon: Activity },
+  { id: "worker-access", label: "Worker access", icon: KeyRound },
   { id: "rack", label: "Rack Map", icon: Server },
   { id: "canvas", label: "Node Canvas", icon: Network },
   { id: "plan", label: "Plan & Apply", icon: GitBranch },
@@ -140,6 +144,7 @@ export function App({
 }: AppProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeView, setActiveView] = useState<ViewId>("dashboard");
+  const access = useWorkerAccess(!disableLiveFetch);
   const [theme, setTheme] = useState<"dark" | "light">(detectInitialTheme);
   const [connectionState, setConnectionState] = useState<"live" | "reconnecting">("live");
   const [states, setStates] = useState<FleetStates>(initialStates);
@@ -589,6 +594,12 @@ export function App({
                   >
                     <Icon aria-hidden className="h-4 w-4" />
                     <span>{item.label}</span>
+                    {item.id === "worker-access" && access.attention > 0 ? (
+                      <span className="figures ml-auto rounded-full border border-[var(--fleet-warn-border)] bg-[var(--fleet-warn-bg)] px-2 text-xs font-medium text-[var(--fleet-warn-text)]">
+                        {access.attention}
+                        <span className="sr-only"> needing attention</span>
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}
@@ -657,6 +668,13 @@ export function App({
         ) : null}
 
         <main className="flex-1 p-6">
+          {activeView === "worker-access" ? <WorkerAccessView {...access} /> : null}
+          {activeView === "dashboard" && access.attention > 0 ? (
+            <WorkerAccessWarning
+              count={access.attention}
+              onOpen={() => setActiveView("worker-access")}
+            />
+          ) : null}
           {activeView === "dashboard" ? (
             <DashboardView
               cards={dashboardState.cards ?? []}

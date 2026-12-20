@@ -528,6 +528,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/services/monitoring/worker-access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Report */
+        get: operations["worker_access"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/services/monitoring/worker-access/{node_id}/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start */
+        post: operations["start_github_login"];
+        /** Cancel */
+        delete: operations["cancel_github_login"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services/planner/actions/apply": {
         parameters: {
             query?: never;
@@ -2244,6 +2279,15 @@ export interface components {
             /** Management Ip */
             management_ip: string;
         };
+        /** GitHubDevicePrompt */
+        GitHubDevicePrompt: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** Expires At */
+            expires_at: number;
+            /** User Code */
+            user_code: string;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -3561,6 +3605,8 @@ export interface components {
                 [key: string]: components["schemas"]["JsonValue"];
             };
         };
+        /** @enum {string} */
+        Status: "ready" | "sign_in_required" | "unavailable" | "missing_cli" | "not_configured" | "pending" | "failed";
         /**
          * StepOutcome
          * @description Result of executing or rolling back one planned step through a live driver.
@@ -3885,6 +3931,23 @@ export interface components {
              * @default 10.8.0.0/24
              */
             tunnel_cidr: string;
+        };
+        /** WorkerAccess */
+        WorkerAccess: {
+            /** Attempt Id */
+            attempt_id: string | null;
+            /** Label */
+            label: string;
+            /** Node Id */
+            node_id: string;
+            status: components["schemas"]["Status"];
+        };
+        /** WorkerAccessReport */
+        WorkerAccessReport: {
+            /** Can Login */
+            can_login: boolean;
+            /** Workers */
+            workers: components["schemas"]["WorkerAccess"][];
         };
         _Identifier: string;
         _StatusLabel: string;
@@ -4833,6 +4896,102 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MonitoringStateSnapshot"];
+                };
+            };
+        };
+    };
+    worker_access: {
+        parameters: {
+            query?: {
+                refresh?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerAccessReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_github_login: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-fleet-action"?: string | null;
+            };
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitHubDevicePrompt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_github_login: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-fleet-action"?: string | null;
+                "x-fleet-attempt"?: string | null;
+            };
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
