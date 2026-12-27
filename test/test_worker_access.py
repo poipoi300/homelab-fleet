@@ -316,6 +316,8 @@ async def test_local_operator_and_sso_user_named_local_do_not_share_a_login(
 async def test_manual_refresh_rechecks_without_waiting_for_cache(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
     _, client = fleet
     probe = AsyncMock(side_effect=["unavailable", "ready"])
+    # A coarse clock can give the cached check and the refresh the same time.
+    monkeypatch.setattr(worker_access, "monotonic", lambda: 1000.0)
     monkeypatch.setattr(worker_github, "probe", probe)
     for url, expected in [(BASE, "unavailable"), (BASE, "unavailable"), (BASE + "?refresh=true", "ready")]:
         assert (await client.get(url, headers=OPERATOR)).json()["workers"][0]["status"] == expected

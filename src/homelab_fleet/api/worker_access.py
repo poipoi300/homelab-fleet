@@ -113,7 +113,7 @@ class WorkerAccessManager:
             elif config is None:
                 self._cache.pop(node_id, None)
                 status = "not_configured"
-            elif (cached := self._cache.get(node_id)) and cached[0] >= since:
+            elif (cached := self._cache.get(node_id)) and cached[0] > since:
                 status = cached[1]
             else:
                 async with self._checks:
