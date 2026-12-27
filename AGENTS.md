@@ -48,6 +48,7 @@ Run Python tools through `uv` and frontend tools through `bun`.
 | Python types | `uv run mypy .` |
 | All Python/forge commit gates | `uv run --locked pre-commit run --all-files` |
 | Python push coverage gate | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
+| Security scans (part of the push gates) | needs `gitleaks`, `osv-scanner` and `semgrep` on `PATH` |
 | WebUI lint (Biome) | `bun run --cwd web lint` |
 | WebUI types (`tsc`) | `bun run --cwd web typecheck` |
 | WebUI tests | `bun test --cwd web` |
@@ -57,9 +58,9 @@ Run Python tools through `uv` and frontend tools through `bun`.
 
 ## Gate registry and CI
 
-`forge.project.toml`'s `[[checks]]` is the machine-readable gate registry. `.pre-commit-config.yaml` and `.github/workflows/ci.yml` both pin `poipoi300/forge` at commit `a47512d3105319c5521e6a657ec31c1db6cbd80d` and must always move together. `test/test_registry.py` enforces parity across all three files.
+`forge.project.toml`'s `[[checks]]` is the machine-readable gate registry. `.pre-commit-config.yaml` and `.github/workflows/ci.yml` both pin `poipoi300/forge` at commit `1e295c2b47d65a2274388cd154866626ec6f404a` and must always move together. `test/test_registry.py` enforces parity across all three files.
 
-Python hygiene, lint, type, policy, and ≥90% diff-coverage gates run through `poipoi300/forge/.github/workflows/gates.yml` across Linux, macOS, and Windows. TypeScript/Bun gates (`biome`, `tsc`, `bun test` with ≥90% diff-coverage, and `bun run build`) run in the companion `web-gates` job across all three platforms until `poipoi300/forge#15` lands native `--bun` support in `forge`.
+Python hygiene, lint, type, policy, security-scan, and ≥90% diff-coverage gates run through `poipoi300/forge/.github/workflows/gates.yml` across Linux, macOS, and Windows. TypeScript/Bun gates (`biome`, `tsc`, `bun test` with ≥90% diff-coverage, and `bun run build`) run in the companion `web-gates` job across all three platforms until that job moves to forge's `--bun` coverage gate.
 
 ## Where code lives
 
@@ -79,7 +80,7 @@ Python hygiene, lint, type, policy, and ≥90% diff-coverage gates run through `
 
 `homelab-fleet` follows forge's working rules at the commit pinned by its gates:
 
-- [A note from the maintainer](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#a-note-from-the-maintainer)
-- [Verifying](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#verifying)
-- [Commits](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#commits)
-- [Taste](https://github.com/poipoi300/forge/blob/a47512d3105319c5521e6a657ec31c1db6cbd80d/AGENTS.md#taste)
+- [A note from the maintainer](https://github.com/poipoi300/forge/blob/1e295c2b47d65a2274388cd154866626ec6f404a/AGENTS.md#a-note-from-the-maintainer)
+- [Verifying](https://github.com/poipoi300/forge/blob/1e295c2b47d65a2274388cd154866626ec6f404a/AGENTS.md#verifying)
+- [Commits](https://github.com/poipoi300/forge/blob/1e295c2b47d65a2274388cd154866626ec6f404a/AGENTS.md#commits)
+- [Taste](https://github.com/poipoi300/forge/blob/1e295c2b47d65a2274388cd154866626ec6f404a/AGENTS.md#taste)

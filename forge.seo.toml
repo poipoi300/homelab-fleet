@@ -1,0 +1,14 @@
+schema = 1
+repo = "poipoi300/homelab-fleet"
+description = "Self-hosted homelab dashboard and control plane: machines, rack map, network topology, USB provisioning and an MCP server for AI agents."
+topics = [
+    "fastapi",
+    "fleet-management",
+    "homelab",
+    "homelab-dashboard",
+    "mcp-server",
+    "network-topology",
+    "provisioning",
+    "self-hosted",
+]
+searches = ["homelab control plane", "homelab dashboard mcp", "homelab network topology"]

@@ -11,7 +11,7 @@ exclude: '^(?:\.venv/|web/node_modules/|web/dist/|web/coverage/)'
 
 repos:
   - repo: https://github.com/poipoi300/forge
-    rev: a47512d3105319c5521e6a657ec31c1db6cbd80d
+    rev: 1e295c2b47d65a2274388cd154866626ec6f404a
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
@@ -24,6 +24,12 @@ repos:
       - id: debug-statements
       - id: detect-private-key
       - id: no-todo
+      - id: gitleaks
+        stages: [pre-push]
+      - id: osv-scanner
+        stages: [pre-push]
+      - id: semgrep
+        stages: [pre-push]
       - id: tests-and-diff-coverage
         stages: [pre-push]
         args: [--python]

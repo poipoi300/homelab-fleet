@@ -14,6 +14,23 @@ ROOT = Path(__file__).resolve().parents[1]
 FORGE_REPO = "https://github.com/poipoi300/forge"
 FORGE_WORKFLOW = "poipoi300/forge/.github/workflows/gates.yml"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+FORGE_HOOKS = {
+    "trailing-whitespace",
+    "end-of-file-fixer",
+    "check-merge-conflict",
+    "check-case-conflict",
+    "check-added-large-files",
+    "check-yaml",
+    "check-toml",
+    "check-json",
+    "debug-statements",
+    "detect-private-key",
+    "no-todo",
+    "gitleaks",
+    "osv-scanner",
+    "semgrep",
+    "tests-and-diff-coverage",
+}
 EXPECTED_OS = ["ubuntu-24.04", "macos-15", "windows-2025"]
 CADDY_CHECK = ["uv", "run", "--locked", "python", ".github/scripts/test_caddy_snippet.py"]
 
@@ -47,6 +64,7 @@ def _check_ci(workflow: dict[str, Any]) -> None:
     assert gates["uses"].startswith(f"{FORGE_WORKFLOW}@")
     assert set(gates) == {"uses", "with"}
     assert "os" not in gates["with"]
+    assert gates["with"].get("scanners") == "true"
 
     assert "caddy-snippet" in workflow["jobs"]
     caddy = workflow["jobs"]["caddy-snippet"]
@@ -118,6 +136,11 @@ def test_precommit_hooks_match_forge_project_manifest() -> None:
     assert ci_checks["caddy-snippet"]["argv"] == CADDY_CHECK
 
 
+def test_every_forge_published_hook_is_referenced() -> None:
+    (forge,) = (entry for entry in _load_precommit()["repos"] if entry["repo"] == FORGE_REPO)
+    assert {hook["id"] for hook in forge["hooks"]} == FORGE_HOOKS
+
+
 def test_hooks_ci_and_agents_pin_same_forge_commit() -> None:
     rev = _forge_rev(_load_precommit())
     assert SHA40_RE.fullmatch(rev)
@@ -125,6 +148,9 @@ def test_hooks_ci_and_agents_pin_same_forge_commit() -> None:
     assert ci["jobs"]["gates"]["uses"] == f"{FORGE_WORKFLOW}@{rev}"
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert f"poipoi300/forge/blob/{rev}/AGENTS.md#a-note-from-the-maintainer" in agents
+    manifest = tomllib.loads((ROOT / "forge.project.toml").read_text(encoding="utf-8"))
+    for metric in manifest["metrics"]:
+        assert f"git+{FORGE_REPO}@{rev}" in metric["source"]["argv"], metric["id"]
     assert (ROOT / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
 
 
@@ -144,6 +170,7 @@ def _lower_web_threshold(wf: dict[str, Any]) -> None:
         lambda wf: wf["on"].remove("pull_request"),
         lambda wf: wf["jobs"]["gates"].__setitem__("secrets", {"token": "${{ secrets.T }}"}),
         lambda wf: wf["jobs"]["gates"]["with"].__setitem__("os", '["ubuntu-24.04"]'),
+        lambda wf: wf["jobs"]["gates"]["with"].pop("scanners"),
         lambda wf: wf["jobs"]["caddy-snippet"].__setitem__("runs-on", "macos-15"),
         lambda wf: wf["jobs"]["caddy-snippet"].__setitem__("if", "false"),
         lambda wf: wf["jobs"]["web-gates"]["steps"][1].__setitem__("uses", "actions/checkout@v4"),
@@ -155,6 +182,7 @@ def _lower_web_threshold(wf: dict[str, Any]) -> None:
         "drop-pr",
         "pass-secret",
         "linux-only-gates",
+        "drop-scanners",
         "caddy-runs-outside-linux",
         "conditional-caddy-job",
         "unpinned-action",

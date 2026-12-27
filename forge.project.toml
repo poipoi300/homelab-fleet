@@ -116,6 +116,24 @@ argv = ["uv", "run", "--locked", "pre-commit", "run", "api-schema-drift", "--hoo
 stage = "commit"
 
 [[checks]]
+id = "gitleaks"
+label = "Committed secrets"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "gitleaks", "--hook-stage", "pre-push", "--all-files"]
+stage = "push"
+
+[[checks]]
+id = "osv-scanner"
+label = "Dependency advisories"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "osv-scanner", "--hook-stage", "pre-push", "--all-files"]
+stage = "push"
+
+[[checks]]
+id = "semgrep"
+label = "Static analysis"
+argv = ["uv", "run", "--locked", "pre-commit", "run", "semgrep", "--hook-stage", "pre-push", "--all-files"]
+stage = "push"
+
+[[checks]]
 id = "tests-and-diff-coverage"
 label = "Python tests + >=90% diff-cover"
 argv = ["uv", "run", "--locked", "pre-commit", "run", "tests-and-diff-coverage", "--hook-stage", "pre-push", "--all-files"]
@@ -153,6 +171,18 @@ id = "caddy-snippet"
 label = "Real Caddy snippet tests (Linux)"
 argv = ["uv", "run", "--locked", "python", ".github/scripts/test_caddy_snippet.py"]
 stage = "ci"
+
+[[metrics]]
+id = "searches-found"
+label = "Searches that find this repo"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@1e295c2b47d65a2274388cd154866626ec6f404a", "forge", "seo", "metric", "searches-found"] }
+
+[[metrics]]
+id = "visitors"
+label = "Daily unique visitors, summed"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@1e295c2b47d65a2274388cd154866626ec6f404a", "forge", "seo", "metric", "visitors"] }
 
 [[services]]
 id = "fleet"

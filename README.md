@@ -69,7 +69,7 @@ Inventory scans and the background sampler fetch complete v1 snapshots. The runn
 | --- | --- |
 | Python tests | `uv run pytest -q` |
 | Python commit-stage gates | `uv run --locked pre-commit run --all-files` |
-| Python push-stage coverage gate | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
+| Push-stage security scans and coverage gate (needs `gitleaks`, `osv-scanner`, `semgrep`) | `uv run --locked pre-commit run --hook-stage pre-push --all-files` |
 | Frontend lint & format (Biome) | `bun run --cwd web lint` |
 | Frontend typecheck (`tsc`) | `bun run --cwd web typecheck` |
 | Frontend tests | `bun test --cwd web` |

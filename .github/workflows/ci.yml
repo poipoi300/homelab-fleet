@@ -13,8 +13,9 @@ jobs:
   # All forge hygiene, Python lint/types, policy tests, and >=90% Python diff-coverage
   # run directly through forge's reusable workflow across Linux, macOS, and Windows.
   gates:
-    uses: poipoi300/forge/.github/workflows/gates.yml@a47512d3105319c5521e6a657ec31c1db6cbd80d
+    uses: poipoi300/forge/.github/workflows/gates.yml@1e295c2b47d65a2274388cd154866626ec6f404a
     with:
+      scanners: true
       uv-version: "0.13.8"
       brew-packages: "curl"
       choco-packages: "curl"
@@ -34,8 +35,8 @@ jobs:
       - name: Test against the pinned Caddy release
         run: uv run --locked python .github/scripts/test_caddy_snippet.py
 
-  # Companion Bun/TypeScript gate matrix until poipoi300/forge#15 adds native --bun support
-  # to forge's gates.yml. Mirrors forge's 3-OS lane + merged >=90% diff-cover contract.
+  # Companion Bun/TypeScript gate matrix until it moves to forge's --bun coverage gate.
+  # Mirrors forge's 3-OS lane + merged >=90% diff-cover contract.
   web-gates:
     name: web gates (${{ matrix.os }})
     strategy:
