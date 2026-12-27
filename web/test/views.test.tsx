@@ -2061,7 +2061,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
   test("clearStaleDnsTarget drops the target field the new dns_record type rejects", () => {
     const cname = {
       kind: "dns_record",
-      fqdn: "sillytavern.box",
+      fqdn: "sillytavern.internal",
       record_type: "CNAME",
       target_ip: null,
       target_host: "brain-1.home.arpa",
@@ -2126,7 +2126,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
     expect(container.querySelectorAll('[data-field="target_ip"] input').length).toBe(0);
     expect(container.querySelectorAll('[data-field="target_host"] input').length).toBe(1);
     fireEvent.change(container.querySelector('[data-field="fqdn"] input') as HTMLInputElement, {
-      target: { value: "sillytavern.box" },
+      target: { value: "sillytavern.internal" },
     });
     fireEvent.change(
       container.querySelector('[data-field="target_host"] input') as HTMLInputElement,
@@ -2141,7 +2141,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       id: "cname15-edge",
       data: {
         kind: "dns_record",
-        fqdn: "sillytavern.box",
+        fqdn: "sillytavern.internal",
         record_type: "CNAME",
         target_ip: null,
         target_host: "brain-1.home.arpa",
@@ -2166,7 +2166,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       id: "cname15-a-edge",
       data: {
         kind: "dns_record",
-        fqdn: "sillytavern.box",
+        fqdn: "sillytavern.internal",
         record_type: "A",
         target_ip: "192.168.2.60",
         target_host: null,
@@ -2192,7 +2192,7 @@ describe("App shell, default-hidden sidebar, and interactive operator views", ()
       id: "cname15-aaaa-edge",
       data: {
         kind: "dns_record",
-        fqdn: "sillytavern.box",
+        fqdn: "sillytavern.internal",
         record_type: "AAAA",
         target_ip: "fd00::15",
         target_host: null,
@@ -3431,7 +3431,7 @@ describe("DashboardView deployed revisions", () => {
             ...baseCard,
             node_id: "sillytavern-stale",
             title: "SillyTavern",
-            launch_url: "http://sillytavern.box",
+            launch_url: "http://sillytavern.internal",
             status: "online",
             deployed_revision: {
               node_id: "sillytavern-stale",
@@ -3451,7 +3451,7 @@ describe("DashboardView deployed revisions", () => {
             ...baseCard,
             node_id: "sillytavern-current",
             title: "Current App",
-            launch_url: "http://current.box",
+            launch_url: "http://current.internal",
             status: "offline",
             deployed_revision: {
               node_id: "sillytavern-current",
@@ -3471,7 +3471,7 @@ describe("DashboardView deployed revisions", () => {
             ...baseCard,
             node_id: "sillytavern-failed-build",
             title: "Failed Build App",
-            launch_url: "http://failed-build.box",
+            launch_url: "http://failed-build.internal",
             status: "online",
             deployed_revision: {
               node_id: "sillytavern-failed-build",
@@ -3491,7 +3491,7 @@ describe("DashboardView deployed revisions", () => {
             ...baseCard,
             node_id: "no-rev-app",
             title: "Static App",
-            launch_url: "http://static.box",
+            launch_url: "http://static.internal",
             status: "online",
             deployed_revision: null,
           },

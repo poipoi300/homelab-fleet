@@ -1381,7 +1381,7 @@ class HttpUpstreamEdgeData(BaseModel):
             help=(
                 "https: TLS site on the proxy's HTTPS port. lan_http: plain-HTTP site on the proxy's HTTP port, "
                 "served only to clients from private address ranges such as the LAN or WireGuard (for example "
-                "`.box` names); keep that port closed to the WAN, since NAT can make outside clients look private."
+                "`.internal` names); keep that port closed to the WAN, since NAT can make outside clients look private."
             ),
         ),
     )

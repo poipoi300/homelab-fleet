@@ -2571,9 +2571,9 @@ async def test_milestone_24_step1_honest_status_pihole_dns_seed_corrections_and_
     sw_corr = corrected.node_map()["unifi-sw-1"].config
     assert isinstance(sw_corr, UniFiSwitchConfig) and sw_corr.management_ip == "192.168.2.19"
     http_st_corr = corrected.edge_map()["http-sillytavern"]
-    assert isinstance(http_st_corr.data, HttpUpstreamEdgeData) and http_st_corr.data.hostname == "sillytavern.box"
+    assert isinstance(http_st_corr.data, HttpUpstreamEdgeData) and http_st_corr.data.hostname == "sillytavern.internal"
     dns_tavern_corr = corrected.edge_map()["dns-tavern"]
-    assert isinstance(dns_tavern_corr.data, DnsRecordEdgeData) and dns_tavern_corr.data.fqdn == "tavern.box"
+    assert isinstance(dns_tavern_corr.data, DnsRecordEdgeData) and dns_tavern_corr.data.fqdn == "tavern.internal"
     ph_corr = corrected.node_map()["pihole-1"].config
     assert isinstance(ph_corr, PiholeDnsConfig) and ph_corr.web_port == 8080 and ph_corr.local_domain == "box"
 
