@@ -178,7 +178,7 @@ def test_fleet_api_combines_forge_checkouts_and_hosted_revisions(
         assert "Authorization" not in request.headers
         if str(request.url) == "http://127.0.0.1:8760/api/health":
             return httpx.Response(200)
-        assert str(request.url) == "http://sillytavern.box/"
+        assert str(request.url) == "http://sillytavern.internal/"
         if not app_online:
             raise httpx.ConnectError("synthetic workload outage", request=request)
         return httpx.Response(200)
@@ -223,7 +223,7 @@ def test_fleet_api_combines_forge_checkouts_and_hosted_revisions(
         topology_path = "/api/services/topology/state"
         before = client.get(topology_path).raise_for_status().json()["state"]["committed"]
         dns_edge = next(edge for edge in before["edges"] if edge["id"] == "dns-sillytavern")
-        assert dns_edge["data"]["fqdn"] == "sillytavern.box"
+        assert dns_edge["data"]["fqdn"] == "sillytavern.internal"
         assert dns_edge["data"]["record_type"] == "CNAME" and dns_edge["data"]["target_host"] == "brain-1.home.arpa"
         client.put(
             "/api/services/inventory/config",
@@ -254,7 +254,7 @@ def test_fleet_api_combines_forge_checkouts_and_hosted_revisions(
             dashboard = DashboardState.model_validate(dashboard_response.json()["state"])
             assert dashboard.forge == inventory.forge
             card = next(card for card in dashboard.cards if card.node_id == "sillytavern-app")
-            assert card.launch_url == "http://sillytavern.box" and card.runtime == "docker"
+            assert card.launch_url == "http://sillytavern.internal" and card.runtime == "docker"
             assert card.status_source == "observed" and inventory.node_observations[card.node_id].status == card.status
             assert inventory.deployed_revisions == [card.deployed_revision]
             assert client.get(topology_path).raise_for_status().json()["state"]["committed"] == before

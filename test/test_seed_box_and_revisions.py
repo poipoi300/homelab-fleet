@@ -1,4 +1,4 @@
-"""Tests for Issue #14: .box seed topology, SillyTavern on brain-1, seed corrections, and deployed-SHA reporting."""
+"""Issue #14: .internal seed topology, SillyTavern on brain-1, seed corrections, and deployed-SHA reporting."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def test_fresh_seed_models_box_dns_brain_docker_and_sillytavern() -> None:
     assert silly.config.runtime == "docker"
     assert silly.config.bind_host == "0.0.0.0"
     assert silly.config.port == 8000
-    assert silly.config.launch_url == "http://sillytavern.box"
+    assert silly.config.launch_url == "http://sillytavern.internal"
     assert silly.config.lifecycle_policy == "desired_state"
     assert silly.config.service_contract_id is None
     assert silly.config.compose_service == "sillytavern"
@@ -107,15 +107,15 @@ def test_fresh_seed_models_box_dns_brain_docker_and_sillytavern() -> None:
     assert http_edge.source_node == "caddy-1"
     assert http_edge.target_node == "sillytavern-app"
     assert isinstance(http_edge.data, HttpUpstreamEdgeData)
-    assert http_edge.data.hostname == "sillytavern.box"
+    assert http_edge.data.hostname == "sillytavern.internal"
     assert http_edge.data.entrypoint == "lan_http"
     assert http_edge.data.upstream_port == 8000
     assert http_edge.data.auth_required is False
 
     for edge_id, fqdn in (
-        ("dns-sillytavern", "sillytavern.box"),
-        ("dns-tavern", "tavern.box"),
-        ("dns-fleet", "fleet.box"),
+        ("dns-sillytavern", "sillytavern.internal"),
+        ("dns-tavern", "tavern.internal"),
+        ("dns-fleet", "fleet.internal"),
     ):
         dns_edge = edges[edge_id]
         assert dns_edge.source_node == "pihole-1"
@@ -128,9 +128,9 @@ def test_fresh_seed_models_box_dns_brain_docker_and_sillytavern() -> None:
 
     _hosts, cnames = desired_dns_records(pihole, graph)
     assert set(cnames) >= {
-        "sillytavern.box,brain-1.home.arpa",
-        "tavern.box,brain-1.home.arpa",
-        "fleet.box,brain-1.home.arpa",
+        "sillytavern.internal,brain-1.home.arpa",
+        "tavern.internal,brain-1.home.arpa",
+        "fleet.internal,brain-1.home.arpa",
     }
 
     noop_plan = build_plan(
@@ -260,7 +260,7 @@ def test_seed_corrections_migrates_legacy_shapes_and_is_idempotent(shape: str) -
     assert isinstance(st_after.config, AppServiceConfig)
     assert st_after.config.host_node_id == "brain-1"
     assert st_after.config.runtime == "docker"
-    assert st_after.config.launch_url == "http://sillytavern.box"
+    assert st_after.config.launch_url == "http://sillytavern.internal"
     assert st_after.config.compose_service == "sillytavern"
     assert st_after.config.service_contract_id is None
     assert "custom-keep" in st_after.tags and "docker" in st_after.tags and "workstation" not in st_after.tags
@@ -270,12 +270,12 @@ def test_seed_corrections_migrates_legacy_shapes_and_is_idempotent(shape: str) -
     assert "host-pc-sillytavern" not in edge_map
     assert "custom-host-ws-st" not in edge_map
     assert isinstance(edge_map["http-sillytavern"].data, HttpUpstreamEdgeData)
-    assert edge_map["http-sillytavern"].data.hostname == "sillytavern.box"
+    assert edge_map["http-sillytavern"].data.hostname == "sillytavern.internal"
     assert edge_map["http-sillytavern"].data.entrypoint == "lan_http"
     for edge_id, fqdn in (
-        ("dns-sillytavern", "sillytavern.box"),
-        ("dns-tavern", "tavern.box"),
-        ("dns-fleet", "fleet.box"),
+        ("dns-sillytavern", "sillytavern.internal"),
+        ("dns-tavern", "tavern.internal"),
+        ("dns-fleet", "fleet.internal"),
     ):
         dns_data = edge_map[edge_id].data
         assert isinstance(dns_data, DnsRecordEdgeData)
@@ -392,7 +392,7 @@ def test_compose_service_validation_backward_compat_and_runtime_binding() -> Non
             host_node_id="brain-1",
             runtime="docker",
             port=8081,
-            launch_url="http://app.box",
+            launch_url="http://app.internal",
             compose_service="--evil-flag",
         )
     with pytest.raises(ValidationError, match="compose_service"):
@@ -401,7 +401,7 @@ def test_compose_service_validation_backward_compat_and_runtime_binding() -> Non
                 "host_node_id": "brain-1",
                 "runtime": "docker",
                 "port": 8081,
-                "launch_url": "http://app.box",
+                "launch_url": "http://app.internal",
                 "compose_service": 123,
             }
         )
@@ -410,7 +410,7 @@ def test_compose_service_validation_backward_compat_and_runtime_binding() -> Non
         host_node_id="brain-1",
         runtime="docker",
         port=8081,
-        launch_url="http://app.box",
+        launch_url="http://app.internal",
         compose_service="   ",
     )
     assert blank_cfg.compose_service is None
@@ -446,7 +446,7 @@ def test_compose_service_validation_backward_compat_and_runtime_binding() -> Non
             host_node_id="brain-1",
             runtime="docker",
             port=8091,
-            launch_url="http://typed.box",
+            launch_url="http://typed.internal",
             compose_service="typed-svc",
         ),
         overrides={"compose_file": "/srv/homelab/docker-compose.yml"},
@@ -604,7 +604,7 @@ def test_deployed_revision_domain_validation_lag_and_matching() -> None:
             host_node_id="brain-1",
             runtime="docker",
             port=8001,
-            launch_url="http://sillytavern-next.box",
+            launch_url="http://sillytavern-next.internal",
             compose_service="sillytavern",
         ),
     )
@@ -616,7 +616,7 @@ def test_deployed_revision_domain_validation_lag_and_matching() -> None:
             host_node_id="workstation-1",
             runtime="docker",
             port=8002,
-            launch_url="http://ws-app.box",
+            launch_url="http://ws-app.internal",
             compose_service="ws-app",
         ),
     )
@@ -815,7 +815,7 @@ def test_seed_corrections_skips_rewriting_legacy_edges_when_custom_box_names_alr
             target_node="sillytavern-app",
             target_socket="http-in",
             data=HttpUpstreamEdgeData(
-                hostname="sillytavern.box", entrypoint="lan_http", upstream_port=8000, auth_required=False
+                hostname="sillytavern.internal", entrypoint="lan_http", upstream_port=8000, auth_required=False
             ),
         ),
         TopologyEdge(
@@ -832,7 +832,7 @@ def test_seed_corrections_skips_rewriting_legacy_edges_when_custom_box_names_alr
             source_socket="records",
             target_node="caddy-1",
             target_socket="dns-target",
-            data=DnsRecordEdgeData(fqdn="tavern.box", record_type="CNAME", target_host="brain-1.home.arpa"),
+            data=DnsRecordEdgeData(fqdn="tavern.internal", record_type="CNAME", target_host="brain-1.home.arpa"),
         ),
     ]
     graph = TopologyGraph(racks=seed.racks, nodes=legacy_nodes, edges=edges)

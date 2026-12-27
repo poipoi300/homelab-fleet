@@ -423,7 +423,7 @@ def default_topology() -> TopologyGraph:
                 runtime="docker",
                 bind_host="0.0.0.0",
                 port=8000,
-                launch_url="http://sillytavern.box",
+                launch_url="http://sillytavern.internal",
                 health_path="/",
                 controllable=True,
                 lifecycle_policy="desired_state",
@@ -718,7 +718,7 @@ def default_topology() -> TopologyGraph:
             target_node="sillytavern-app",
             target_socket="http-in",
             data=HttpUpstreamEdgeData(
-                hostname="sillytavern.box",
+                hostname="sillytavern.internal",
                 entrypoint="lan_http",
                 upstream_port=8000,
                 auth_required=False,
@@ -738,7 +738,7 @@ def default_topology() -> TopologyGraph:
             source_socket="records",
             target_node="caddy-1",
             target_socket="dns-target",
-            data=DnsRecordEdgeData(fqdn="sillytavern.box", record_type="CNAME", target_host="brain-1.home.arpa"),
+            data=DnsRecordEdgeData(fqdn="sillytavern.internal", record_type="CNAME", target_host="brain-1.home.arpa"),
         ),
         TopologyEdge(
             id="dns-tavern",
@@ -746,7 +746,7 @@ def default_topology() -> TopologyGraph:
             source_socket="records",
             target_node="caddy-1",
             target_socket="dns-target",
-            data=DnsRecordEdgeData(fqdn="tavern.box", record_type="CNAME", target_host="brain-1.home.arpa"),
+            data=DnsRecordEdgeData(fqdn="tavern.internal", record_type="CNAME", target_host="brain-1.home.arpa"),
         ),
         TopologyEdge(
             id="dns-fleet",
@@ -754,7 +754,7 @@ def default_topology() -> TopologyGraph:
             source_socket="records",
             target_node="caddy-1",
             target_socket="dns-target",
-            data=DnsRecordEdgeData(fqdn="fleet.box", record_type="CNAME", target_host="brain-1.home.arpa"),
+            data=DnsRecordEdgeData(fqdn="fleet.internal", record_type="CNAME", target_host="brain-1.home.arpa"),
         ),
     ]
 
@@ -1018,7 +1018,7 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
                     }
                 )
                 silly_migrated_to_brain = True
-                changes.append("sillytavern-app -> docker on brain-1 (http://sillytavern.box)")
+                changes.append("sillytavern-app -> docker on brain-1 (http://sillytavern.internal)")
         elif (
             node.id == "comfyui-app"
             and isinstance(updated.config, AppServiceConfig)
@@ -1096,7 +1096,7 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
         and silly_node.lifecycle != "decommissioned"
         and silly_cfg.host_node_id == "brain-1"
         and silly_cfg.runtime == "docker"
-        and silly_cfg.launch_url == "http://sillytavern.box"
+        and silly_cfg.launch_url == "http://sillytavern.internal"
         and not silly_is_remote_loopback
     )
     r1c1_ipmi = next_node_map.get("truenas-r1-c1-ipmi")
@@ -1164,13 +1164,13 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             and edge.target_node == "sillytavern-app"
             and isinstance(edge.data, HttpUpstreamEdgeData)
             and edge.data.hostname == "tavern.home.arpa"
-            and "sillytavern.box" not in other_caddy_hostnames
+            and "sillytavern.internal" not in other_caddy_hostnames
         ):
             next_edges.append(
                 edge.model_copy(
                     update={
                         "data": HttpUpstreamEdgeData(
-                            hostname="sillytavern.box",
+                            hostname="sillytavern.internal",
                             entrypoint="lan_http",
                             upstream_port=silly_cfg.port,
                             auth_required=False,
@@ -1178,7 +1178,7 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
                     }
                 )
             )
-            changes.append("http-sillytavern -> lan_http sillytavern.box")
+            changes.append("http-sillytavern -> lan_http sillytavern.internal")
             continue
         if (
             caddy_active
@@ -1191,13 +1191,13 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             and edge.data.fqdn == "tavern.home.arpa"
             and edge.data.record_type == "A"
             and edge.data.target_ip == "192.168.2.2"
-            and "tavern.box" not in other_pihole_fqdns
+            and "tavern.internal" not in other_pihole_fqdns
         ):
             next_edges.append(
                 edge.model_copy(
                     update={
                         "data": DnsRecordEdgeData(
-                            fqdn="tavern.box",
+                            fqdn="tavern.internal",
                             record_type="CNAME",
                             target_ip=None,
                             target_host="brain-1.home.arpa",
@@ -1205,7 +1205,7 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
                     }
                 )
             )
-            changes.append("dns-tavern -> CNAME tavern.box -> brain-1.home.arpa")
+            changes.append("dns-tavern -> CNAME tavern.internal -> brain-1.home.arpa")
             continue
         if (
             edge.id == "auth-vault-bypass"
@@ -1247,7 +1247,7 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
         has_silly_http = "http-sillytavern" in used_edge_ids or any(
             edge.source_node == "caddy-1"
             and isinstance(edge.data, HttpUpstreamEdgeData)
-            and edge.data.hostname.lower() == "sillytavern.box"
+            and edge.data.hostname.lower() == "sillytavern.internal"
             for edge in next_edges
         )
         if not has_silly_http:
@@ -1260,14 +1260,14 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
                     target_node="sillytavern-app",
                     target_socket="http-in",
                     data=HttpUpstreamEdgeData(
-                        hostname="sillytavern.box",
+                        hostname="sillytavern.internal",
                         entrypoint="lan_http",
                         upstream_port=silly_cfg.port,
                         auth_required=False,
                     ),
                 )
             )
-            changes.append("added Caddy LAN-HTTP route 'http-sillytavern' (sillytavern.box)")
+            changes.append("added Caddy LAN-HTTP route 'http-sillytavern' (sillytavern.internal)")
 
     if caddy_active and pihole_box_active:
         existing_pihole_fqdns = {
@@ -1275,11 +1275,11 @@ def build_seed_corrections_graph(committed: TopologyGraph) -> tuple[TopologyGrap
             for edge in next_edges
             if edge.source_node == "pihole-1" and isinstance(edge.data, DnsRecordEdgeData)
         }
-        desired_box_cnames: list[tuple[str, str]] = [("dns-fleet", "fleet.box")]
+        desired_box_cnames: list[tuple[str, str]] = [("dns-fleet", "fleet.internal")]
         if silly_on_brain_box:
             desired_box_cnames = [
-                ("dns-sillytavern", "sillytavern.box"),
-                ("dns-tavern", "tavern.box"),
+                ("dns-sillytavern", "sillytavern.internal"),
+                ("dns-tavern", "tavern.internal"),
                 *desired_box_cnames,
             ]
         for edge_id, fqdn in desired_box_cnames:
